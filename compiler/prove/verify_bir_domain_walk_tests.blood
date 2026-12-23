@@ -364,6 +364,7 @@ priv fn vdw_trails_empty(env: BirEnv) -> bool {
         && env.rb_undo.len() == 0
         && env.sv_undo.len() == 0
         && env.sb_undo.len() == 0
+        && env.sg_undo.len() == 0
 }
 
 test "vb_edge_guard releases tracking without an outer mark and preserves outer unwind" {

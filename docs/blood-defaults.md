@@ -9,7 +9,7 @@ What Blood picks when you don't say, what each choice costs, and how to change i
 |---|---|---|---|
 | [Maps](#maps) | Fast hash, no random seed | Chosen keys can make lookups slow | `std.SecureMap` |
 | [Memory](#memory) | Each thread keeps some freed memory | The process stays bigger after a burst | `BLOOD_RT_NOCACHE=1`, for debugging |
-| [CPU](#cpu) | AVX2 on x86-64, Apple M1 on a Mac | Won't start on older CPUs | `BLOOD_CPU=generic` |
+| [CPU](#cpu) | AVX2 on hosted x86-64, Apple M1 on a Mac | Won't start on older CPUs | `BLOOD_CPU=generic` |
 | [macOS version](#macos-version) | 15.0 or newer | Won't start on older systems | `MACOSX_DEPLOYMENT_TARGET=14.4` |
 | [Budgets](#budgets) | Compile-time: 50M steps, 1M allocs, 64 MiB, 4,096 nested calls | Over-limit run refused | `@budget` (steps/allocs) |
 | [What a package may do](#what-a-package-may-do) | Fetched packages get no access or C calls | Grant access by hand | `Dep { caps, allow_ffi }`, `Grant` |

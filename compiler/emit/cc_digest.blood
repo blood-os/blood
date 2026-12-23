@@ -49,7 +49,8 @@ priv fn cc_identity_for_compile(info: CcDigestInfo) -> CcIdentity needs { std.os
 /// `BLOOD_LTO` (thin or full) or PGO knob (`BLOOD_PGO_GENERATE`, `BLOOD_PGO_USE`) keeps them
 /// whatever else is set, and a missing library falls back to them. WebAssembly Release stays
 /// on clang children: its `-flto=thin` bitcode feeds `wasm-ld --lto-O3`, and libLLVM emits
-/// objects, never bitcode, so switching it would silently drop ThinLTO. On Linux hosts, Dev and
+/// objects, never bitcode, so switching it would silently drop ThinLTO; bare targets also stay on
+/// clang regardless of these knobs. On Linux hosts, Dev and
 /// Test builds targeting non-COFF/non-Android (including `wasm32`, plain `-O0` objects with no
 /// LTO) follow the same default (`BLOOD_DEV_CC=clang` / `BLOOD_TEST_CC=clang` or a pinned
 /// `BLOOD_CC` keep clang; `=libllvm` opts in on eligible non-Windows hosts even when `BLOOD_CC`
@@ -103,7 +104,7 @@ priv enum InProcessMode { Off, Auto, Explicit }
 /// (such as `"DEV_CC"` or `"TEST_CC"`).
 priv fn build_in_process_for(target: str, knob_suffix: str) -> InProcessMode needs { std.os.Libc } {
     let .Some(pt) = cc_target_resolved(target) else { return .Off }
-    if std.os.windows() || pt.is_coff() || pt.is_android() { return .Off }
+    if std.os.windows() || pt.is_coff() || pt.is_android() || pt.is_bare() { return .Off }
     let knob = provide { std.sys.SystemEnv } { std.sys.env_knob(knob_suffix) } ?? ""
     if knob == "libllvm" { return .Explicit }
     if !std.os.linux() || blood.drive_core.env_text("BLOOD_CC") != "" { return .Off }
@@ -115,7 +116,8 @@ priv fn build_in_process_for(target: str, knob_suffix: str) -> InProcessMode nee
 /// is not pinned; `BLOOD_DEV_CC=clang` opts out, and `BLOOD_DEV_CC=libllvm` wins over a pinned
 /// `BLOOD_CC` on eligible non-Windows hosts. macOS stays on parallel
 /// Apple `clang` unless opted in via `BLOOD_DEV_CC=libllvm` (matching
-/// `test_build_in_process_for`), and Android targets stay on the NDK `clang`.
+/// `test_build_in_process_for`), Android targets stay on the NDK `clang`, and bare targets stay on
+/// `clang` even when `BLOOD_DEV_CC=libllvm` is set.
 pub fn dev_build_in_process_for(target: str) -> bool needs { std.os.Libc } {
     !(build_in_process_for(target, "DEV_CC") is .Off)
 }
@@ -125,7 +127,8 @@ pub fn dev_build_in_process_for(target: str) -> bool needs { std.os.Libc } {
 /// is not pinned; `BLOOD_TEST_CC=clang` opts out, and `BLOOD_TEST_CC=libllvm` wins over a pinned
 /// `BLOOD_CC` on eligible non-Windows hosts (Wasm Release stays on clang for ThinLTO bitcode in
 /// `release_build_in_process_with`). macOS stays on parallel Apple `clang` unless opted in via
-/// `BLOOD_TEST_CC=libllvm`, and Android targets stay on the NDK `clang`.
+/// `BLOOD_TEST_CC=libllvm`, Android targets stay on the NDK `clang`, and bare targets stay on
+/// `clang` even when `BLOOD_TEST_CC=libllvm` is set.
 pub fn test_build_in_process_for(target: str) -> bool needs { std.os.Libc } {
     !(build_in_process_for(target, "TEST_CC") is .Off)
 }
@@ -137,9 +140,10 @@ priv fn release_build_in_process_with(target: str, lto: blood.drive_core.LtoMode
     let .Some(pt) = cc_target_resolved(target) else { return false }
     // COFF targets link through lld-link and this path is unmeasured there: keep clang.
     if std.os.windows() || pt.is_coff() { return false }
-    // Wasm Release is a ThinLTO link of clang bitcode and Android targets compile through the NDK
-    // clang matching its sibling ld.lld; keep clang instead of host libLLVM.
-    if pt.is_wasm() || pt.is_android() { return false }
+    // Wasm Release is a ThinLTO link of clang bitcode, Android targets compile through the NDK
+    // clang matching its sibling ld.lld, and bare targets have no measured in-process path; keep
+    // clang instead of host libLLVM.
+    if pt.is_wasm() || pt.is_android() || pt.is_bare() { return false }
     // `BLOOD_LTO` (thin or full) emits bitcode for the LTO link; libLLVM writes objects, so keep clang.
     if !(lto is blood.drive_core.LtoMode.Off) { return false }
     // PGO instruments or reads a profile in clang's own pipeline; libLLVM runs neither, so keep clang.

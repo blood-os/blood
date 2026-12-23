@@ -324,6 +324,10 @@ pub fn render_stage_ids_ll(target: str, record: Vec<u8>, attrs: compiler.TargetC
     let parsed = compiler.target_from_triple(target)
     let out = "source_filename = \"blood\"\n"
     match parsed {
+        .Some(t) if compiler.target_is_bare(t) => {
+            out.push("target datalayout = \"${compiler.shard_layout(t)}\"\n")
+            out.push("target triple = \"${target}\"\n")
+        }
         .Some(t) => compiler.push_target_header(mut out, t, target)
         .None => out.push("target triple = \"${target}\"\n")
     }
