@@ -4872,3 +4872,59 @@ test "trip-bounded accumulator uses pool.slot_elem_span for bounded Vec and sign
     )
     vdw_assert_elem_accum(m, f_slice, 3, .IntAddChecked)?
 }
+
+test "lazily cleared slot materialized in rewound short-circuit arm keeps canonical root across join" {
+    let types = vbx_types()
+    // Slots: 0=buf<u8> (type 6), 1=bool short-circuit flag (type 1), 2=u64 end (type 3).
+    // Regs: 0=bool cond, 1=slice (type 4), 2=u64 zero, 3=unit, 4=u64 len, 5=u64 end, 6=bool cmp, 7=bool flag, 8=bool true/false.
+    let slots: Vec<compiler.BirSlot> = [vdw_slot(0, 6), vdw_slot(1, 1), vdw_slot(2, 3)]
+    let blocks: Vec<compiler.BirBlock> = [
+        // bb0: expose buf slot 0 via writable BufSlice, then opaque call lazily clears slot 0, then branch on reg 0.
+        vdw_blk(0, [
+            vdw_bool(0, false),
+            vdw_u64(2, 0),
+            vdw_unit(3),
+            vdw_inst(.BufSlice { dst: 1, elem_ty: 2, place: vdw_place(0), start: 2, end: 2, writable: true, bounds: .Checked }),
+            vdw_inst(.Call { dst: 3, callee: 9, args: [] }),
+        ], vdw_br(0, 1, 2)),
+        // bb1: short-circuit true -> set flag = true -> bb5 (join)
+        vdw_blk(1, [
+            vdw_bool(8, true),
+            vdw_inst(.StorePlace { place: vdw_place(1), src: 8 }),
+        ], vdw_jmp(5)),
+        // bb2: read slot 0's len (lazily materializes slot 0 inside rewound arm), test end > len
+        vdw_blk(2, [
+            vdw_inst(.BufLen { dst: 4, source: .Place { place: vdw_place(0) } }),
+            vdw_inst(.LoadPlace { dst: 5, place: vdw_place(2) }),
+            vdw_inst(.Binary { dst: 6, operand_ty: 3, op: .Gt, lhs: 5, rhs: 4 }),
+        ], vdw_br(6, 3, 4)),
+        // bb3: end > len -> set flag = true -> bb5
+        vdw_blk(3, [
+            vdw_bool(8, true),
+            vdw_inst(.StorePlace { place: vdw_place(1), src: 8 }),
+        ], vdw_jmp(5)),
+        // bb4: end <= len -> set flag = false -> bb5
+        vdw_blk(4, [
+            vdw_bool(8, false),
+            vdw_inst(.StorePlace { place: vdw_place(1), src: 8 }),
+        ], vdw_jmp(5)),
+        // bb5 (join, idom = bb0 where slot 0 was lazily None): load flag and branch
+        vdw_blk(5, [
+            vdw_inst(.LoadPlace { dst: 7, place: vdw_place(1) }),
+        ], vdw_br(7, 7, 6)),
+        // bb6 (flag == false => end <= len(canonical root of slot 0)): BufSlice [0..end] must prove!
+        vdw_blk(6, [
+            vdw_inst(.LoadPlace { dst: 5, place: vdw_place(2) }),
+            vdw_inst(.BufSlice { dst: 1, elem_ty: 2, place: vdw_place(0), start: 2, end: 5, writable: true, bounds: .Checked }),
+        ], vdw_jmp(7)),
+        // bb7: return
+        vdw_blk(7, [], .Return { value: 3, origin: .None }),
+    ]
+    let f = vdw_fn(slots, [1, 4, 3, 0, 3, 3, 1, 1, 1], blocks)
+    let cfg = vbx_cfg(f)
+    let st = walk_bir_cfg_once(types, f, cfg, .Infer, [], true, false, false, [], [], [])?
+    let cand = f.clone()
+    walk_apply_edits(mut cand, st.edits)
+    assert cand.blocks[6].insts[1].op is .BufSlice { bounds: .Proved, .. }
+    let _ = walk_bir_cfg_once(types, cand, cfg, .Check, [], true, false, false, [], [], [])?
+}

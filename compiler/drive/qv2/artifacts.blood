@@ -1551,6 +1551,8 @@ fn qv2_artifacts(
         // Bankless IR export writes every shard and its bootstrap files without compiling objects.
         if emit_ir {
             prefetched = Map.new()
+            lazy = Qv2LazySites {}
+            sites = ImportSites {}
             blood.drive_core.advance_span(mut prof, mut phase, .Close)
             let prog = try { cs.closed_with_link(root.product, link)? } catch {
                 why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }

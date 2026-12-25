@@ -257,7 +257,7 @@ priv fn emit_charge_obj_counts(mut bd: blood.drive_core.EmitProfile, run: Compil
 /// `skip_empty_glue` keeps a bankless build from invoking clang for an empty glue bucket.
 /// A located build (`--symbols`, profile) renders each function shard under `inp.locate`.
 pub fn emit_direct_cold_shards(plan: ShardPlan, mut inp: DirectEmitInput, skip_empty_glue: bool) -> EmitPlan fails { EmitFault } {
-    emit_direct_cold_plan(plan, mut inp, skip_empty_glue)?.0
+    emit_direct_cold_plan_with(plan, mut inp, skip_empty_glue, false)?.0
 }
 
 /// The one glue pool a cold plan rendered its glue buckets from: every hoisted body and support
@@ -269,6 +269,10 @@ pub struct DirectColdGlue { pool: GluePool, refs: Map<str, blood.Hash> }
 /// `emit_direct_cold_shards` and the per-bucket glue each function shard hoisted, so a receipt
 /// can carry the glue bodies its cached function calls into, and the pool they were merged into.
 pub fn emit_direct_cold_plan(plan: ShardPlan, mut inp: DirectEmitInput, skip_empty_glue: bool) -> (EmitPlan, Vec<DirectBuiltShard>, DirectColdGlue) fails { EmitFault } {
+    emit_direct_cold_plan_with(plan, mut inp, skip_empty_glue, true)?
+}
+
+priv fn emit_direct_cold_plan_with(plan: ShardPlan, mut inp: DirectEmitInput, skip_empty_glue: bool, keep_built: bool) -> (EmitPlan, Vec<DirectBuiltShard>, DirectColdGlue) fails { EmitFault } {
     if inp.sanitizer.is_enabled() {
         inp.table.emitter = compiler.unit_emitter_id_sanitizer(inp.table.emitter, inp.sanitizer)
     }
@@ -300,14 +304,14 @@ pub fn emit_direct_cold_plan(plan: ShardPlan, mut inp: DirectEmitInput, skip_emp
     let n_built = built.len()
     let fns = Map.with_capacity<ShardBucket, EmittedUnit>(n_built)
     let renders: u64 = 0
-    let built_shards: Vec<DirectBuiltShard> = Vec.with_capacity(n_built)
+    let built_shards: Vec<DirectBuiltShard> = if keep_built { Vec.with_capacity(n_built) } else { [] }
     while built.len() > 0 {
         let b = built.pop() ?? break
         renders += b.renders
         emit_record_glue_pool_keyed(mut pool, mut glue_keys, b.glue_defs, b.glue_refs, b.glue_support)?
         let ir = std.mem.replace<str>(mut b.ir, "")
         fns.insert(b.bucket, EmittedUnit { name: b.name.clone(), ir: move ir, key: b.key, bytes_hex: b.bytes_hex.clone(), shared: [] })
-        built_shards.push(move b)
+        if keep_built { built_shards.push(move b) }
     }
     let total_defs = pool.defs.len()
     let glue_cap = total_defs / EMIT_GLUE_SHARD_COUNT.to_u64()
@@ -370,7 +374,7 @@ pub fn emit_direct_cold_plan(plan: ShardPlan, mut inp: DirectEmitInput, skip_emp
     }
     assert side_at.len() == 0u64 && side.len() == 0u64
     // The bucket bodies go back into the pool they were drained from, moved, not copied.
-    if total_defs > 0u64 {
+    if keep_built && total_defs > 0u64 {
         pool.defs = Map.with_capacity<str, compiler.IrGlueDef>(total_defs)
         for bucket in mut glue {
             while bucket.len() > 0 {

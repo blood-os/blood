@@ -298,9 +298,13 @@ pub fn emit_ir_export(mut disk: blood.drive_core.Disk, move prog: blood.query.Cl
     let sid = if prog.entry_abi is compiler.EntryAbi.Library { Option<EmittedUnit>.None } else { stage_ids_unit(prog, cfg)? }
     let (plan, inp, _, _) = emit_build_direct_input(move prog, purpose, cc_path, cc, "", emitter, emit_width(), Option<str>.None)?
     let rendered = emit_direct_cold_shards(plan, mut inp, false)?
+    emit_release_direct_input(mut inp)
     let cflags = std.text.join(cc.flags, " ")
     let man = "schema: b2.seed.ir.v1\nentry: $entry\ntarget: $target\ncc: ${cc.version}\ncc-path: $cc_path\ncflags: $cflags\n"
     let units: Vec<EmittedUnit> = move rendered.units
     if sid is .Some(u) { units.push(u) }
-    emit_ir_files(mut disk, out_dir, target, cc, link, mut man, units)?
+    let report = emit_ir_files(mut disk, out_dir, target, cc, link, mut man, units)?
+    units = []
+    let _ = std.rt.trim_heap()
+    report
 }
