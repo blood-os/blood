@@ -598,6 +598,8 @@ priv fn pkg_link_ok(section: str, field: str, v: str) -> bool {
             return true
         }
         if v.starts_with("-L") { return pkg_flag_dir(v[2u64..v.len()]) }
+        if v.starts_with("-Wl,-T,") { return pkg_link_confined(v[7u64..v.len()]) }
+        if v.starts_with("-Wl,-e,") { return pkg_flag_word(v[7u64..v.len()], 0) }
         let target: RpathTarget = if section == "macos" { .MachO } else { .Other }
         v.starts_with("-Wl,-rpath,") && pkg_rpath_ok(v[11u64..v.len()], target)
     } else if field == "libs" {
@@ -617,6 +619,7 @@ priv fn pkg_link_ok(section: str, field: str, v: str) -> bool {
 /// stays inside its package or one system header tree.
 pub fn c_flag_allowed(v: str, resolved: bool) -> bool {
     if v == "-fobjc-arc" || v == "-fno-objc-arc" || v == "-fPIC" || v == "-fvisibility=hidden"
+        || v == "-ffreestanding" || v == "-mno-red-zone" || v == "-mgeneral-regs-only"
         || v == "-ffp-contract=off" || v == "-fno-fast-math" || v == "-fno-strict-aliasing"
         || v == "-fno-common" || v == "-fwrapv" || v == "-ffunction-sections"
         || v == "-fdata-sections" || v == "-fno-unwind-tables"

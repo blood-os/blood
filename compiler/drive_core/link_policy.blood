@@ -118,6 +118,22 @@ pub fn link_is_linux_elf(target: Target) -> bool {
     target.is_elf() && target.is_linux()
 }
 
+/// Whether `target` builds ELF static archives (`--staticlib`): Linux ELF (GNU or musl) and bare ELF.
+pub fn link_is_elf_archive(target: Target) -> bool {
+    link_is_linux_elf(target) || (target.is_elf() && target.is_bare())
+}
+
+/// Why linking `kind` is refused on a bare target, or `.None` when allowed (non-bare targets and
+/// `LinkKind.StaticLib` return `.None`; callers check archive support via [[link_is_elf_archive]]).
+pub fn link_bare_refusal(target: Target, kind: LinkKind) -> Option<str> {
+    if !target.is_bare() { return .None }
+    match kind {
+        .StaticLib => .None
+        .Executable => .None
+        .CDylib | .Dylib | .HostExport => .Some("dynamic and host-export images are not supported on ${target.triple()}: pass --staticlib or --emit-ir")
+    }
+}
+
 /// Whether `target` emits WebAssembly (`compiler.ObjFormat.Wasm`), which links through `wasm-ld`
 /// alone: no C driver, no `-Wl,` prefix, no C library, no ELF section rules.
 pub fn link_is_wasm(target: Target) -> bool {
