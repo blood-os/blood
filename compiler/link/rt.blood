@@ -213,6 +213,12 @@ pub fn rt_need_bit(need: RtNeed) -> u64 {
 
 pub fn rt_buf_flush_bits() -> u64 { rt_need_bit(RtNeed.BufGlue) | rt_need_bit(RtNeed.Flush) }
 pub fn rt_str_flush_bits() -> u64 { rt_need_bit(RtNeed.StrGlue) | rt_need_bit(RtNeed.Flush) }
+/// Runtime helper bits safe for bare-metal targets (`none-x64` / `none-arm64`) using the
+/// direct `malloc`/`calloc`/`realloc`/`free` paths in `std/rt/buf.blood` (`target_os() >= 3u8`).
+pub fn rt_bare_buf_bits() -> u64 {
+    rt_need_bit(.BufGlue) | rt_need_bit(.Flush) | rt_need_bit(.Grow) | rt_need_bit(.Regrow)
+        | rt_need_bit(.AllocExact) | rt_need_bit(.RtAlloc) | rt_need_bit(.RtFree)
+}
 pub fn rt_type_mask() -> u64 { rt_buf_flush_bits() | rt_need_bit(RtNeed.StrGlue) | rt_need_bit(RtNeed.CellGlue) | rt_need_bit(RtNeed.BoxAlloc) }
 
 /// Bitmask of every conditional runtime need (`rt_is_conditional_need`).

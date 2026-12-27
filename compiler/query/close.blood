@@ -3879,11 +3879,14 @@ priv fn close_is_bare_triple(triple: str) -> bool {
     close_runtime_policy_for(triple) is .OmitBareStrFlush
 }
 
-/// Drop eager hosted `std.rt.*` roots from a bare target's unit/emit closure while leaving the
-/// full `CloseTarget.runtime` intact on `runtime_target_key()` for host-side const baking and derivers.
+/// Retain only the bare-safe buffer runtime roots (`rt_bare_buf_bits()`) in a bare target's
+/// unit/emit closure while leaving the full `CloseTarget.runtime` intact on `runtime_target_key()`
+/// for host-side const baking and derivers.
 priv fn close_emit_target(move target: CloseTarget) -> CloseTarget {
     if close_is_bare_triple(target.triple) {
-        return CloseTarget { runtime: [], ..target }
+        let keep_mask = blood.link.rt_bare_buf_bits()
+        let runtime = [r.clone() for r in target.runtime if blood.link.rt_need_of(r.name) is .Some(n) && (blood.link.rt_need_bit(n) & keep_mask) != 0]
+        return CloseTarget { runtime, ..target }
     }
     target
 }

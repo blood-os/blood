@@ -42,15 +42,15 @@ pub shareable extern service std.rt.RtSys {
     /// `bytes` bytes aligned to `align`, at `mem`, returning 0 on success. Buffer blocks carry
     /// 64-byte-aligned items, so the block's own base has to be 64-byte aligned and `malloc`,
     /// which promises 16, is not enough.
-    @target(os: "linux", os: "macos", os: "wasm") fn posix_memalign(mut mem: u64, align: u64, bytes: u64) -> i32 = "posix_memalign";
+    @target(os: "linux", os: "macos", os: "wasm", os: "none") fn posix_memalign(mut mem: u64, align: u64, bytes: u64) -> i32 = "posix_memalign";
     /// The `malloc` block at `p` resized to `bytes`, its bytes kept up to the shorter of the two,
     /// or zero (and `p` untouched) when the host refuses. A large block may move by remapping its
     /// pages instead of copying them; only [[buf_resize]] calls it.
-    @target(os: "linux", os: "macos", os: "wasm") priv fn realloc(p: u64, bytes: u64) -> u64 = "realloc";
+    @target(os: "linux", os: "macos", os: "wasm", os: "none") priv fn realloc(p: u64, bytes: u64) -> u64 = "realloc";
     /// `count` items of `size` bytes the host has zeroed, or zero when it refuses. A large fresh
     /// block comes back from pages the host never wrote, so it costs no fill; only
     /// [[buf_alloc_zeroed_buf]] calls it.
-    @target(os: "linux", os: "macos", os: "wasm") priv fn calloc(count: u64, size: u64) -> u64 = "calloc";
+    @target(os: "linux", os: "macos", os: "wasm", os: "none") priv fn calloc(count: u64, size: u64) -> u64 = "calloc";
     /// `bytes` bytes at `hint` (0: the host chooses) with `prot` protection and `flags`
     /// mapping, or every address bit set when the host refuses. `fd` backs the mapping,
     /// or -1 for an anonymous one. Used by the file mappings below and sibling `std` runtime

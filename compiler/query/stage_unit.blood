@@ -755,7 +755,7 @@ priv fn unit_layouts<R: blood_core.Reads + FrontReads>(mut ctx: R, mut scope: Un
             .Struct { types, .. } | .Enum { types, .. } => scope.needs_bits = scope.needs_bits | blood.link.direct_type_bits(types)
         }
         if policy is .OmitBareStrFlush {
-            match finish_nom_has_cells(nom) {
+            match blood.link.nominal_has_rec_cells(nom) {
                 .Some(true) => scope.needs_bits = scope.needs_bits | blood.link.rt_buf_flush_bits()
                 .Some(false) => ()
                 .None => fail blood_core.ReadFault.Inconsistent
@@ -802,6 +802,16 @@ priv fn refine_unit_utf8_needs(env: blood.link.DirectEmitEnv, dec: blood.link.De
         }
     }
     base
+}
+
+priv fn bound_rt_bits(rt_by_name: Map<str, blood.link.UnitId>) -> u64 {
+    let bits: u64 = 0
+    for name in rt_by_name.keys_view() {
+        if blood.link.rt_need_of(name) is .Some(need) {
+            bits = bits | blood.link.rt_need_bit(need)
+        }
+    }
+    bits
 }
 
 priv fn bare_missing_runtime_reason(triple: str, policy: CloseRuntimePolicy, needs_bits: u64) -> Option<str> {
@@ -932,7 +942,8 @@ priv fn unit_project_with<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
             // "unresolved runtime marker" for `PerfCounter.NowNs` or `RT_MARKERS`.
             unit_bind_refs(mut raw_dec.refs, scope.ids)?
             let exact_bits = refine_unit_utf8_needs(scope.env, raw_dec, scope.needs_bits)
-            if bare_missing_runtime_reason(target.triple, rt_policy, exact_bits) is .Some(why) {
+            let unmet_bits = exact_bits & ~bound_rt_bits(scope.env.rt_by_name)
+            if bare_missing_runtime_reason(target.triple, rt_policy, unmet_bits) is .Some(why) {
                 return close_refused(display_name(body.name), why)
             }
         }

@@ -1111,7 +1111,7 @@ test "K2 build targets admit wasm, Apple app, library, header, IR and state flag
     assert header_rule is Option.Some(why) && why == "--emit-header requires --cdylib or --staticlib"
     let app_rule = qv2_link_refusal(.Executable, "aarch64-apple-ios", Option.None)
     assert app_rule is Option.Some(why) && why == "Apple app targets build static archives only: pass --staticlib"
-    for ok in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "linux-x64", "linux-arm64", "none-x64", "x86_64-unknown-none"] {
+    for ok in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "linux-x64", "linux-arm64", "none-x64", "x86_64-unknown-none", "none-arm64", "aarch64-unknown-none"] {
         assert qv2_link_refusal(.StaticLib, ok, Option.None) is Option.None
     }
     assert qv2_link_refusal(.StaticLib, "none-x64", Option.Some("k.h")) is Option.None
@@ -1146,7 +1146,7 @@ test "K2 build targets admit wasm, Apple app, library, header, IR and state flag
     assert bad_rule is Option.Some(why) && why.contains("unrecognized target 'linux-armv7'") && why.contains("\nsupported: ") && why.contains("linux-x64") && why.contains("android-arm64") && why.contains("none-x64")
 }
 
-test "none-x64 --staticlib keeps comptime runtime, OS helpers return false, and refuses runtime Vec and live std.os.target" {
+test "none-x64 and none-arm64 --staticlib keep comptime runtime and Vec, OS helpers return false, and refuse live std.os.target and Option<str> C returns" {
     if std.os.windows() { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         if !std.os.linux() && blood.drive_core.elf_staticlib_ar_program(blood.drive_core.cc_program()) is .None { return }
@@ -1200,11 +1200,15 @@ const HELPERS_OK: u8 = check_helpers();
         let bad_os = tgt_run_with_std(tgt_inv("$dir/db", Command.Build { entry: "kern", out: "$dir/libbados.a", target: "none-x64", kind: .StaticLib }), dir, mut std_lib, std_id)?
         assert bad_os.code != 0 && bad_os.text.contains("os_tag 4")
         std.os.remove_all("$dir/src/bad_os.blood")?
-        // A bare unit that actually uses Vec at run time must be refused naming both the unit and missing runtime helper.
-        tgt_write("$dir/src/bad_vec.blood", "namespace kern;\n@export(\"bare_vec\") pub fn bare_vec() -> u64 { let v: Vec<u64> = Vec.new(); v.push(1u64); v.len() }\n")?
-        let bad = tgt_run_with_std(tgt_inv("$dir/db", Command.Build { entry: "kern", out: "$dir/libbad.a", target: "none-x64", kind: .StaticLib }), dir, mut std_lib, std_id)?
-        assert bad.code != 0 && bad.text.contains("bare_vec") && bad.text.contains("std.rt.buf_")
-        std.os.remove_all("$dir/src/bad_vec.blood")?
+        // A bare unit using Vec at run time builds via the direct OS-free buf allocator (`target_os() >= 3u8`).
+        tgt_write("$dir/src/ok_vec.blood", "namespace kern;\n@export(\"bare_vec\") pub fn bare_vec() -> u64 { let v: Vec<u64> = Vec.new(); v.push(1u64); v.len() }\n")?
+        let ok_vec = tgt_run_with_std(tgt_inv("$dir/db", Command.Build { entry: "kern", out: "$dir/libvec.a", target: "none-x64", kind: .StaticLib }), dir, mut std_lib, std_id)?
+        if ok_vec.code != 0 { std.os.eprint(ok_vec.text) ?? () }
+        assert ok_vec.code == 0 && std.sys.Fs.exists("$dir/libvec.a")?
+        let ok_vec_arm64 = tgt_run_with_std(tgt_inv("$dir/db", Command.Build { entry: "kern", out: "$dir/libvec-arm64.a", target: "none-arm64", kind: .StaticLib }), dir, mut std_lib, std_id)?
+        if ok_vec_arm64.code != 0 { std.os.eprint(ok_vec_arm64.text) ?? () }
+        assert ok_vec_arm64.code == 0 && std.sys.Fs.exists("$dir/libvec-arm64.a")?
+        std.os.remove_all("$dir/src/ok_vec.blood")?
         // C calls requiring UTF-8 validation (Option<str> return) stay refused naming std.rt.str_utf8_valid;
         // StringPool out-sinks and view str callbacks are also covered at the BIR unit layer in close_finish_tests.
         tgt_write("$dir/src/bad_cstr.blood", "namespace kern;\nextern service CStrC { fn peek() -> Option<str> = \"bare_peek\"; }\n@export(\"bare_cstr\") pub fn bare_cstr() -> u64 needs { CStrC } { match CStrC.peek() { .Some(s) => s.len(), .None => 0 } }\n")?
