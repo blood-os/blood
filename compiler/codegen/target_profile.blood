@@ -203,6 +203,7 @@ pub enum LlvmTarget {
     Aarch64WatchosSimulator,
     Aarch64Android,
     X86_64None,
+    Aarch64None,
 }
 
 /// The instruction set a target's emitted code runs on.
@@ -334,8 +335,8 @@ pub struct TargetProfile {
     endian: Endian,
 }
 
-/// All nineteen machine profiles in canonical order, projected from [[TargetSpec.profile]].
-pub const TARGET_PROFILES: [TargetProfile; 19] = [
+/// All twenty machine profiles in canonical order, projected from [[TargetSpec.profile]].
+pub const TARGET_PROFILES: [TargetProfile; 20] = [
     target_profile(.Aarch64MacOs), target_profile(.X86_64MacOs),
     target_profile(.X86_64Linux), target_profile(.Aarch64Linux),
     target_profile(.X86_64Windows), target_profile(.Aarch64Windows),
@@ -345,7 +346,7 @@ pub const TARGET_PROFILES: [TargetProfile; 19] = [
     target_profile(.Aarch64TvosSimulator), target_profile(.Aarch64Xros),
     target_profile(.Aarch64XrosSimulator), target_profile(.Aarch64Watchos),
     target_profile(.Aarch64WatchosSimulator), target_profile(.Aarch64Android),
-    target_profile(.X86_64None),
+    target_profile(.X86_64None), target_profile(.Aarch64None),
 ]
 
 /// The `TargetProfile` for `t`, projected via [[TargetSpec.profile]] with zero heap allocation.
@@ -376,6 +377,7 @@ priv fn target_names(t: LlvmTarget) -> (str, str) {
             ("watchos-sim-arm64", "arm64-apple-watchos10.4-simulator"),
         LlvmTarget.Aarch64Android => ("android-arm64", "aarch64-unknown-linux-android28"),
         LlvmTarget.X86_64None => ("none-x64", "x86_64-unknown-none"),
+        LlvmTarget.Aarch64None => ("none-arm64", "aarch64-unknown-none"),
     }
 }
 
@@ -574,7 +576,7 @@ pub enum DarwinTarget { MacOs(NativeArch), App(AppleApp) }
 pub enum WasmEnv { Freestanding, WasiP1 }
 
 /// Closed, valid-by-construction compilation target.
-/// Exact cardinality: 2 macOS + 9 Apple app + 4 Linux + 2 Windows + 1 Android + 2 Wasm32 + 1 Bare = 21.
+/// Exact cardinality: 2 macOS + 9 Apple app + 4 Linux + 2 Windows + 1 Android + 2 Wasm32 + 2 Bare = 22.
 @derive(std.Eq, std.Ord, std.Show, bind.Pack, Copy)
 pub enum TargetSpec {
     Darwin(DarwinTarget),
@@ -628,6 +630,7 @@ pub fn TargetSpec.from_llvm(t: LlvmTarget) -> TargetSpec {
         .Aarch64WatchosSimulator => TargetSpec.apple_app(.WatchOs(.Simulator)),
         .Aarch64Android => .Android,
         .X86_64None => TargetSpec.bare(.X86_64),
+        .Aarch64None => TargetSpec.bare(.Aarch64),
     }
 }
 
@@ -653,6 +656,7 @@ pub fn TargetSpec.llvm_target(s: TargetSpec) -> LlvmTarget {
         .Wasm32(.Freestanding) => .Wasm32Unknown,
         .Wasm32(.WasiP1) => .Wasm32Wasi,
         .Bare(.X86_64) => .X86_64None,
+        .Bare(.Aarch64) => .Aarch64None,
     }
 }
 
@@ -769,7 +773,7 @@ pub fn TargetSpec.profile(s: TargetSpec) -> TargetProfile {
         .Bare(.X86_64) =>
             (.Bare, .SysV64, .SignZeroExt, .ZeroExt, .ElfComdat, .Omitted),
         .Bare(.Aarch64) =>
-            (.Bare, .Aapcs64, .SignZeroExt, .ZeroExt, .ElfComdat, .Omitted),
+            (.Bare, .Aapcs64, .None, .None, .ElfComdat, .Omitted),
     }
     TargetProfile {
         target: s.llvm_target(), arch, os, ptr_width, c_abi, c_narrow_int_ext, c_bool_ext,

@@ -56,6 +56,8 @@ pub const WASM32_WASI: Target = Target { spec: compiler.TargetSpec.wasm32(.WasiP
 pub const ANDROID_ARM64: Target = Target { spec: .Android }
 /// Bare-metal x86-64 (ELF64, System V ABI, no operating system).
 pub const NONE_X64: Target = Target { spec: compiler.TargetSpec.bare(.X86_64) }
+/// Bare-metal AArch64 (ELF64, AAPCS64 ABI, no operating system).
+pub const NONE_ARM64: Target = Target { spec: compiler.TargetSpec.bare(.Aarch64) }
 
 /// Why `Target.parse` rejected its text: it names no target Blood builds for.
 @derive(std.Eq, std.Show)

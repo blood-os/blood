@@ -1410,6 +1410,8 @@ test "64-bit Linux runtime and entry C declarations emit nonlazybind; other targ
         ("aarch64-unknown-linux-android28", .Program, .No, 20),
         ("x86_64-unknown-none", .Library, .No, 12),
         ("x86_64-unknown-none", .Program, .No, 12),
+        ("aarch64-unknown-none", .Library, .No, 12),
+        ("aarch64-unknown-none", .Program, .No, 12),
         ("aarch64-apple-darwin", .Program, .No, 15),
     ]
     for (triple, mode, expect, min_n) in move rt_cases {

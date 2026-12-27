@@ -1853,7 +1853,7 @@ pub enum AapcsAlign { Declared, Unadjusted }
 /// AAPCS64 C.8 alignment rule for `t`: Linux ignores the record's own `@align`, while Darwin and
 /// Windows ARM64 honor it.
 pub fn aapcs_align_for(t: LlvmTarget) -> AapcsAlign {
-    if t is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android { AapcsAlign.Unadjusted } else { AapcsAlign.Declared }
+    if t is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64None { AapcsAlign.Unadjusted } else { AapcsAlign.Declared }
 }
 
 /// Unwrap a chain of single-field `@repr(transparent)` wrappers (without explicit `@align` on the

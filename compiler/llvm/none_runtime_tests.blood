@@ -12,5 +12,8 @@ entry:
     let bare = lower_bare_tls_ir(ir, "x86_64-unknown-none")
     assert !bare.contains("thread_local")
     assert bare.contains("%p = getelementptr i8, ptr @__blood_arena_base, i64 0")
+    let bare_arm64 = lower_bare_tls_ir(ir, "aarch64-unknown-none")
+    assert !bare_arm64.contains("thread_local")
+    assert bare_arm64.contains("%p = getelementptr i8, ptr @__blood_arena_base, i64 0")
     assert lower_bare_tls_ir(ir, "x86_64-unknown-linux-gnu") == ir
 }

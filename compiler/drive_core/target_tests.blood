@@ -75,6 +75,7 @@ priv fn target_test_cases() -> Vec<TargetSpecCase> {
         },
         TargetSpecCase { target: ANDROID_ARM64, llvm_target: compiler.LlvmTarget.Aarch64Android, arch: compiler.TargetArch.Aarch64, os: compiler.TargetOsKind.Android, obj_format: compiler.ObjFormat.Elf, env: compiler.ParsedEnv.Android, short: "android-arm64", triple: "aarch64-unknown-linux-android28" },
         TargetSpecCase { target: NONE_X64, llvm_target: .X86_64None, arch: .X86_64, os: .Bare, obj_format: .Elf, env: .Bare, short: "none-x64", triple: "x86_64-unknown-none" },
+        TargetSpecCase { target: NONE_ARM64, llvm_target: .Aarch64None, arch: .Aarch64, os: .Bare, obj_format: .Elf, env: .Bare, short: "none-arm64", triple: "aarch64-unknown-none" },
     ]
 }
 
@@ -149,6 +150,12 @@ test "every target's short name and canonical triple parse back to the same targ
     assert NONE_X64.triple() == "x86_64-unknown-none"
     assert NONE_X64.is_elf() && NONE_X64.is_bare() && !NONE_X64.is_linux() && !NONE_X64.is_android()
     assert !NONE_X64.is_apple() && !NONE_X64.is_windows() && !NONE_X64.is_coff() && !NONE_X64.is_wasm() && !NONE_X64.is_musl()
+    for spell in ["none-arm64", "aarch64-unknown-none", "aarch64-unknown-none-elf", "aarch64-none", "arm64-none-elf"] {
+        assert Target.parse(spell)? == NONE_ARM64
+    }
+    assert NONE_ARM64.triple() == "aarch64-unknown-none"
+    assert NONE_ARM64.is_elf() && NONE_ARM64.is_bare() && !NONE_ARM64.is_linux() && !NONE_ARM64.is_android()
+    assert !NONE_ARM64.is_apple() && !NONE_ARM64.is_windows() && !NONE_ARM64.is_coff() && !NONE_ARM64.is_wasm() && !NONE_ARM64.is_musl()
     assert !WASM32_UNKNOWN.is_bare() && !LINUX_X64.is_bare()
 }
 
@@ -163,7 +170,7 @@ test "is_windows and is_coff answer from the codegen profile on every canonical 
         assert t.is_windows() == (t == WINDOWS_X64 || t == WINDOWS_ARM64)
         assert target_coff_no_alloc(t) == (t == WINDOWS_X64 || t == WINDOWS_ARM64)
         assert t.is_windows() == t.profile().is_windows() && t.is_coff() == t.profile().is_coff()
-        assert target_bare_no_alloc(t) == (t == NONE_X64) && t.is_bare() == t.profile().is_bare()
+        assert target_bare_no_alloc(t) == (t == NONE_X64 || t == NONE_ARM64) && t.is_bare() == t.profile().is_bare()
     }
 }
 
@@ -481,7 +488,7 @@ test "invalid names, bare architectures and unsupported combinations fail Target
     }
 }
 
-test "all twenty-one canonical targets differ in equality, ordering, hash, Show, triple and Pack bytes" {
+test "all twenty-two canonical targets differ in equality, ordering, hash, Show, triple and Pack bytes" {
     let a: Target = Target.parse("macos-arm64")?
     let b: Target = Target.parse("aarch64-apple-darwin")?
     assert a == b
@@ -493,7 +500,7 @@ test "all twenty-one canonical targets differ in equality, ordering, hash, Show,
     assert !(MACOS_ARM64 == MACOS_X64)
 
     let all = target_test_all_canonical()
-    assert all.len() == 21
+    assert all.len() == 22
     for i in 0..all.len() {
         let ti = all[i]
         assert Target.parse(ti.triple())? == ti
@@ -592,7 +599,7 @@ test "refuses x86_64 and wasm32 Apple app device, simulator and Catalyst triples
     }
 }
 
-test "cartesian arch-vendor-os-env matrix accepts only aliases of the twenty-one canonical targets" {
+test "cartesian arch-vendor-os-env matrix accepts only aliases of the twenty-two canonical targets" {
     let arches: [str; 3] = ["aarch64", "x86_64", "wasm32"]
     let vendors: [str; 3] = ["apple", "pc", "unknown"]
     let oses: [str; 10] = ["darwin", "linux", "windows", "wasi", "unknown", "ios", "tvos", "xros", "watchos", "none"]
@@ -601,6 +608,7 @@ test "cartesian arch-vendor-os-env matrix accepts only aliases of the twenty-one
     let accepted: u64 = 0
     let rejected: u64 = 0
     let saw_none: bool = false
+    let saw_none_arm64: bool = false
     for arch in arches {
         for vendor in vendors {
             for os in oses {
@@ -612,7 +620,8 @@ test "cartesian arch-vendor-os-env matrix accepts only aliases of the twenty-one
                             assert canonical.contains(t)
                             assert Target.parse(t.triple())? == t
                             if t == NONE_X64 { saw_none = true }
-                            if env == "elf" { assert os == "none" && t == NONE_X64 }
+                            if t == NONE_ARM64 { saw_none_arm64 = true }
+                            if env == "elf" { assert os == "none" && (t == NONE_X64 || t == NONE_ARM64) }
                         }
                         Option.None => {
                             rejected += 1
@@ -622,7 +631,7 @@ test "cartesian arch-vendor-os-env matrix accepts only aliases of the twenty-one
             }
         }
     }
-    assert saw_none && accepted > 0 && rejected > 0
+    assert saw_none && saw_none_arm64 && accepted > 0 && rejected > 0
     assert accepted + rejected == arches.len() * vendors.len() * oses.len() * envs.len()
 }
 

@@ -21,7 +21,7 @@ priv enum K2StdCloseReuse {
 }
 
 priv fn k2_target_os_bit(target: compiler.LlvmTarget) -> Option<u8> {
-    // Omit `.X86_64None`, Apple app destinations, and Android until dedicated sysroots exist.
+    // Omit `.X86_64None`, `.Aarch64None`, Apple app destinations, and Android until dedicated sysroots exist.
     match target {
         .X86_64Linux | .Aarch64Linux
         | .Aarch64MacOs | .X86_64MacOs

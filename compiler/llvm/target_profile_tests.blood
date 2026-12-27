@@ -1,4 +1,4 @@
-/// Tests for `target_profile.blood`: all 19 `TARGET_PROFILES` rows and their pinned answers, the
+/// Tests for `target_profile.blood`: all 20 `TARGET_PROFILES` rows and their pinned answers, the
 /// ten Apple arm64 destinations' SDK/triple/floor facts, unified triple parsing (versioned and unversioned Apple
 /// spellings), `CAbi`, `ObjFormat`, `BlameSection`, `ErrnoKind`, artifact extensions, and
 /// `bind.Pack` roundtrip.
@@ -14,9 +14,9 @@ priv fn tp_pack_roundtrip(p: TargetProfile) -> TargetProfile fails { std.Malform
     out
 }
 
-test "all 19 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjFormat, ErrnoKind, and artifact extensions" {
-    assert TARGET_PROFILES.len() == 19
-    for i in 0..19 {
+test "all 20 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjFormat, ErrnoKind, and artifact extensions" {
+    assert TARGET_PROFILES.len() == 20
+    for i in 0..20 {
         let p = TARGET_PROFILES[i]
         assert target_profile(p.target) == p
         assert target_from_name_or_triple(p.spelling()) == .Some(TargetSpec.from_llvm(p.target))
@@ -38,7 +38,7 @@ test "all 19 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjForm
         assert p.spelling().len > 0u64
         assert p.triple().len > 0u64
         assert tp_pack_roundtrip(p)? == p
-        for j in (i + 1)..19 {
+        for j in (i + 1)..20 {
             let q = TARGET_PROFILES[j]
             assert p.target != q.target
             assert p.spelling() != q.spelling()
@@ -134,6 +134,23 @@ test "all 19 TARGET_PROFILES rows agree on lookup, triple parsing, CAbi, ObjForm
     assert c_target_int_bits(LlvmTarget.X86_64None, CTargetIntKind.Size) == 64u64
     assert c_target_int_bits(LlvmTarget.X86_64None, CTargetIntKind.Nfds) == 32u64
     assert c_target_int_bits(LlvmTarget.X86_64None, CTargetIntKind.Off) == 64u64
+
+    // Bare-metal AArch64 (ELF64, AAPCS64, no OS, no errno, os_tag 4)
+    let ba = target_profile(LlvmTarget.Aarch64None)
+    assert ba.arch == .Aarch64 && ba.os == .Bare && ba.ptr_width == .B64
+    assert ba.c_abi == .Aapcs64 && ba.c_narrow_int_ext == .None && ba.c_bool_ext == .None
+    assert ba.obj_format == .Elf && ba.weak_strategy == .ElfComdat && ba.uses_comdat() && ba.endian == .Little
+    assert ba.errno is .None && ba.errno_fn_name() is .None
+    assert ba.exe_ext() == "" && ba.dylib_ext() == ".so" && ba.test_bin_ext() == ".bin"
+    assert ba.os_tag() == 4 && ba.is_bare() && target_is_arm64(LlvmTarget.Aarch64None)
+    assert !ba.is_darwin() && !ba.is_apple_app() && !ba.is_apple_arm64() && !ba.is_windows() && !ba.is_coff() && !ba.is_wasm()
+    assert ba.blame_section == .Omitted && ba.blame_section_name() == ""
+    assert aapcs_align_for(LlvmTarget.Aarch64None) is AapcsAlign.Unadjusted
+    assert shard_layout(LlvmTarget.Aarch64None) == shard_layout(LlvmTarget.Aarch64Linux)
+    assert c_target_int_bits(LlvmTarget.Aarch64None, CTargetIntKind.Long) == 64u64
+    assert c_target_int_bits(LlvmTarget.Aarch64None, CTargetIntKind.Size) == 64u64
+    assert c_target_int_bits(LlvmTarget.Aarch64None, CTargetIntKind.Nfds) == 32u64
+    assert c_target_int_bits(LlvmTarget.Aarch64None, CTargetIntKind.Off) == 64u64
 }
 
 priv const LAYOUT_APPLE_ARM64: str = "e-m:o-i64:64-i128:128-n32:64-S128"
@@ -142,7 +159,7 @@ priv const LAYOUT_WASM32: str = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n
 
 /// Every target's OS tag, default environment, `is_windows`, `is_coff`, C `long` and `off_t` bits,
 /// and data layout, spelled out so no derived rule can move one silently.
-priv const PINNED_TARGET_PROFILES: [(LlvmTarget, u8, ParsedEnv, bool, bool, u64, u64, str); 19] = [
+priv const PINNED_TARGET_PROFILES: [(LlvmTarget, u8, ParsedEnv, bool, bool, u64, u64, str); 20] = [
     (.Aarch64MacOs, 1, .Darwin, false, false, 64, 64, LAYOUT_APPLE_ARM64),
     (.X86_64MacOs, 1, .Darwin, false, false, 64, 64, "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"),
     (.X86_64Linux, 0, .Gnu, false, false, 64, 64, "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-f80:128-n8:16:32:64-S128"),
@@ -162,6 +179,7 @@ priv const PINNED_TARGET_PROFILES: [(LlvmTarget, u8, ParsedEnv, bool, bool, u64,
     (.Aarch64WatchosSimulator, 1, .Darwin, false, false, 64, 64, LAYOUT_APPLE_ARM64),
     (.Aarch64Android, 0, .Android, false, false, 64, 64, LAYOUT_ELF_ARM64),
     (.X86_64None, 4, .Bare, false, false, 64, 64, "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"),
+    (.Aarch64None, 4, .Bare, false, false, 64, 64, LAYOUT_ELF_ARM64),
 ]
 
 @budget(max_heap_allocs: 0)
@@ -459,7 +477,9 @@ test "unified target_from_triple accepts versioned and unversioned Apple app tri
         "x86_64-pc-none", "x86_64-apple-none", "x86_64-redhat-none",
         "x86_64-unknown-none-gnu", "x86_64-unknown-none-musl", "x86_64-unknown-none-simulator",
         "x86_64-unknown-none-macabi", "x86_64-none-none", "x86_64-unknown-none-none",
-        "x86_64-unknown-unknown", "wasm32-unknown-none", "aarch64-unknown-none",
+        "x86_64-unknown-unknown", "wasm32-unknown-none",
+        "aarch64-pc-none", "aarch64-apple-none", "aarch64-unknown-none-gnu",
+        "aarch64-unknown-none-musl", "aarch64-unknown-none-android28",
         "x86_64-unknown-linux-elf", "x86_64-elf-linux",
         "", " ", "x86_64-apple-linux", "wasm32-pc-unknown", "aarch64-apple-darwin.", "aarch64-windows-gnu",
         "x86_64-linux-msvc", "wasm32-wasip", "arm64-unknown-ios", "x86_64-apple-ios", "arm64-apple-ios-msvc",

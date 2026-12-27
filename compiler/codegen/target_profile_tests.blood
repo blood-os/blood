@@ -25,8 +25,8 @@ priv fn project_target_spec_no_alloc(s: TargetSpec) -> (TargetProfile, ParsedEnv
     (s.profile(), s.env(), s.default_cpu_flag())
 }
 
-test "TargetSpec covers all 21 distinct targets with zero-alloc projections and Pack roundtrip" {
-    let specs: [TargetSpec; 21] = [
+test "TargetSpec covers all 22 distinct targets with zero-alloc projections and Pack roundtrip" {
+    let specs: [TargetSpec; 22] = [
         TargetSpec.macos(.Aarch64), TargetSpec.macos(.X86_64),
         TargetSpec.apple_app(.Ios(.Device)), TargetSpec.apple_app(.Ios(.Simulator)),
         TargetSpec.apple_app(.MacCatalyst),
@@ -38,7 +38,7 @@ test "TargetSpec covers all 21 distinct targets with zero-alloc projections and 
         TargetSpec.windows(.X86_64), TargetSpec.windows(.Aarch64),
         .Android,
         TargetSpec.wasm32(.Freestanding), TargetSpec.wasm32(.WasiP1),
-        TargetSpec.bare(.X86_64),
+        TargetSpec.bare(.X86_64), TargetSpec.bare(.Aarch64),
     ]
     for i in 0..specs.len() {
         let s = specs[i]
