@@ -2872,7 +2872,7 @@ pub fn buf_alloc_zeroed_buf(want: u64, elem_size: u64, site: u64) -> u64 {
 @overflow(trap)
 pub fn buf_alloc_zeroed_buf_aligned(want: u64, elem_size: u64, elem_align: u64, site: u64) -> u64 {
     let (_, total): (u64, u64) = buf_alloc_spanned(want, elem_size, site);
-    if std.os.target_os() == 2u8 {
+    if std.os.target_os() == 2u8 || std.os.target_os() == 4u8 {
         let fresh: u64 = buf_block(total, elem_align);
         if fresh == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
         buf_heap_bytes_add(total);
@@ -3210,7 +3210,7 @@ priv fn buf_resize_take_warm(data: u64, cap: u64, keep: u64, new_cap: u64, k: u6
 /// past a block; a caller whose `keep` fits both blocks is unchanged.
 @overflow(trap)
 priv fn buf_resize_aligned(data: u64, cap: u64, keep: u64, new_cap: u64, k: u64, elem_size: u64, elem_align: u64, site: u64, flags: u64) -> u64 {
-    if std.os.target_os() != 2u8 && buf_reallocs_flags(data, cap, new_cap, elem_size, elem_align, flags) {
+    if std.os.target_os() != 2u8 && std.os.target_os() != 4u8 && buf_reallocs_flags(data, cap, new_cap, elem_size, elem_align, flags) {
         if std.os.target_os() < 3u8
             && k >= BUF_CACHE_CELL_CLASSES && k < BUF_CACHE_CLASSES
             && (flags & CACHE_PROF_SITES_ON) == 0u64 {
@@ -3243,7 +3243,7 @@ priv fn buf_resize_aligned(data: u64, cap: u64, keep: u64, new_cap: u64, k: u64,
 /// the logical guard word still sits at `items_bytes`.
 @overflow(trap)
 priv fn buf_resize_realloc(data: u64, new_cap: u64, k: u64, elem_size: u64, site: u64, flags: u64) -> u64 {
-    if std.os.target_os() == 2u8 {
+    if std.os.target_os() == 2u8 || std.os.target_os() == 4u8 {
         rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site);
         return 0u64
     }
