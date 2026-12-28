@@ -129,12 +129,12 @@ priv fn masked_def() -> blood.Def {
     d
 }
 
-/// A `@target` mask has one bit per row in `blood.TARGET_OS_WORDS` (Linux, macOS,
-/// Windows, WASM, none): every named mask `1..=31` round-trips on the wire, `255` stays the all-OS
+/// A `@target` mask has one bit per row in `blood.TARGET_OS_WORDS` (Linux, macOS, Windows, WASM,
+/// FreeBSD, none): every named mask `1..=63` round-trips on the wire, `255` stays the all-OS
 /// sentinel with no mask byte, and every other written mask is refused both ways.
-test "a foreign op's @target mask is 1..=31 on the wire" {
+test "a foreign op's @target mask is 1..=63 on the wire" {
     let d = masked_def()
-    for n: u64 in 1..32u64 {
+    for n: u64 in 1..64u64 {
         let mask = n.to_u8()
         let out: Vec<u8> = []
         put_sigs(d, [masked_op(mask)], mut out, SigKind.Service)?

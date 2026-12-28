@@ -1519,28 +1519,26 @@ test "items more @target on a @c_fn sets its mask, and refuses it on a plain fn 
     }
 }
 
-/// Every `@target` word maps to its bit in the one `blood.TARGET_OS_WORDS` table (keyed by OS
-/// tag), each combination of words resolves to the same 1..=31 mask, and an unknown word keeps the
+/// Every `@target` word maps to its bit in the one `blood.TARGET_OS_WORDS` table (indexed by OS
+/// tag), each combination of words resolves to the same mask, and an unknown word keeps the
 /// exact refusal.
-test "target OS words come from the tag-keyed table and resolve to their bits" {
-    let tags: [u8; 5] = [0u8, 1u8, 2u8, 3u8, 4u8]
-    let words: [str; 5] = ["linux", "macos", "windows", "wasm", "none"]
-    let bits: [u8; 5] = [1u8, 2u8, 4u8, 8u8, 16u8]
-    assert blood.TARGET_OS_WORDS.len() == 5 && blood.TARGET_OS_MASK == 31u8
-    for i in 0..5 {
-        assert blood.TARGET_OS_WORDS[i].tag == tags[i]
+test "target OS words resolve to their wire bits in ABI tag order" {
+    let words: [str; 6] = ["linux", "macos", "windows", "wasm", "freebsd", "none"]
+    let bits: [u8; 6] = [1u8, 2u8, 4u8, 8u8, 16u8, 32u8]
+    assert blood.TARGET_OS_WORDS.len() == 6 && blood.TARGET_OS_MASK == 63u8
+    for i in 0..words.len() {
         assert blood.TARGET_OS_WORDS[i].word == words[i]
         assert blood.TARGET_OS_WORDS[i].bit == bits[i]
-        assert blood.target_os_bit(tags[i]) == bits[i]
+        assert blood.target_os_bit(i.to_u8()) == bits[i]
     }
-    assert blood.target_os_bit(5u8) == 0u8
-    for n in 1..32u64 {
+    assert blood.target_os_bit(6u8) == 0u8
+    for n in 1..64u64 {
         let mask = n.to_u8()
         let attrs: str = ""
-        for i in 0..5 {
+        for i in 0..words.len() {
             if (mask & bits[i]) != 0u8 {
                 if attrs.len() > 0 { attrs.push(", ") }
-                attrs.push("os = \"${words[i]}\"")
+                attrs.push("os: \"${words[i]}\"")
             }
         }
         let d = spec_resolve("namespace app; @target(${attrs}) extern service S { fn f() -> i32 = \"f\"; }", spec_names([]))?
@@ -1557,7 +1555,7 @@ test "target OS words come from the tag-keyed table and resolve to their bits" {
         false
     } catch {
         blood.Rejected { diags } => diags.len() == 1 && diags[0].code is blood.Code.UnsupportedType && match diags[0].args[0] {
-            blood.DiagArg.Word { text } => text == "@target takes os: \"linux\", \"macos\", \"windows\", \"wasm\" or \"none\", one or more times"
+            blood.DiagArg.Word { text } => text == "@target takes os: \"linux\", \"macos\", \"windows\", \"wasm\", \"freebsd\" or \"none\", one or more times"
             _ => false
         }
         blood.Unsupported { .. } => false

@@ -99,11 +99,11 @@ pub const TARGET_OS_SEED_COUNT: u64 = 4
 
 /// Canonical `std.os.Os` variant names in ABI tag order (`0..=4`).
 /// `std.os.Os` stays at the first 4 variants until a pinned seed carries this bridge; the planned
-/// 5th variant is named `Bare` to avoid colliding with `Option.None` in leading-dot position.
-pub const TARGET_OS_ENUM_NAMES: [str; 5] = ["Linux", "MacOs", "Windows", "Wasm", "Bare"]
+/// 5th variant is `FreeBsd`. Bare `none` uses raw tag `5` outside `std.os.Os`.
+pub const TARGET_OS_ENUM_NAMES: [str; 5] = ["Linux", "MacOs", "Windows", "Wasm", "FreeBsd"]
 
 /// Whether `variants` matches `std.os.Os` in ABI tag order: either the 4-variant seed layout
-/// (`Linux..Wasm`) or the 5-variant post-seed layout (`Linux..Bare`), all unit-only.
+/// (`Linux..Wasm`) or the 5-variant post-seed layout (`Linux..FreeBsd`), all unit-only.
 pub fn target_os_bir_variants_ok(variants: [BirVariantDef]) -> bool {
     let n = variants.len()
     if n != TARGET_OS_SEED_COUNT && n != TARGET_OS_ENUM_NAMES.len() { return false }

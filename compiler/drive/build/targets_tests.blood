@@ -1198,7 +1198,7 @@ const HELPERS_OK: u8 = check_helpers();
         // Only std.os.target() is refused when live on none-x64 (linux/macos/windows read raw tags above).
         tgt_write("$dir/src/bad_os.blood", "namespace kern;\n@export(\"bare_target\") pub fn bare_target() -> bool { std.os.target() is .Linux }\n")?
         let bad_os = tgt_run_with_std(tgt_inv("$dir/db", Command.Build { entry: "kern", out: "$dir/libbados.a", target: "none-x64", kind: .StaticLib }), dir, mut std_lib, std_id)?
-        assert bad_os.code != 0 && bad_os.text.contains("os_tag 4")
+        assert bad_os.code != 0 && bad_os.text.contains("os_tag 5")
         std.os.remove_all("$dir/src/bad_os.blood")?
         // A bare unit using Vec at run time builds via the direct OS-free buf allocator (`target_os() >= 3u8`).
         tgt_write("$dir/src/ok_vec.blood", "namespace kern;\n@export(\"bare_vec\") pub fn bare_vec() -> u64 { let v: Vec<u64> = Vec.new(); v.push(1u64); v.len() }\n")?

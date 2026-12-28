@@ -81,8 +81,10 @@ test "prune_target_blocks keeps only the target's own foreign calls, and CNfds i
 test "a foreign call whose @target leaves out the target and still runs there is refused at Emit" {
     let refused = try { let _ = emit_fn_unit(ir_probe_unit(rtp_wire("aarch64-apple-darwin", 14u8, true), [])?)?; "" } catch { BodyGap { reason } => reason, Malformed { .. } => "malformed" }
     assert refused == "foreign symbol 'epoll_create1' is @target(os: \"linux\") and reachable on aarch64-apple-darwin"
-    let both = try { let _ = emit_fn_unit(ir_probe_unit(rtp_wire("x86_64-pc-windows-msvc", 2u8, false), [])?)?; "" } catch { BodyGap { reason } => reason, Malformed { .. } => "malformed" }
-    assert both == "foreign symbol 'kqueue' is @target(os: \"macos\") and reachable on x86_64-pc-windows-msvc"
+    for (mask, words) in [(2u8, "\"macos\""), (16u8, "\"freebsd\""), (18u8, "\"macos\", os: \"freebsd\""), (32u8, "\"none\"")] {
+        let reason = try { let _ = emit_fn_unit(ir_probe_unit(rtp_wire("x86_64-pc-windows-msvc", mask, false), [])?)?; "" } catch { BodyGap { reason } => reason, Malformed { .. } => "malformed" }
+        assert reason == "foreign symbol 'kqueue' is @target(os: ${words}) and reachable on x86_64-pc-windows-msvc"
+    }
 }
 
 /// pain #185: a `@target(os = "linux")` `@c_fn` body calls its OS's foreign op with no
@@ -516,13 +518,13 @@ test "X86_64None guards 4-variant Os enum, formats none mask, traps host-only li
     let errno_sig = CSignature { symbol: "bare_io", kind: FfiKind.Plain, params: [], ret: CRet.Int { scalar: BirScalar.I32 }, errno: true, variadic_from: Option.None, callbacks: [], target_mask: 255u8 }
     let rows: Vec<EmitRow> = []
     assert try { collect_ccall_decls(em, mut memo, LlvmTarget.X86_64None, errno_sig, mut rows)?; false } catch { BodyGap { reason } => reason.contains("errno") && reason.contains("bare_io") }
-    assert target_os_mask_text(16) == "\"none\""
-    assert target_os_mask_text(17) == "\"linux\", os: \"none\""
+    assert target_os_mask_text(32) == "\"none\""
+    assert target_os_mask_text(33) == "\"linux\", os: \"none\""
 
-    // Live 4-variant Os enum fails closed on os_tag 4; excluded target_mask and 5-variant enum succeed.
+    // Live enum Os without variant 5 fails closed on bare os_tag 5; excluded target_mask succeeds.
     let w4 = rtp_os_enum_wire("x86_64-unknown-none", 0)
     let f4 = w4.module.functions[0].function.clone()
-    assert try { prune_bir_target_blocks(mut f4, w4.module.types, w4.module.enums.view_of(), .X86_64None, "x86_64-unknown-none")?; false } catch { BodyGap { reason } => reason.contains("os_tag 4") }
+    assert try { prune_bir_target_blocks(mut f4, w4.module.types, w4.module.enums.view_of(), .X86_64None, "x86_64-unknown-none")?; false } catch { BodyGap { reason } => reason.contains("os_tag 5") }
     // Missing enum metadata for a live TargetOs fails closed on both bare and hosted targets.
     let no_enums: Vec<BirEnumDef> = []
     for (tgt, triple) in [(LlvmTarget.X86_64None, "x86_64-unknown-none"), (.X86_64Linux, "x86_64-unknown-linux-gnu")] {
@@ -534,24 +536,23 @@ test "X86_64None guards 4-variant Os enum, formats none mask, traps host-only li
     prune_bir_target_blocks(mut f4_cut, w4.module.types, w4.module.enums.view_of(), .X86_64None, "x86_64-unknown-none")?
     assert f4_cut.blocks[0].term is .Trap
     let e5 = w4.module.enums[0].clone()
-    e5.variants.push(BirVariantDef { name: "Bare", fields: [], field_ranges: [] })
+    e5.variants.push(BirVariantDef { name: "FreeBsd", fields: [], field_ranges: [] })
     let enums5: Vec<BirEnumDef> = [e5]
-    let f5 = w4.module.functions[0].function.clone()
-    let c_none = CSignature { symbol: "os_enum_none_only", kind: .Plain, params: [], ret: .Int { scalar: .I32 }, errno: false, variadic_from: .None, callbacks: [], target_mask: 16 }
-    f5.blocks[0].term = .Switch { discr: 1, discr_ty: .U8, cases: [BirSwitchCase { case: 0, block: 1 }, BirSwitchCase { case: 1, block: 2 }, BirSwitchCase { case: 2, block: 3 }, BirSwitchCase { case: 3, block: 4 }], default_bb: 5 }
-    f5.blocks.push(BirBlock { id: 5, label: "", insts: [ir_probe_inst(.CCall { dst: 6, errno: .None, sig: c_none, args: [] }), ir_probe_const(5, .Scalar { scalar: .U64, bits: 50 })], term: .Return { value: 5, origin: .None }, loop_origin: .None })
-    let f5_lin = f5.clone()
-    prune_bir_target_blocks(mut f5, w4.module.types, enums5.view_of(), .X86_64None, "x86_64-unknown-none")?
-    assert f5.blocks[0].insts[0].op is .MakeEnum { dst: 0, enum_hash: 1, variant_idx: 4, fields } && fields.len() == 0
-    assert f5.blocks[0].term is .Jump { target: 5 } && f5.blocks[4].term is .Trap
+    // Bare tag 5 has no variant even in the 5-variant Linux..FreeBsd Os enum.
+    let f5_bare = w4.module.functions[0].function.clone()
+    assert try { prune_bir_target_blocks(mut f5_bare, w4.module.types, enums5.view_of(), .X86_64None, "x86_64-unknown-none")?; false } catch { BodyGap { reason } => reason.contains("os_tag 5") }
+    let c_none = CSignature { symbol: "os_enum_none_only", kind: .Plain, params: [], ret: .Int { scalar: .I32 }, errno: false, variadic_from: .None, callbacks: [], target_mask: 32 }
+    let mut force = w4.module.functions[0].function.clone()
+    force.blocks[0].insts = [ir_probe_inst(.CCall { dst: 6, errno: .None, sig: c_none, args: [] }), ir_probe_const(5, .Scalar { scalar: .U64, bits: 50 })]
+    force.blocks.push(BirBlock { id: 5, label: "", insts: [], term: .Return { value: 5, origin: .None }, loop_origin: .None })
     // A @target(os: "none") call fails with the formatted "none" mask when forced reachable on Linux.
-    f5_lin.blocks[0].term = .Jump { target: 5 }
-    assert try { prune_bir_target_blocks(mut f5_lin, w4.module.types, enums5.view_of(), .X86_64Linux, "x86_64-unknown-linux-gnu")?; false } catch { BodyGap { reason } => reason.contains("os: \"none\"") }
-    // A 4-variant Os enum behind a dead `target_os() != 4u8` branch is pruned without failing.
+    force.blocks[0].term = .Jump { target: 5 }
+    assert try { prune_bir_target_blocks(mut force, w4.module.types, enums5.view_of(), .X86_64Linux, "x86_64-unknown-linux-gnu")?; false } catch { BodyGap { reason } => reason.contains("os: \"none\"") }
+    // A 4-variant Os enum behind a dead `target_os() != 5u8` branch is pruned without failing.
     let f_dead = w4.module.functions[0].function.clone()
     f_dead.reg_types = [2, 2, 3, 4, 1]
     f_dead.blocks = [
-        BirBlock { id: 0, label: "", insts: [ir_probe_inst(BirOp.TargetOs { dst: 0 }), ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U8, bits: 4 }), ir_probe_inst(BirOp.Binary { dst: 2, operand_ty: 2, op: BirBinOp.Eq, lhs: 0, rhs: 1 })], term: BirTerminator.Branch { cond: 2, then_bb: 1, else_bb: 2, weights: Option.None }, loop_origin: Option.None },
+        BirBlock { id: 0, label: "", insts: [ir_probe_inst(BirOp.TargetOs { dst: 0 }), ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U8, bits: 5 }), ir_probe_inst(BirOp.Binary { dst: 2, operand_ty: 2, op: BirBinOp.Eq, lhs: 0, rhs: 1 })], term: BirTerminator.Branch { cond: 2, then_bb: 1, else_bb: 2, weights: Option.None }, loop_origin: Option.None },
         BirBlock { id: 1, label: "", insts: [ir_probe_const(4, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7 })], term: BirTerminator.Return { value: 4, origin: Option.None }, loop_origin: Option.None },
         BirBlock { id: 2, label: "", insts: [ir_probe_inst(BirOp.TargetOs { dst: 3 }), ir_probe_const(4, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 9 })], term: BirTerminator.Return { value: 4, origin: Option.None }, loop_origin: Option.None },
     ]

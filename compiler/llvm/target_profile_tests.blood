@@ -505,9 +505,9 @@ priv fn target_os_unit_variant(name: str) -> BirVariantDef {
 
 test "target_os_bir_variants_ok accepts 4 or 5 exact unit variants and rejects 6, renamed, or payloaded ones" {
     let v4: Vec<BirVariantDef> = [target_os_unit_variant("Linux"), target_os_unit_variant("MacOs"), target_os_unit_variant("Windows"), target_os_unit_variant("Wasm")]
-    let v5: Vec<BirVariantDef> = [target_os_unit_variant("Linux"), target_os_unit_variant("MacOs"), target_os_unit_variant("Windows"), target_os_unit_variant("Wasm"), target_os_unit_variant("Bare")]
+    let v5: Vec<BirVariantDef> = [target_os_unit_variant("Linux"), target_os_unit_variant("MacOs"), target_os_unit_variant("Windows"), target_os_unit_variant("Wasm"), target_os_unit_variant("FreeBsd")]
     let v5_none: Vec<BirVariantDef> = [target_os_unit_variant("Linux"), target_os_unit_variant("MacOs"), target_os_unit_variant("Windows"), target_os_unit_variant("Wasm"), target_os_unit_variant("None")]
-    let v6: Vec<BirVariantDef> = [target_os_unit_variant("Linux"), target_os_unit_variant("MacOs"), target_os_unit_variant("Windows"), target_os_unit_variant("Wasm"), target_os_unit_variant("Bare"), target_os_unit_variant("Uefi")]
+    let v6: Vec<BirVariantDef> = [target_os_unit_variant("Linux"), target_os_unit_variant("MacOs"), target_os_unit_variant("Windows"), target_os_unit_variant("Wasm"), target_os_unit_variant("FreeBsd"), target_os_unit_variant("Uefi")]
     let v4_bad: Vec<BirVariantDef> = [target_os_unit_variant("Linux"), target_os_unit_variant("MacOs"), target_os_unit_variant("Windows"), target_os_unit_variant("Other")]
     let v4_field: Vec<BirVariantDef> = [BirVariantDef { name: "Linux", fields: [BirField { name: "x", ty: 0 }], field_ranges: [] }, target_os_unit_variant("MacOs"), target_os_unit_variant("Windows"), target_os_unit_variant("Wasm")]
     assert target_os_bir_variants_ok(v4.view_of())

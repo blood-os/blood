@@ -81,7 +81,7 @@ priv fn os_errno(idx: u64) -> i32 {
     if tag == 2 { ERRNO_SPECS[idx].windows }
     else if tag == 0 { ERRNO_SPECS[idx].linux }
     else if tag == 1 || tag == 3 { ERRNO_SPECS[idx].macos }
-    else if tag == 4 {
+    else if tag == 5 {
         // compat: expires: 2027-01-21 (#2044) - delete the tag == 4 fallback once std.os.Os includes Bare and bare builds stop baking host errno values
         ERRNO_SPECS[idx].macos
     } else {

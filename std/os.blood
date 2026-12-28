@@ -12,8 +12,8 @@ namespace std;
 pub fn std.os.linux() -> bool = @intrinsic("target_linux");
 
 /// The operating system this build targets. Variant tag order (`0..=3`) matches
-/// `@target(os: ...)` mask bits (`0..=3`) and `std.os.target_os()`. Bare `none` (tag `4`) has
-/// no variant yet; branch on `std.os.target_os() == 4u8` and `@target(os: "none")` until it does.
+/// `@target(os: ...)` mask bits (`0..=3`) and `std.os.target_os()`. Bare `none` (tag `5`) has
+/// no variant; branch on `std.os.target_os() == 5u8` and `@target(os: "none")`.
 @derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
 pub enum std.os.Os {
     Linux,
@@ -26,12 +26,11 @@ pub enum std.os.Os {
 /// so `Emit`'s `prune_target_blocks` folds `match std.os.target()`, `std.os.target() is .Windows`,
 /// and `std.os.target() == .Windows` before `@target(os: ...)` reachability checks. On `none-x64`,
 /// a live call is refused (while `std.os.linux()`, `std.os.macos()` and `std.os.windows()` read
-/// raw OS tags and return `false`); branch on `std.os.target_os() == 4u8` and `@target(os: "none")`
-/// until `std.os.Os` gains the variant.
+/// raw OS tags and return `false`); branch on `std.os.target_os() == 5u8` and `@target(os: "none")`.
 pub fn std.os.target() -> std.os.Os = @intrinsic("target_os_enum");
 
-/// Which OS this build targets as a raw tag: `0` Linux, `1` macOS, `2` Windows, `3` WASM,
-/// `4` bare-metal `none`. Prefer `std.os.target()` for typed checks on hosted and WASM targets;
+/// Which OS this build targets as a raw tag: `0` Linux, `1` macOS, `2` Windows, `3` WASM, `5`
+/// bare-metal `none` (`4` reserved for FreeBSD). Prefer `std.os.target()` for typed checks on hosted and WASM targets;
 /// `std.os.target()` has no variant for `4` yet (and is refused when live on bare targets), so
 /// bare code must test the raw tag. Lowered directly to `BirOp.TargetOs` so `Emit`'s
 /// `prune_target_blocks` also folds `std.os.target_os() == 1u8` (and `!= 1u8`) before

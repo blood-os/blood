@@ -416,9 +416,10 @@ pub fn TargetProfile.test_bin_ext(p: TargetProfile) -> str {
 }
 
 /// The `std.os.Os` / `@target(os: ...)` tag bit index: `0` Linux (including Android), `1` Darwin
-/// (macOS and every Apple app destination), `2` Windows, `3` WASM, `4` bare-metal `none`. Android
-/// shares the Linux tag (matching Apple's app platforms sharing the Darwin tag). The match names
-/// every `TargetOsKind`, so a new OS states its tag instead of inheriting Darwin's.
+/// (macOS and every Apple app destination), `2` Windows, `3` WASM, `4` FreeBSD (reserved; native
+/// profile lands with FreeBSD target support), `5` bare-metal `none`. Android shares the Linux
+/// tag (matching Apple's app platforms sharing the Darwin tag). The match names every
+/// `TargetOsKind`, so a new OS states its tag instead of inheriting Darwin's.
 @budget(max_heap_allocs: 0)
 pub fn TargetProfile.os_tag(p: TargetProfile) -> u8 {
     match p.os {
@@ -428,7 +429,7 @@ pub fn TargetProfile.os_tag(p: TargetProfile) -> u8 {
         | .WatchOs | .WatchOsSimulator => 1,
         .Windows => 2,
         .Wasi | .Unknown => 3,
-        .Bare => 4,
+        .Bare => 5,
     }
 }
 

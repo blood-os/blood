@@ -40,7 +40,7 @@ priv fn has_target_os_op(f: BirFunction) -> bool {
 /// Which blocks of `f` survive target-OS folding on `on`, without failing on disallowed foreign
 /// calls. Returns `None` when `f` is neither excluded by its own `@target` mask nor contains a
 /// `TargetOs`/`TargetLinux` op (so every block stays as-is with no copy of `f`). Without enum
-/// metadata, enum-typed `TargetOs` ops for `os_tag >= 4` stay unfolded conservatively so no
+/// metadata, enum-typed `TargetOs` ops for `os_tag >= TARGET_OS_SEED_COUNT` stay unfolded conservatively so no
 /// out-of-range variant tag is fabricated before [[prune_target_blocks]] runs.
 pub fn target_live_blocks(f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTarget) -> Option<Vec<bool>> {
     let tag = target_os_tag(on)
@@ -309,7 +309,7 @@ priv fn prune_fold(op: BirOp, f: BirFunction, has: Vec<bool>, val: Vec<u64>, sig
 priv fn target_os_mask_text(mask: u8) -> str {
     let out: Vec<str> = []
     for row in blood.TARGET_OS_WORDS {
-        if (mask & row.bit) != 0 { out.push("\"${row.word}\"") }
+        if (mask & row.bit) != 0u8 { out.push("\"${row.word}\"") }
     }
     std.text.join(out, ", os: ")
 }
