@@ -397,7 +397,8 @@ pub fn std.sys.SpawnOptions.piped() -> std.sys.SpawnOptions {
 /// `cmd.env`, `cmd.timeout_ns`, and `cmd.raw_win_args`; `options.stdout` and `options.stderr`
 /// override `cmd`'s streams, supporting separate `Stream.Capture` pipes or `Stream.MergeStdout`).
 /// Set `options.detached = true` and consume the handle with [[std.sys.IoChild.detach]] to start a
-/// child in its own session/process group that can outlive the launcher.
+/// child in its own session/process group that can outlive the launcher (fails `ENOTSUP` on FreeBSD,
+/// whose `posix_spawn` has no `POSIX_SPAWN_SETSID`).
 ///
 /// Every parent pipe end is created close-on-exec (`FD_CLOEXEC`) and non-blocking on POSIX, and
 /// child pipe ends are closed in the parent immediately after spawn. If any pipe creation, setup,

@@ -92,7 +92,7 @@ test "profile --bin rejects bad paths, positional ENTRY, and incompatible flags"
 }
 
 test "profile_bin_standalone runs a prebuilt binary without a store and handles errors" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     let .Ok(dir) = (try { provide { std.os.Libc } { blood.drive_core.scratch_work_dir("blood-pbt")? } }) else { assert false; return }
     defer { let _ = try { provide { std.os.Libc } { std.os.remove_all(dir.clone())?; true } } catch { std.os.Errno { .. } => false } }
 
@@ -107,7 +107,7 @@ test "profile_bin_standalone runs a prebuilt binary without a store and handles 
     }
     assert is_dir.code != 0u8 && is_dir.text.contains("invalid_request")
 
-    let true_bin = if std.os.target_os() == 1u8 { "/usr/bin/true" } else { "/bin/true" }
+    let true_bin = if std.os.target() is .Linux { "/bin/true" } else { "/usr/bin/true" }
 
     // Output paths aliasing the input executable are refused before spawning.
     let alias_save = provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
@@ -213,7 +213,7 @@ test "prof_bin_same_stat compares full std.sys.FileId including dev and inode_hi
 }
 
 test "profile_bin_standalone follows symlinks, keeps argv0, and checks aliases" {
-    if std.os.target_os() >= 2 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     let dir = provide { std.os.Libc } {
         blood.drive_core.scratch_work_dir("blood-pbt-sym")?
     }
@@ -364,7 +364,7 @@ test "profile_bin_standalone allows bare --save tag in a manifest project withou
             let _ = try { provide { PfPosixCwd } { PfPosixCwd.chdir(saved_cwd)? } }
             std.os.remove_all(dir) ?? ()
         }
-        let true_bin = if std.os.target_os() == 1u8 { "/usr/bin/true" } else { "/bin/true" }
+        let true_bin = if std.os.target() is .Linux { "/bin/true" } else { "/usr/bin/true" }
         let req = ProfileRequest { entry: "", bin: .Some(true_bin), runs: 1, warmup: 0, no_checksum: true, save: .Some("base") }
         let empty = "$dir/empty"
         let dir_only = "$dir/dir-only"
@@ -444,7 +444,7 @@ test "bare --save and --compare tags resolve under workspace or package root" {
             let _ = try { provide { PfPosixCwd } { PfPosixCwd.chdir(saved_cwd)? } }
             std.os.remove_all(dir) ?? ()
         }
-        let true_bin = if std.os.target_os() == 1u8 { "/usr/bin/true" } else { "/bin/true" }
+        let true_bin = if std.os.target() is .Linux { "/bin/true" } else { "/usr/bin/true" }
 
         let pkg = "$dir/pkg"
         let pkg_src = "$pkg/src"
@@ -522,7 +522,7 @@ test "profile --bin resolves symlinked parent directories before folding dotdot"
             let _ = try { provide { PfPosixCwd } { PfPosixCwd.chdir(saved_cwd)? } }
             std.os.remove_all(dir) ?? ()
         }
-        let true_bin = if std.os.target_os() == 1u8 { "/usr/bin/true" } else { "/bin/true" }
+        let true_bin = if std.os.target() is .Linux { "/bin/true" } else { "/usr/bin/true" }
         let ws = "$dir/ws"
         let other = "$dir/other"
         std.sys.Fs.make_dir_all(ws)?
@@ -552,7 +552,7 @@ test "profile --bin receipts share one canonical key across bare tags, explicit 
             let _ = try { provide { PfPosixCwd } { PfPosixCwd.chdir(saved_cwd)? } }
             std.os.remove_all(dir) ?? ()
         }
-        let true_bin = if std.os.target_os() == 1u8 { "/usr/bin/true" } else { "/bin/true" }
+        let true_bin = if std.os.target() is .Linux { "/bin/true" } else { "/usr/bin/true" }
         let ws1 = "$dir/ws1"
         let ws2 = "$dir/ws2"
         let outside = "$dir/outside"

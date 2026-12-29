@@ -2459,7 +2459,7 @@ test "pkg/tar archive extracts cleanly with host system tar" {
         let probe = td.join("sym-probe")?
         let can_sym = std.r#test.try_make_file_link(probe, "hello.txt")?
         if can_sym { std.sys.Fs.remove(probe)? }
-        let is_posix = std.os.target_os() < 2
+        let is_posix = (std.os.target() is .Linux | .MacOs | .FreeBsd)
         let long_dir = std.text.repeat("a", 60)
         let long_path = "dir/sub/${long_dir}/${std.text.repeat("b", 55)}.txt"
         let deep_dir = std.text.repeat("w", 210)
@@ -2511,7 +2511,7 @@ test "host system tar PAX, GNU and USTAR archives read back through streaming re
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
         let td = std.r#test.TempDir.with_prefix("tar-read")?
         defer { std.r#test.TempDir.close_quiet(move td) }
-        let is_posix = std.os.target_os() < 2
+        let is_posix = (std.os.target() is .Linux | .MacOs | .FreeBsd)
         let src = td.join("src")?
         let want = write_ustar_fixture(src)?
         let deep_dir = std.text.repeat("w", 210)

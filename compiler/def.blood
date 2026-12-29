@@ -87,7 +87,7 @@ pub struct DefFn {
 /// (`0`=linux, `1`=macos, `2`=windows, `3`=wasm, `4`=freebsd, `5`=none).
 pub struct TargetOsWord { pub word: str, pub bit: u8 }
 
-/// Printed in ABI tag order. A seed must recognize a word before its own std can use it.
+/// Printed in ABI tag order (`freebsd` at index 4, bare `none` at index 5 outside `std.os.Os`).
 pub const TARGET_OS_WORDS: [TargetOsWord; 6] = [
     TargetOsWord { word: "linux", bit: 1u8 },
     TargetOsWord { word: "macos", bit: 2u8 },
@@ -561,7 +561,7 @@ pub fn test_skip_reason_ok(reason: str) -> bool {
     reason.trim().len() > 0u64
 }
 
-/// The wire bit for an OS tag (`0..5`), or zero for an unknown tag.
+/// The `TARGET_OS_WORDS` wire bit for a known OS tag (`0..5`), or zero for an unknown tag.
 pub fn target_os_bit(os_tag: u8) -> u8 {
     let tag = os_tag.to_u64()
     if tag < TARGET_OS_WORDS.len() { TARGET_OS_WORDS[tag].bit } else { 0u8 }

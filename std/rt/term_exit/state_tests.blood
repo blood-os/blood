@@ -77,11 +77,14 @@ test "term_exit: uc_sigmask lookup matches pinned Linux/Darwin offsets and rejec
     assert te_uc_mask_for(0u8, TE_ARCH_UNKNOWN) == (0u32, 0u32)
     assert te_uc_mask_for(1u8, TE_ARCH_UNKNOWN) == (0u32, 0u32)
     assert te_uc_mask_for(2u8, TE_ARCH_X86_64) == (0u32, 0u32)
+    assert te_uc_mask_for(4u8, TE_ARCH_X86_64) == (0u32, 16u32)
+    assert te_uc_mask_for(4u8, TE_ARCH_AARCH64) == (0u32, 16u32)
+    assert te_uc_mask_for(4u8, TE_ARCH_UNKNOWN) == (0u32, 0u32)
 }
 
 test "term_exit: te_decode_stat_id handles 144-byte Darwin and Linux 64-bit layouts" {
     // Darwin x86_64 144-byte fstat$INODE64 (dev@0:4, mode@4:2, ino@8:8, rdev@24:4)
-    let dx: [i64; 18] = [0; 18]
+    let dx: [i64; 28] = [0; 28]
     let dx_dev: u64 = 0x9ac1_0001 // negative int32_t bit pattern
     let dx_ino: u64 = 0x0001_2345_0000_c22f // >32-bit inode (would truncate under 120-byte layout)
     let dx_mode: u64 = 0x2190 // 020620 (S_IFCHR | 0620)
@@ -98,7 +101,7 @@ test "term_exit: te_decode_stat_id handles 144-byte Darwin and Linux 64-bit layo
     assert id_dx.rdev == dx_rdev
 
     // Darwin arm64 144-byte (dev@0:4, mode@4:2, ino@8:8, rdev@24:4)
-    let da: [i64; 18] = [0i64; 18]
+    let da: [i64; 28] = [0i64; 28]
     da[0] = (0x0100_000eu64 | (0x11b0u64 << 32u64)).to_i64() // 010660 = S_IFIFO | 0660
     da[1] = 0x1234_5678_9abc_def0u64.to_i64()
     da[3] = 0x0000_0042u64.to_i64()
@@ -108,7 +111,7 @@ test "term_exit: te_decode_stat_id handles 144-byte Darwin and Linux 64-bit layo
     assert id_da.fmt == 0x1000u64 && id_da.rdev == 0x42u64
 
     // Linux x86_64 (dev@0:8, ino@8:8, mode@24:4, rdev@40:8)
-    let lx: [i64; 18] = [0i64; 18]
+    let lx: [i64; 28] = [0i64; 28]
     lx[0] = 0x17i64
     lx[1] = 0x9999_8888_7777i64
     lx[3] = 0x2190i64
@@ -118,7 +121,7 @@ test "term_exit: te_decode_stat_id handles 144-byte Darwin and Linux 64-bit layo
     assert id_lx.fmt == TE_S_IFCHR.to_u64() && id_lx.rdev == 0x8804u64
 
     // Linux aarch64 (dev@0:8, ino@8:8, mode@16:4, rdev@32:8)
-    let la: [i64; 18] = [0i64; 18]
+    let la: [i64; 28] = [0i64; 28]
     la[0] = 0x18i64
     la[1] = 0x5555_4444_3333i64
     la[2] = 0x2190i64
@@ -127,6 +130,18 @@ test "term_exit: te_decode_stat_id handles 144-byte Darwin and Linux 64-bit layo
     assert id_la.ok == 1u32 && id_la.dev == 0x18u64 && id_la.ino == 0x5555_4444_3333u64
     assert id_la.fmt == TE_S_IFCHR.to_u64() && id_la.rdev == 0x8805u64
 
+    // FreeBSD amd64/arm64 (st_dev@0, st_ino@8, st_mode@24, st_rdev@40)
+    let fb: [i64; 28] = [0i64; 28]
+    fb[0] = 0x19i64
+    fb[1] = 0x4444_3333_2222i64
+    fb[3] = 0x8190i64
+    fb[5] = 0x8806i64
+    for arch in [TE_ARCH_X86_64, TE_ARCH_AARCH64] {
+        let id_fb = te_decode_stat_id(4u8, arch, fb)
+        assert id_fb.ok == 1u32 && id_fb.dev == 0x19u64 && id_fb.ino == 0x4444_3333_2222u64
+        assert id_fb.fmt == 0x8000u64 && id_fb.rdev == 0x8806u64
+    }
+
     // Unknown arch or non-POSIX fails closed
     assert te_decode_stat_id(1u8, TE_ARCH_UNKNOWN, dx).ok == 0u32
     assert te_decode_stat_id(0u8, TE_ARCH_UNKNOWN, lx).ok == 0u32
@@ -134,7 +149,7 @@ test "term_exit: te_decode_stat_id handles 144-byte Darwin and Linux 64-bit layo
 }
 
 test "term_exit: cold queries leave TermExitState unmapped (ROOT_TERM_STATE exit slot stays 0)" {
-    let ok: bool = if std.os.target_os() >= 2u8 {
+    let ok: bool = if (std.os.target() is .Windows | .Wasm) {
         true
     } else {
         let cold_before: bool = te_get_state() == 0u64

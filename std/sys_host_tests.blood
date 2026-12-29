@@ -11,14 +11,14 @@ test "env reads a set variable, refuses a NUL name and reads no argument past th
     }
 }
 
-@target(os = "linux", os = "macos")
+@target(os = "linux", os = "macos", os = "freebsd")
 priv extern service SnapshotEnvTestSys {
     fn setenv(name: str, value: str, overwrite: i32) -> i32 = "setenv";
     fn unsetenv(name: str) -> i32 = "unsetenv";
 }
 
 test "Env.Snapshot reads the environ snapshot and never a later setenv" {
-    if std.os.target_os() == 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     let key: str = "BLOOD_SYS_HOST_TESTS_SNAPSHOT_LATE_VAR"
     let path: Option<str> = provide { std.sys.Env.Snapshot } { std.sys.Env.var("PATH") }
     assert path is Option.Some
@@ -153,7 +153,7 @@ test "tty answers ENOTTY for a descriptor that is no terminal" {
             std.sys.IoError { kind, .. } => kind,
         }
         std.sys.Fs.close(move f)?
-        let expected = if std.os.target() is .Windows | .Linux { std.os.ENOTTY } else { 19 }
+        let expected = if std.os.target() is .Windows | .Linux | .FreeBsd { std.os.ENOTTY } else { 19 }
         assert size_kind == .Other { code: expected }
         assert raw_kind == .Other { code: expected }
     }
@@ -547,9 +547,14 @@ test "std.sys.shell_command_for builds /bin/sh on POSIX and cmd.exe /d /s /c on 
     provide { std.sys.Env.Test } {
         let pcmd: std.sys.Command = std.sys.shell_command_for(p, "echo \"hi world\"")
         assert pcmd.program == "/bin/sh"
-        assert pcmd.args == ["-c", "--", "echo \"hi world\""]
+        if std.os.target() is .FreeBsd {
+            assert pcmd.args == ["-c", "echo \"hi world\""]
+            assert std.sys.shell_command_for(p, "-x").args == ["-c", "-x"]
+        } else {
+            assert pcmd.args == ["-c", "--", "echo \"hi world\""]
+            assert std.sys.shell_command_for(p, "-x").args == ["-c", "--", "-x"]
+        }
         assert pcmd.raw_win_args is Option.None
-        assert std.sys.shell_command_for(p, "-x").args == ["-c", "--", "-x"]
 
         // Windows default fallback without ComSpec/SystemRoot.
         let wdef: std.sys.Command = std.sys.shell_command_for(w, "echo \"hi world\"")
@@ -2134,7 +2139,7 @@ test "Stdio.write_err_bytes_no_sigpipe and tty_write_err_no_sigpipe bypass fd 2 
     assert check_no_sigpipe_non_system_layers()?
     // On POSIX (including macOS where SystemStdio runs fcntl(2, F_SETNOSIGPIPE)), close real fd 2
     // inside a forked child so concurrent tests in the parent never race on descriptor 2.
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.r#test.TrapChild } {
         let (status, out) = std.r#test.child_report() {
             let code = child_check_no_sigpipe_closed_fd(.Stderr)
@@ -2333,7 +2338,7 @@ priv fn child_check_darwin_nosigpipe_independent_fds() -> i32 {
 }
 
 test "SystemStdio.write_err_bytes_no_sigpipe survives closed stderr pipe under SIG_DFL and restores guard" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.r#test.TrapChild } {
         let (status, out) = std.r#test.child_report() {
             let code = child_check_system_stdio_broken_pipe(.Stderr)
@@ -2707,7 +2712,7 @@ test "Stdio.read_in_max caps Capture, returns zero on empty layers, defaults ENO
 }
 
 test "Stdio.read_in_max and read_all_bytes cap reads on a POSIX pipe without overreading" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, TtyTestPipeSys } {
         let fds: std.sys.PipePair = std.sys.PipePair { read: -1, write: -1 }
         let _ = TtyTestPipeSys.pipe(mut fds)?
@@ -3241,7 +3246,12 @@ test "signal table keeps stdout and stderr nosigpipe slots 8-aligned and disjoin
     assert SIG_TBL_STDIO_NOSIGPIPE_LOCK == 3736
     assert SIG_TBL_STDIO_NOSIGPIPE_LOCK % 8 == 0
     assert SIG_TBL_STDIO_NOSIGPIPE_LOCK_BYTES == 8
-    assert SIG_TBL_BYTES == 3744
+    assert SIG_TBL_FB_SAVED == SIG_TBL_STDIO_NOSIGPIPE_LOCK + SIG_TBL_STDIO_NOSIGPIPE_LOCK_BYTES
+    assert SIG_TBL_FB_SAVED == 3744
+    assert SIG_TBL_FB_SAVED % 8 == 0
+    assert SIG_TBL_FB_SAVED_BYTES == 192
+    assert SIG_TBL_BYTES == SIG_TBL_FB_SAVED + SIG_TBL_FB_SAVED_BYTES
+    assert SIG_TBL_BYTES == 3936
     assert SIG_TBL_BYTES % 8 == 0
     assert SIG_TBL_WORDS * 8 == SIG_TBL_BYTES
 }

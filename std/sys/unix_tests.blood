@@ -1,17 +1,17 @@
 /// Tests for `std.sys.Unix` through `std.sys.Unix.Live`: a listen/connect/accept round trip with bytes
 /// over `std.sys.Net`, `WouldBlock` on non-blocking reads and accepts, peer identity, errors
-/// carrying their path, and `ENOSYS` off Linux and macOS. Sockets live under `/tmp`, not the
+/// carrying their path, and `ENOSYS` on Windows and Wasm. Sockets live under `/tmp`, not the
 /// host temp dir, so their paths stay inside `std.os.UNIX_PATH_MAX` on every runner.
 namespace std.sys.unix_tests;
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv shareable extern service SysUnixTestUmaskSys {
     fn fork_child() -> i32 fails { std.os.Errno } = "fork";
     fn umask(mask: u32) -> u32 = "umask";
 }
 
 test "std.sys.Unix.Live round-trips bytes, reports WouldBlock and peer identity, and cleans up" {
-    if !(std.os.target() is .Linux | .MacOs) { return }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
     provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
         let root: str = std.os.temp_dir("/tmp", "b2_sys_unix")?
         defer { let _ = (try std.os.remove_all(root)).ok() }
@@ -68,7 +68,7 @@ test "std.sys.Unix.Live round-trips bytes, reports WouldBlock and peer identity,
 }
 
 test "std.sys.Unix.Live accepts queued bytes after the client closes" {
-    if !(std.os.target() is .Linux | .MacOs) { return }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
     provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live } {
         let root = std.os.temp_dir("/tmp", "b2_sys_unix")?
         defer { let _ = (try std.os.remove_all(root)).ok() }
@@ -84,7 +84,7 @@ test "std.sys.Unix.Live accepts queued bytes after the client closes" {
 
         let server = std.sys.Unix.accept(listener)?
         defer std.sys.Net.close_quiet(move server)
-        if std.os.target() is .MacOs {
+        if std.os.target() is .MacOs | .FreeBsd {
             assert std.os.get_option(server, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE)? != 0
         }
         let rx = std.bytes.Bytes.with_capacity(5)
@@ -113,7 +113,7 @@ priv fn unix_t_connect(path: str, times: u64) needs { std.sys.Unix, std.sys.Net 
 /// ends the waits is queued last, so it starts only if a waiting call gives its slot away.
 @timeout(ms: 10000)
 test "std.sys.Unix.Live: a task waiting in accept or connect lets a queued task start" {
-    if !(std.os.target() is .Linux | .MacOs) || std.rt.fibers_active() { return }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) || std.rt.fibers_active() { return }
     provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
         let waiting: u64 = std.rt.pool_width()
         // The waiting threads and the one that ends the waits must all be able to exist.
@@ -177,7 +177,7 @@ priv fn unix_t_wait_ends(call: UnixWaitCall, listener: std.os.Fd, path: str) -> 
 
 @timeout(ms: 5000)
 test "std.sys.Unix.Live: a timeout ends accept and connect, and the listener works afterwards" {
-    if !(std.os.target() is .Linux | .MacOs) || std.rt.fibers_active() { return }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) || std.rt.fibers_active() { return }
     provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
         let root: str = std.os.temp_dir("/tmp", "b2_sys_unix")?
         defer { let _ = (try std.os.remove_all(root)).ok() }
@@ -206,7 +206,7 @@ priv fn unix_t_accept_all(listener: std.os.Fd, ended: std.sync.Atomic<u64>) need
 
 @timeout(ms: 5000)
 test "std.sys.Unix.Live: a cancel ends every task accepting on one listener after they raced for connections" {
-    if !(std.os.target() is .Linux | .MacOs) || std.rt.fibers_active() { return }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) || std.rt.fibers_active() { return }
     provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
         let root: str = std.os.temp_dir("/tmp", "b2_sys_unix")?
         defer { let _ = (try std.os.remove_all(root)).ok() }
@@ -226,7 +226,7 @@ test "std.sys.Unix.Live: a cancel ends every task accepting on one listener afte
 }
 
 test "std.sys.Unix.Live failures carry the path they named" {
-    if !(std.os.target() is .Linux | .MacOs) { return }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
     provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs } {
         let root: str = std.os.temp_dir("/tmp", "b2_sys_unix_err")?
         defer { let _ = (try std.os.remove_all(root)).ok() }
@@ -272,7 +272,7 @@ test "std.sys.Unix.Live failures carry the path they named" {
 }
 
 test "std.sys.Unix.Live pair and pair_nonblocking round-trip, report WouldBlock and peer identity" {
-    if !(std.os.target() is .Linux | .MacOs) { return }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
     provide { std.sys.Unix.Live, std.sys.Net.Live } {
         let (na, nb): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair_nonblocking()?
         defer std.sys.Net.close_quiet(move na)
@@ -417,7 +417,7 @@ priv fn child_check_sys_modes(root: str) -> i32 needs { std.sys.Unix, std.sys.Ne
 }
 
 test "std.sys.Unix.Live listen_with_mode sets exact modes in isolated child, round-trips bytes, carries path on failure, and leaves zero staging dirs" {
-    if !(std.os.target() is .Linux | .MacOs) { return }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
     provide { std.os.Libc, std.sys.Unix.Live, std.sys.Net.Live, std.sys.SystemFs, std.sys.ProcSys, SysUnixTestUmaskSys } {
         let root: str = std.os.temp_dir("/tmp", "b2_sys_unix_mode")?
         defer { let _ = (try std.os.remove_all(root)).ok() }
@@ -470,8 +470,8 @@ priv fn unsupported_kind(op: u8) -> Option<std.sys.IoKind> needs { std.sys.Unix,
     }
 }
 
-test "std.sys.Unix.Live fails ENOSYS off Linux and macOS" {
-    if std.os.target() is .Linux | .MacOs { return }
+test "std.sys.Unix.Live fails ENOSYS on Windows and Wasm" {
+    if std.os.target() is .Linux | .MacOs | .FreeBsd { return }
     provide { std.sys.Unix.Live, std.sys.Net.Live } {
         for op in 0..7u8 {
             assert unsupported_kind(op) == .Some(std.sys.IoKind.Other { code: std.os.ENOSYS })

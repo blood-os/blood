@@ -367,7 +367,7 @@ priv fn ext_ln_s(target: str, link: str) needs { std.sys.Process } fails { std.s
 }
 
 test "ffi_ext open_v2 follows symlinks by default and rejects them with NOFOLLOW" {
-    assert std.os.target_os() <= 3u8
+    assert std.os.target_os() <= 4u8
     if std.os.target_os() == 0u8 || std.os.target_os() == 1u8 {
         provide { std.sys.SystemFs, std.sys.SystemProcess } {
             let (pid, nonce) = std.sys.Fs.temp_seed("b2_bsqlite_ext")

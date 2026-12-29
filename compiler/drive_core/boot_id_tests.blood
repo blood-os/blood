@@ -48,9 +48,9 @@ test "boot_id_parse_bytes accepts canonical non-nil UUIDs and rejects malformed 
     assert boot_id_parse_bytes(b"01234567-89ab-4cde-8f01-23456789\0bcd") is .None
 }
 
-test "host_boot_id is non-zero and stable on Linux and macOS, and None elsewhere" {
+test "host_boot_id is non-zero and stable on Linux, macOS and FreeBSD, and None elsewhere" {
     provide { std.os.Libc } {
-        if !(std.os.target() is .Linux | .MacOs) {
+        if !(std.os.target() is .Linux | .MacOs | .FreeBsd) {
             assert host_boot_id() is .None
             return
         }

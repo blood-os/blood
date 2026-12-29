@@ -1042,7 +1042,7 @@ priv fn ir_assert_slot_addr_only(body: str, arr_ty: str) {
 }
 
 test "sort_unstable str and sort_permute_done emit provenance-preserving LLVM IR" {
-    if std.os.target_os() >= 2u8 { return () }
+    if (std.os.target() is .Windows | .Wasm) { return () }
     provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, std.sys.SystemProcess } {
         let compiler: str = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_WS_TEST_COMPILER") } ?? ""
         assert compiler.len > 0u64

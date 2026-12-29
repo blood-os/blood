@@ -1664,7 +1664,7 @@ test "emit_scan_snapshot_id rejects absent file IDs and guards against timestamp
         assert emit_scan_file_append(path, bad_zero, []) is ScanAppendResult.Stale
         // Symlinked path is rejected by `emit_open_regular_file` (`O_NOFOLLOW`).
         let sym = "$dir/scan-link.blst"
-        if std.os.target_os() < 2u8 && (try std.os.symlink(path, sym)).ok() is Option.Some(_) {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) && (try std.os.symlink(path, sym)).ok() is Option.Some(_) {
             assert !emit_scan_file_same_snapshot(sym, snap)
             assert emit_scan_read_file_exact(sym, EMIT_SCAN_FILE_MAX_BYTES) is Option.None
             assert emit_scan_read_candidate(sym, 9u64, EMIT_SCAN_FILE_MAX_BYTES) is Option.None

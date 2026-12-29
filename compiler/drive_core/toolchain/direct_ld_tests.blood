@@ -1117,7 +1117,7 @@ test "drive test_runner: direct ld gates on clang, lld and BLOOD_DIRECT_LD witho
     assert binfmt.SHT_LLVM_DEPENDENT_LIBRARIES == 0x6fff_4c04u32
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv extern service DirectLdTestSymlink {
     fn symlink(target: str, linkpath: str) -> i32 fails { std.os.Errno } = "symlink";
 }

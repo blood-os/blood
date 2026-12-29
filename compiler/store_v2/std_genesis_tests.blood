@@ -1110,7 +1110,7 @@ test "read_bounded opens with ReadNonBlockNoFollow and rejects TOCTOU symlink an
         assert st.read_nb_nf_opens == 1u64 && st.read_opens == 0u64
             && st.rw_opens == 0u64 && st.rw_nf_opens == 0u64 && st.other_opens == 0u64
     }
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, BackingIoProbeStore } {
         let root = std.os.temp_dir(std.sys.temp_dir(), "k2-sg-q7")?
         defer { std.os.remove_all(root) ?? () }
@@ -1232,7 +1232,7 @@ test "Session.save_genesis writes genesis.k2 durably via exclusive temp, Stable 
             assert StdGenesis.open("/durable-gen-clean", key, 29)?.catalog() == expected_catalog
         }
     }
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
         let root = std.os.temp_dir(std.sys.temp_dir(), "k2-sg-q9")?
         defer { std.os.remove_all(root) ?? () }

@@ -1,6 +1,6 @@
 namespace blood.drive;
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv extern service PkgUmaskSys {
     fn umask(mask: u32) -> u32 = "umask";
 }
@@ -153,7 +153,7 @@ test "pkg_locked_symbols_cache rejects relative cache roots and stripped env use
     }
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 test "cold tagged pkg_fetch_in creates 0700 cache directories under umask 0002" {
     provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs } {
         let saved = bp_save_env(["BLOOD_PKG_CACHE", "BLOOD_PKG_ALLOW_LOCAL", "BLOOD_GIT", "BLOOD_PKG_OFFICIAL_REPO", "BLOOD_TOOLCHAIN_REPO"])
@@ -1305,7 +1305,7 @@ test "pkg_seal and pkg_fetch_in keep directories 0700 and files read-only, inclu
 }
 
 priv extern service PfPosixCwd {
-    @target(os = "linux", os = "macos") fn chdir(dir: str) -> i32 fails { std.os.Errno } = "chdir";
+    @target(os = "linux", os = "macos", os = "freebsd") fn chdir(dir: str) -> i32 fails { std.os.Errno } = "chdir";
 }
 
 test "pkg_seal refuses an empty path without touching CWD" {
@@ -5330,7 +5330,7 @@ test "pkg lock creates package.lock with 0644&~umask and preserves existing 0600
     provide { std.os.Libc, std.sys.SystemFs } {
         let root = std.os.temp_dir("/tmp", "pkg-lock-mode")?
         defer { pf_cleanup(root) }
-        if std.os.target_os() < 2u8 {
+        if std.os.target() is .Linux | .MacOs | .FreeBsd {
             let cache = "$root/cache"
             let old_cache = pkg_cache_root()
             let old_local = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_PKG_ALLOW_LOCAL") } ?? ""

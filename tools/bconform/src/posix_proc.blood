@@ -8,7 +8,7 @@ namespace bconform;
 
 /// The POSIX calls `std.sys.ProcSys` does not bind: descriptor I/O and polling, closing a
 /// descriptor in the child, reaping with resource usage, and four corpus fixture calls.
-@target(os = "linux", os = "macos")
+@target(os = "linux", os = "macos", os = "freebsd")
 priv extern service PosixProc {
     fn actions_close(mut actions: std.sys.SpawnActions, fd: i32) -> i32 = "posix_spawn_file_actions_addclose";
     fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
@@ -23,8 +23,8 @@ priv extern service PosixProc {
     fn utimes(path: std.ffi.CStr, times: TimeVals) -> i32 fails { std.os.Errno } = "utimes";
 }
 
-/// `struct rusage` as 18 words on LP64 Linux and macOS; word 4 is `ru_maxrss` (KiB on Linux,
-/// bytes on macOS).
+/// `struct rusage` as 18 words on LP64 Linux, macOS and FreeBSD; word 4 is `ru_maxrss` (KiB on
+/// Linux and FreeBSD, bytes on macOS).
 @derive(Copy)
 @repr(C)
 priv struct CRusage {
@@ -42,8 +42,9 @@ priv struct TimeVals {
 priv const SIGINT: i32 = 2
 priv const SIGKILL: i32 = 9
 priv const WNOHANG: i32 = 1
-/// `POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK`.
-priv const SPAWN_FLAGS: i16 = 14
+/// `POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK` (`14` on Linux and macOS,
+/// `50` on FreeBSD, where `14` would ask for the scheduler attributes instead).
+priv const SPAWN_FLAGS: i16 = std.sys.SPAWN_SETPGROUP | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK
 /// Signals the child starts at `SIG_DFL` whatever this process did: `SIGHUP`, `SIGINT`, `SIGQUIT`,
 /// `SIGALRM` and `SIGTERM` (bit `n - 1` for signal `n`, the same numbers on both hosts). `SIGPIPE`
 /// stays ignored, as `run` sets it: a child sees `EPIPE` on a closed stdout and picks its own exit,
@@ -470,7 +471,7 @@ priv fn reap(pid: i32, budget_ns: u64, started: u64, mut out: RunOut) needs { Po
                 .Unknown => .NotStarted,
             }
             let rss: i64 = ru.words[4]
-            out.peak_rss = if rss <= 0 { 0 } else if std.os.linux() { rss.to_u64() * 1024 } else { rss.to_u64() }
+            out.peak_rss = if rss <= 0 { 0 } else if std.os.target() is .Linux | .FreeBsd { rss.to_u64() * 1024 } else { rss.to_u64() }
             break
         }
         if !out.timed_out && std.sys.Clock.now() - started >= budget_ns {

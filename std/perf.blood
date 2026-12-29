@@ -164,6 +164,18 @@ priv struct StatmBuf {
     bytes: [u8; 128],
 }
 
+/// FreeBSD `struct kinfo_proc` storage for `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID, pid)`:
+/// 1088 bytes total, `segsz_t ki_rssize` (resident pages) at byte offset 264 (`words[33]`).
+/// Prefix offsets are ABI-stable across supported FreeBSD releases (verified against 14.5 headers
+/// and the running host kernel).
+priv const FREEBSD_KINFO_WORDS: u64 = 136u64;
+priv const FREEBSD_KINFO_RSS_WORD: u64 = 33u64;
+
+@repr(C)
+priv struct FreeBsdKinfoProc {
+    words: [u64; 136],
+}
+
 /// Stack chunk buffer for `/proc/self/status` so `peak_rss_bytes` allocates zero heap memory.
 @repr(C)
 priv struct ProcStatusBuf {
@@ -232,7 +244,7 @@ priv shareable extern service WinPerfSys {
 /// Private libc seam for MT-safe self-profiling syscalls present on both Linux and macOS.
 /// `shareable`: every bound C call writes only caller-owned buffers/descriptors or reads
 /// immutable process state and thread-local `errno`, with no shared static buffers.
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv shareable extern service PerfSys {
     priv fn perf_event_open(
         nr: i64,
@@ -251,6 +263,10 @@ priv shareable extern service PerfSys {
     priv fn close_fd(fd: i32) -> i32 = "close";
     priv fn getrusage(who: i32, mut out: CRusage) -> i32 = "getrusage";
     priv fn getloadavg(mut out: CLoadAvg, nelem: i32) -> i32 = "getloadavg";
+    @target(os: "freebsd")
+    priv fn getpid() -> i32 = "getpid";
+    @target(os: "freebsd")
+    priv fn sysctl_kinfo(@ptr mib: [i32], count: u32, mut out: FreeBsdKinfoProc, mut size: u64, newp: u64, newlen: u64) -> i32 = "sysctl";
     priv fn getpagesize() -> i32 = "getpagesize";
     priv fn dlsym(handle: u64, name: str) -> u64 = "dlsym";
     priv fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap";
@@ -263,7 +279,7 @@ priv shareable extern service PerfSys {
 /// reaping (`wait4_rusage`). Intentionally NOT `shareable`: the post-`fork` child marshals
 /// `Vec<str>`/`str` for `execv` through the allocator (not async-signal-safe from a worker pool),
 /// and `wait4(-1, ...)` can reap another worker's child process.
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv extern service PerfExecSys {
     priv fn pipe(mut fds: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe";
     priv fn fork() -> i32 = "fork";
@@ -514,8 +530,8 @@ priv fn parse_be_stall_cpuinfo(bytes: [u8; 128], len: u64) -> Option<(u64, u8)> 
 
 /// Current resident set size of this process in bytes, or `None` if the host cannot report it.
 /// Reads `/proc/self/statm` with zero heap allocations on Linux, `proc_pid_rusage`
-/// (`RUSAGE_INFO_V4.ri_resident_size`) on macOS, and `K32GetProcessMemoryInfo` (`WorkingSetSize`)
-/// on Windows.
+/// (`RUSAGE_INFO_V4.ri_resident_size`) on macOS, `sysctl(KERN_PROC, KERN_PROC_PID)` `ki_rssize`
+/// (pages times page size) on FreeBSD, and `K32GetProcessMemoryInfo` (`WorkingSetSize`) on Windows.
 @overflow(trap)
 pub fn std.perf.rss_bytes() -> Option<u64> {
     if std.os.linux() {
@@ -530,6 +546,20 @@ pub fn std.perf.rss_bytes() -> Option<u64> {
         if pg <= 0i32 || pages == 0u64 {
             return .None
         }
+        mul_checked_u64(pages, pg.to_u64())
+    } else if std.os.target() is .FreeBsd {
+        let pid: i32 = provide { PerfSys } { PerfSys.getpid() }
+        if pid <= 0i32 { return .None }
+        // CTL_KERN = 1, KERN_PROC = 14, KERN_PROC_PID = 1.
+        let mib: [i32; 4] = [1, 14, 1, pid]
+        let info: FreeBsdKinfoProc = FreeBsdKinfoProc { words: [0u64; 136] }
+        let size: u64 = (FREEBSD_KINFO_WORDS * 8u64)
+        let rc: i32 = provide { PerfSys } { PerfSys.sysctl_kinfo(mib, 4u32, mut info, mut size, 0u64, 0u64) }
+        if rc != 0i32 || size < (FREEBSD_KINFO_RSS_WORD + 1u64) * 8u64 { return .None }
+        let pages: u64 = info.words[FREEBSD_KINFO_RSS_WORD]
+        if pages == 0u64 { return .None }
+        let pg: i32 = provide { PerfSys } { PerfSys.getpagesize() }
+        if pg <= 0i32 { return .None }
         mul_checked_u64(pages, pg.to_u64())
     } else if std.os.target() is .MacOs {
         match darwin_read_rusage_info() {
@@ -549,20 +579,27 @@ pub fn std.perf.rss_bytes() -> Option<u64> {
     }
 }
 
-/// Scales Linux's KiB `ru_maxrss` by 1024; reads macOS's byte `ru_maxrss` directly.
+/// Scales Linux's and FreeBSD's KiB `ru_maxrss` by 1024; reads macOS's byte `ru_maxrss` directly.
 @overflow(trap)
 priv fn rusage_rss(raw: i64) -> Option<u64> {
-    if raw <= 0i64 { Option.None } else if std.os.linux() { mul_checked_u64(raw.to_u64(), 1024u64) } else { Option.Some(raw.to_u64()) }
+    if raw <= 0i64 {
+        Option.None
+    } else if std.os.target() is .Linux | .FreeBsd {
+        mul_checked_u64(raw.to_u64(), 1024u64)
+    } else {
+        Option.Some(raw.to_u64())
+    }
 }
 priv fn ru_u64(v: i64) -> u64 { if v > 0i64 { v.to_u64() } else { 0u64 } }
 
 /// Converts a `struct timeval` word pair from `CRusage` into nanoseconds without overflowing.
-/// On macOS `suseconds_t` is a signed 32-bit integer in a 64-bit slot, so mask and sign-extend
-/// the low 32 bits before clamping negatives to zero.
+/// On macOS `suseconds_t` is a signed 32-bit integer in a 64-bit slot (`wide_usec == false`),
+/// so mask and sign-extend the low 32 bits before clamping negatives to zero. Linux and FreeBSD
+/// have 64-bit `suseconds_t` (`wide_usec == true`).
 @overflow(trap)
-priv fn ru_timeval_ns(sec_word: i64, usec_word: i64, is_linux: bool) -> u64 {
+priv fn ru_timeval_ns(sec_word: i64, usec_word: i64, wide_usec: bool) -> u64 {
     let sec: u64 = if sec_word > 0i64 { sec_word.to_u64() } else { 0u64 }
-    let usec_i64: i64 = if is_linux {
+    let usec_i64: i64 = if wide_usec {
         usec_word
     } else {
         (usec_word.to_u64() & 0xffff_ffffu64).to_i32().to_i64()
@@ -605,17 +642,17 @@ pub fn std.perf.wait4_rusage(pid: i32) -> (std.sys.Exit, std.perf.RusageDelta) n
             if done { break () }; continue()
         }
     }
-    let is_linux: bool = std.os.linux()
-    let user_ns: u64 = ru_timeval_ns(ru.words[CRUSAGE_UTIME_SEC_WORD], ru.words[CRUSAGE_UTIME_USEC_WORD], is_linux)
-    let sys_ns: u64 = ru_timeval_ns(ru.words[CRUSAGE_STIME_SEC_WORD], ru.words[CRUSAGE_STIME_USEC_WORD], is_linux);
+    let wide_usec: bool = std.os.target() is .Linux | .FreeBsd
+    let user_ns: u64 = ru_timeval_ns(ru.words[CRUSAGE_UTIME_SEC_WORD], ru.words[CRUSAGE_UTIME_USEC_WORD], wide_usec)
+    let sys_ns: u64 = ru_timeval_ns(ru.words[CRUSAGE_STIME_SEC_WORD], ru.words[CRUSAGE_STIME_USEC_WORD], wide_usec);
     (std.sys.wait_exit(st.value), std.perf.RusageDelta { peak_rss_bytes: rusage_rss(ru.words[CRUSAGE_MAXRSS_WORD]), minor_faults: ru_u64(ru.words[CRUSAGE_MINFLT_WORD]), major_faults: ru_u64(ru.words[CRUSAGE_MAJFLT_WORD]), voluntary_csw: ru_u64(ru.words[CRUSAGE_NVCSW_WORD]), involuntary_csw: ru_u64(ru.words[CRUSAGE_NIVCSW_WORD]), user_ns, sys_ns })
 }
 
-/// Returns the host 1-minute load average via POSIX `getloadavg(3)` on Linux and macOS,
-/// or `None` on unsupported targets (Windows, WASM) or when unavailable.
+/// Returns the host 1-minute load average via POSIX `getloadavg(3)` on Linux, macOS, and
+/// FreeBSD, or `None` on unsupported targets (Windows, WASM) or when unavailable.
 /// Requires `std.os.Libc` so sandboxed packages cannot observe host load.
 pub fn std.perf.host_loadavg_1m() -> Option<f64> needs { std.os.Libc } {
-    if !(std.os.target() is .Linux | .MacOs) {
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) {
         return .None
     }
     let buf: CLoadAvg = CLoadAvg { vals: [0.0, 0.0, 0.0] }
@@ -739,8 +776,8 @@ priv fn linux_proc_vmhwm_bytes() -> Option<u64> {
 /// spawned from a larger parent via `fork`/`posix_spawnp` + `execve` report their own
 /// post-`execve` high-water RSS rather than inheriting the parent's `mm->hiwater_rss` through
 /// `signal->maxrss`; falls back to `getrusage(RUSAGE_SELF)` when `/proc/self/status` is
-/// unavailable. Uses `getrusage(RUSAGE_SELF)` on macOS and `K32GetProcessMemoryInfo`
-/// (`PeakWorkingSetSize`) on Windows.
+/// unavailable. Uses `getrusage(RUSAGE_SELF)` on macOS and FreeBSD (with KiB `ru_maxrss` scaled
+/// to bytes on FreeBSD) and `K32GetProcessMemoryInfo` (`PeakWorkingSetSize`) on Windows.
 @overflow(trap)
 pub fn std.perf.peak_rss_bytes() -> Option<u64> {
     if std.os.target() is .Windows {
@@ -759,7 +796,18 @@ pub fn std.perf.peak_rss_bytes() -> Option<u64> {
     }
     let ru: CRusage = CRusage { words: [0i64; 18] }
     if provide { PerfSys } { PerfSys.getrusage(RUSAGE_SELF, mut ru) } != 0i32 { return .None }
-    rusage_rss(ru.words[CRUSAGE_MAXRSS_WORD])
+    let peak: Option<u64> = rusage_rss(ru.words[CRUSAGE_MAXRSS_WORD])
+    if std.os.target() is .FreeBsd {
+        // FreeBSD updates `ru_maxrss` lazily (very small processes can report 0 until enough page
+        // faults accumulate), so floor peak RSS at the current RSS reported by `sysctl`.
+        let cur: Option<u64> = std.perf.rss_bytes()
+        return match (peak, cur) {
+            (Option.Some(p), Option.Some(c)) => Option.Some(if p > c { p } else { c }),
+            (Option.Some(p), Option.None) => Option.Some(p),
+            (Option.None, c) => c,
+        }
+    }
+    peak
 }
 
 @overflow(trap)

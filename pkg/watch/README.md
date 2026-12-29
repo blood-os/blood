@@ -1,15 +1,15 @@
 # watch
 
 The recursive filesystem watcher behind a live file index, in pure Blood with **zero C files on
-every OS**. Linux uses `inotify` + `epoll`, Windows uses `ReadDirectoryChangesExW` (with
+every OS**. Linux uses `inotify` + `epoll`, FreeBSD uses native `inotify` + `poll`, Windows uses `ReadDirectoryChangesExW` (with
 automatic per-root fallback to `ReadDirectoryChangesW`) + a private IOCP, and macOS uses
 `FSEvents` on a serial `dispatch` queue, all routed through `std/sys/pal/watch.blood` and
-`std/sys/pal/watch/{linux,linux_guard,windows,darwin}.blood` under
+`std/sys/pal/watch/{linux,linux_guard,freebsd,windows,darwin}.blood` under
 `std.sys.Fs`.
 
 ## Architecture
 
-- **`std/sys/pal/watch.blood` and `std/sys/pal/watch/{linux,linux_guard,windows,darwin}.blood`**:
+- **`std/sys/pal/watch.blood` and `std/sys/pal/watch/{linux,linux_guard,freebsd,windows,darwin}.blood`**:
   shared constants and types (including `LinuxWatch*` and `WinWatch*`) plus
   `LinuxInotifySys`/`WinWatchSys` extern services live in `std/sys/pal/watch.blood`, while the
   target-guarded primitives live in `linux.blood` + `linux_guard.blood` (Linux), `darwin.blood`

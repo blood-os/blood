@@ -896,6 +896,12 @@ test "cell alloc clamps size 0 to 1, Unix uses posix_memalign, and Windows uses 
     assert unix.contains("%wide = icmp ugt i64 %align, 16") && unix.contains("call i32 @posix_memalign(ptr nonnull %wslot, i64 %align, i64 %sz)")
     assert ualloc.contains("call ptr @malloc(i64 %sz)") && ualloc.contains("%next_b = add i64 %cur_b, %sz")
     assert !ualloc.contains("%cur_b, %size")
+    let fbsd: str = ""
+    write_cell_runtime(mut fbsd, "internal ", RtMode.Program, LlvmTarget.X86_64FreeBsd, 8)
+    let falloc = extract_ir_fn(fbsd, "define internal noalias nonnull ptr @__blood_cell_alloc(")
+    assert falloc.contains("%pm_small = icmp ult i64 %sz, 16\n  %pm_b = select i1 %pm_small, i64 16, i64 %sz\n  %pm = call ptr @malloc(i64 %pm_b)")
+    assert falloc.contains("%next_b = add i64 %cur_b, %sz") && !falloc.contains("%cur_b, %pm_b")
+    assert fbsd.contains("call void @free(ptr %p)")
     assert unix.contains("define internal void @__blood_cell_free(ptr %p) #0 {\nentry:\n  call void @free(ptr %p)\n  ret void\n}")
     assert !unix.contains("@__blood_cell_retain")
     let win: str = ""
@@ -2549,7 +2555,9 @@ test "by-value str and buf glue handles B32 SSO upper bits and padding zeroing u
         defer { std.os.remove_all(dir) ?? () }
         shard_test_write("$dir/b32.ll", "${ir32}${decls32}")?
         shard_test_write("$dir/b64.ll", "${ir64}${decls}")?
-        assert glue_compile_ir(cc.clone(), "-O2", "wasm32-unknown-unknown", "b32.ll", ir_judge_null_out(), dir.clone())?
+        if ir_judge_cc_has_wasm(cc)? {
+            assert glue_compile_ir(cc, "-O2", "wasm32-unknown-unknown", "b32.ll", ir_judge_null_out(), dir)?
+        }
         assert glue_compile_ir(cc, "-O2", "x86_64-unknown-linux-gnu", "b64.ll", ir_judge_null_out(), dir)?
     }
 }
@@ -4906,7 +4914,10 @@ test "cyclic owned buf and Box retain and COW clone 200k-deep trees iteratively 
             let dir = std.os.temp_dir("/tmp", "blood-cyclic-clone-200k")?
             defer { std.os.remove_all(dir) ?? () }
             shard_test_write("$dir/wasm_glue.ll", wasm_mod)?
-            assert glue_compile_ir(cc, "-O2", "wasm32-unknown-unknown", "wasm_glue.ll", ir_judge_null_out(), dir)?
+            let has_wasm: bool = ir_judge_cc_has_wasm(cc)?
+            if has_wasm {
+                assert glue_compile_ir(cc, "-O2", "wasm32-unknown-unknown", "wasm_glue.ll", ir_judge_null_out(), dir)?
+            }
             shard_test_write("$dir/shard64.ll", shard64)?
             assert glue_compile_ir(cc, "-O2", "x86_64-unknown-linux-gnu", "shard64.ll", ir_judge_null_out(), dir)?
             let uw32 = dt_at(u64_in, "wasm32-unknown-unknown")
@@ -4915,14 +4926,18 @@ test "cyclic owned buf and Box retain and COW clone 200k-deep trees iteratively 
             assert shard_w32.contains("declare hidden void @__blood_schedule_clone(ptr nonnull, ptr nonnull) noinline nounwind")
             assert shard_w32.contains("call void @__blood_schedule_clone(")
             shard_test_write("$dir/shard_w32.ll", shard_w32)?
-            assert glue_compile_ir(cc, "-O2", "wasm32-unknown-unknown", "shard_w32.ll", ir_judge_null_out(), dir)?
+            if has_wasm {
+                assert glue_compile_ir(cc, "-O2", "wasm32-unknown-unknown", "shard_w32.ll", ir_judge_null_out(), dir)?
+            }
             let uwasi = dt_at(u64_in, "wasm32-wasip1")
             uwasi.rt_decls = u32_decls
             let shard_wasi = emit_fn_shard([uwasi], ShardConfig { target: "wasm32-wasip1" })?
             assert shard_wasi.contains("declare hidden void @__blood_schedule_clone(ptr nonnull, ptr nonnull) noinline nounwind")
             assert shard_wasi.contains("call void @__blood_schedule_clone(")
             shard_test_write("$dir/shard_wasi.ll", shard_wasi)?
-            assert glue_compile_ir(cc, "-O2", "wasm32-wasip1", "shard_wasi.ll", ir_judge_null_out(), dir)?
+            if has_wasm {
+                assert glue_compile_ir(cc, "-O2", "wasm32-wasip1", "shard_wasi.ll", ir_judge_null_out(), dir)?
+            }
 
             let drv = "#include <pthread.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
             drv.push("#define DEPTH 200000ULL\n")

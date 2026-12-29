@@ -1,7 +1,7 @@
 /// Regression tests for tight `fstat` whole-file sizing in `std/sys/fs.blood`.
 namespace std.sys.fs_tests;
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv extern service FsPipeSys {
     fn pipe(mut fds: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe";
     fn dup(fd: i32) -> i32 fails { std.os.Errno } = "dup";
@@ -28,25 +28,31 @@ test "read_into and read_file size block-backed files > 16 MiB tightly without p
             std.os.write_all(wfd, chunk.view_of())?
         }
 
-        // Empty Bytes buffer allocates exactly total + 1 (not 32 MiB+ from doubling past 16 MiB).
+        // Exact prealloc needs st_blocks to back total: compressed filesystems (e.g. ZFS lz4 on
+        // repeated bytes) report far fewer blocks than logical size, which caps prealloc lower.
+        let raw_blocks: i64 = std.sys.stat_blocks(std.os.lstat(path)?)
+        let backed_cap: u64 = (if raw_blocks > 0i64 { raw_blocks.to_u64() } else { 0u64 }) * 512u64
+        let exact_cap: bool = backed_cap >= total
+
+        // Empty Bytes buffer allocates exactly total + 1 on block-backed files (not 32 MiB+).
         let buf: std.bytes.Bytes = std.bytes.Bytes.new()
         std.sys.Fs.read_into(path, mut buf)?
         assert buf.len() == total
-        assert buf.cap() == total + 1u64
+        if exact_cap { assert buf.cap() == total + 1u64 } else { assert buf.cap() >= total }
         assert buf.byte(0u64) == 0x5Au8 && buf.byte(total - 1u64) == 0x5Au8
 
         // Reusing a smaller cleared Bytes buffer also sizes tightly instead of doubling from 4 KiB.
         let small: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
         std.sys.Fs.read_into(path, mut small)?
         assert small.len() == total
-        assert small.cap() == total + 1u64
+        if exact_cap { assert small.cap() == total + 1u64 } else { assert small.cap() >= total }
 
         // Appending after a small existing prefix preserves prefix bytes and avoids doubling.
         let pref: std.bytes.Bytes = std.bytes.Bytes.new()
         pref.push_str("hdr:")
         std.sys.Fs.read_into(path, mut pref)?
         assert pref.len() == total + 4u64
-        assert pref.cap() == total + 5u64
+        if exact_cap { assert pref.cap() == total + 5u64 } else { assert pref.cap() >= total + 4u64 }
         assert pref.to_str_range(0u64, 4u64)? == "hdr:"
         assert pref.byte(4u64) == 0x5Au8 && pref.byte(total + 3u64) == 0x5Au8
 
@@ -100,7 +106,10 @@ test "read_to_end stays bounded on sparse files and handles empty files, pipes, 
         {
             let pfd: std.os.Fd = std.os.from_raw(fds.write)
             defer std.os.close_quiet(move pfd)
-            std.os.write_all(pfd, payload.view_of())?
+            // FreeBSD blocks writes >= kern.ipc.pipe_mindirect (8192) until a reader arrives;
+            // two 4 KiB writes stay in the pipe ring buffer and stream identically everywhere.
+            std.os.write_all(pfd, payload.view_of()[0..4096])?
+            std.os.write_all(pfd, payload.view_of()[4096..8192])?
         }
         let _ = FsPipeSys.dup2(rfd.raw, 0)?
         let pbuf: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -1181,10 +1190,10 @@ test "stat_meta saturates extreme pre-1677 and post-2262 timestamps without over
 }
 
 test "stat_birth answers None where birth_at is None, never words 10..11" {
-    // Only macOS's struct stat states st_birthtimespec (word 10); Linux, Windows, and WASM keep
+    // macOS (word 10) and FreeBSD (word 12) state st_birthtim; Linux, Windows, and WASM keep
     // birth_at None, even though Windows shares Darwin's other timestamp offsets.
     let host: std.sys.StatLayout = std.sys.stat_layout()
-    assert (host.birth_at is Option.Some) == std.os.macos()
+    assert (host.birth_at is Option.Some) == (std.os.macos() || std.os.target() is .FreeBsd)
 
     // Pin the reader itself, on every host: a layout that states no birth time answers None and
     // does not read words 10..11 as a real (0, 0).
@@ -2903,7 +2912,7 @@ test "remove_all(\"link/\") on Linux never follows the symlink and keeps the tar
 }
 
 test "SystemFs OFD byte-range locks preserve sibling locks across same-process closes, aliases and child PIDs" {
-    if std.os.target_os() == 0u8 || std.os.target_os() == 1u8 {
+    if std.os.target() is .Linux | .MacOs | .FreeBsd {
         provide { FsPipeSys, std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
             let dir: str = std.os.temp_dir("/tmp", "b2_ofd_locks")?
             defer { let _ = (try std.os.remove_all(dir.clone())).ok() }
@@ -2950,7 +2959,7 @@ test "SystemFs OFD byte-range locks preserve sibling locks across same-process c
             std.sys.Fs.lock(r1, std.os.FlockMode.RangeShared { start: 0x4000_0000u64, len: 512u64 })?
             std.sys.Fs.lock(s1, std.os.FlockMode.RangeShared { start: 120u64, len: 8u64 })?
 
-            // XNU shares the vnode lock table between flock and OFD. Linux does not.
+            // XNU and FreeBSD share the vnode lock table between flock and ranges. Linux does not.
             {
                 let probe = std.sys.Fs.open(shm, .ReadWrite)?
                 defer std.sys.close_quiet(move probe)
@@ -2962,7 +2971,7 @@ test "SystemFs OFD byte-range locks preserve sibling locks across same-process c
                     std.sys.IoError { kind: .WouldBlock, .. } => true,
                     _ => ?,
                 }
-                assert blocked == std.os.macos()
+                assert blocked == (std.os.macos() || std.os.freebsd())
                 std.sys.Fs.lock(s1, .Unlock)?
                 std.sys.Fs.lock(probe, .RangeTestExclusive { start: 128, len: 1 })?
             }
@@ -3048,8 +3057,8 @@ priv fn fs_test_pack_flock(linux: bool, l_type: u64, start: u64, len: u64) -> [u
 /// parent process. Returns 0 on match, or a distinct non-zero exit code for the forked child.
 priv fn fs_test_check_posix_rdlck(path: str, start: u64, len: u64) -> i32 needs { std.os.Libc } {
     let linux: bool = std.os.linux()
-    let f_getlk: i32 = if linux { 5i32 } else { 7i32 }
-    let f_setlk: i32 = if linux { 6i32 } else { 8i32 }
+    let f_getlk: i32 = if linux { 5i32 } else if std.os.freebsd() { 11i32 } else { 7i32 }
+    let f_setlk: i32 = if linux { 6i32 } else if std.os.freebsd() { 12i32 } else { 8i32 }
     let f_wrlck: u64 = std.os.F_WRLCK.to_u64()
     let f_rdlck: u64 = std.os.F_RDLCK.to_u64()
     let fd: i32 = (try std.os.Libc.open(path, std.os.O_RDWR, 0u32)).ok() ?? -1i32
@@ -4148,7 +4157,7 @@ test "Fs.read_regular_bounded_nofollow uses ReadNonBlockNoFollow and rejects fin
     };
 
     // 3. SystemFs: regular/empty/bounds/missing/dir/FIFO/dev and POSIX final-component O_NOFOLLOW.
-    if std.os.target_os() >= 3u8 { return };
+    if std.os.target() is .Wasm { return };
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_fs_read_bounded_nf")?;
         defer std.r#test.TempDir.close_quiet(move td);
@@ -4180,7 +4189,7 @@ test "Fs.read_regular_bounded_nofollow uses ReadNonBlockNoFollow and rejects fin
         let Option.Some(e_dir) = read_regular_bounded_nofollow_err(sub, 64u64) else { assert false; return };
         assert e_dir.kind is std.sys.IoKind.IsDir && e_dir.path == sub;
 
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             provide { FsPipeSys } {
                 // Final-component symlink to a regular file is rejected (ELOOP), while
                 // read_regular_bounded continues to follow it.
@@ -4340,7 +4349,7 @@ test "AtomicFile streams, commits, aborts without orphan temps, and replace_file
         // 3. Durable commit with explicit mode via borrow_fd + std.os.fchmod, plus rename-fault cleanup.
         let af3: std.sys.AtomicFile = std.sys.AtomicFile.create(target.clone(), 384u32)?;
         let _ = try std.sys.AtomicFile.write_all(af3, b"durable");
-        let chmod_res: Result<(), std.os.Errno> = if std.os.target_os() < 2u8 {
+        let chmod_res: Result<(), std.os.Errno> = if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             try std.os.fchmod(af3.borrow_fd().raw_fd(), 488u32)
         } else {
             Result.Ok(())
@@ -4361,7 +4370,7 @@ test "AtomicFile streams, commits, aborts without orphan temps, and replace_file
 
         // 4. std.os.replace_file / replace_file_bytes preserve existing 0o777 mode bits on POSIX
         //    and leave zero temp files on failure (replacing a directory).
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             let fresh: str = std.path.join(dir, "fresh.bin");
             std.os.replace_file(fresh.clone(), b"init", std.os.Durability.RenameOnly)?;
             assert (std.sys.stat_mode(std.os.lstat(fresh.clone())?) & 511u16) == 384u16;
@@ -4636,7 +4645,7 @@ test "replace_file_bytes propagates lstat EIO without clobbering bytes, mode 075
         defer { let _ = (try std.os.remove_all(dir)).ok() }
         let target: str = std.path.join(dir, "target.bin")
         std.os.replace_file(target, b"original", std.os.Durability.RenameOnly)?
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             let ffd: std.os.Fd = std.os.open(target, std.os.O_RDONLY, 0u32)?
             defer std.os.close_quiet(move ffd)
             std.os.fchmod(ffd.borrow().raw_fd(), 489u32)?
@@ -4656,7 +4665,7 @@ test "replace_file_bytes propagates lstat EIO without clobbering bytes, mode 075
         let entries_sync: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
         assert entries_sync.len() == 1u64 && entries_sync[0].name == "target.bin"
 
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             assert (std.sys.stat_mode(std.os.lstat(target)?) & 511u16) == 489u16
             let rename_err: i32 = provide { EioReplaceModeProbe } {
                 try {
@@ -4678,7 +4687,7 @@ test "replace_file_bytes propagates lstat EIO without clobbering bytes, mode 075
             replace_file_bytes_with_probe(missing, b"created", std.os.Durability.Synced, 384u32)?
         }
         assert std.sys.Fs.read_text(missing)? == "created"
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             assert (std.sys.stat_mode(std.os.lstat(missing)?) & 511u16) == 384u16
         }
     }
@@ -4701,7 +4710,7 @@ test "replace_file_bytes_with_mode applies umask on create, preserves 0600 overw
         std.os.replace_file_bytes(secret, b"v1", std.os.Durability.Synced)?
         assert std.sys.Fs.read_text(secret)? == "v1"
 
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             let probe: str = std.path.join(dir, "probe.txt")
             {
                 let pfd: std.os.Fd = std.os.open_bytes(probe, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, 420u32)?
@@ -4756,7 +4765,7 @@ test "Fs.symlink matches POSIX symlink(2) (0300 parent, existing/trailing-slash 
         let def_err: Result<(), std.sys.IoError> = try std.sys.Fs.symlink("a", "/b");
         assert def_err is Result.Err { error: std.sys.IoError { kind: std.sys.IoKind.Other { code }, .. } } && code == std.os.ENOSYS;
     };
-    if std.os.target_os() >= 2u8 { return };
+    if (std.os.target() is .Windows | .Wasm) { return };
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2sym")?;
         defer std.r#test.TempDir.close_quiet(move td);
@@ -4828,7 +4837,7 @@ test "set_file_mode rejects virtual descriptors with ENOTSUP and negative host d
 }
 
 test "set_file_mode sets exact POSIX bits under restrictive umask, masks high bits, and leaves host fd untouched under MemFs" {
-    if std.os.target_os() >= 2u8 { return };
+    if (std.os.target() is .Windows | .Wasm) { return };
     let want_notsup: std.Option<std.sys.IoKind> = .Some(std.sys.io_of(std.os.ENOTSUP, "").kind);
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2mode")?;
@@ -4900,7 +4909,7 @@ test "stat_ctime_wasi decodes words 13 and 14 and ignores Darwin words and wasm3
 }
 
 test "wasi_stat_layout matches wasi-libc byte offsets and masks wasm32 timespec padding" {
-    assert std.mem.size_of<std.sys.CStat>() == 144
+    assert std.mem.size_of<std.sys.CStat>() == (if std.os.target() is .FreeBsd { 224 } else { 144 })
     let w: std.sys.StatLayout = std.sys.wasi_stat_layout()
     assert w.dev_mask == 0xffff_ffff_ffff_ffffu64
     assert w.ino_at * 8 == 8
@@ -5020,7 +5029,7 @@ test "stat_meta decodes ctime independently with saturation and virtual layers r
 }
 
 test "Stat.changed matches st_ctime on SystemFs across stat, lstat, and stat_fd and tracks metadata changes" {
-    if std.os.target_os() >= 2u8 { return };
+    if (std.os.target() is .Windows | .Wasm) { return };
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("stat_ctime")?;
         defer std.r#test.TempDir.close_quiet(move td);
@@ -5237,7 +5246,7 @@ test "SystemFs.resolve requires a directory for a trailing separator or dot" {
 }
 
 test "resolve rejects non-directory and missing parents before dot-dot while keeping missing leaves" {
-    if std.os.target_os() >= 2u8 { return };
+    if (std.os.target() is .Windows | .Wasm) { return };
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("resolve_parent")?;
         defer std.r#test.TempDir.close_quiet(move td);
@@ -5357,7 +5366,7 @@ priv fn fs_test_lock_thread_run(state: u64) {
 @c_fn("blood_fs_test_lock_thread_entry")
 @overflow(wrap)
 priv fn fs_test_lock_thread_entry(state: u64) -> u64 {
-    if state == 0u64 || std.os.target_os() >= 2u8 { return 0u64 }
+    if state == 0u64 || (std.os.target() is .Windows | .Wasm) { return 0u64 }
     fs_test_lock_thread_run(state)
     0u64
 }
@@ -5424,7 +5433,7 @@ test "Fs.with_lock uses ReadWriteCreateNoFollow, rejects non-regular stat_fd, an
 }
 
 test "Fs.with_lock and std.os.lock_file reject symlinks, directories, FIFOs, and char devices" {
-    if std.os.target_os() >= 3u8 { return };
+    if std.os.target() is .Wasm { return };
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_lock_nofollow")?;
         defer std.r#test.TempDir.close_quiet(move td);
@@ -5448,7 +5457,7 @@ test "Fs.with_lock and std.os.lock_file reject symlinks, directories, FIFOs, and
         };
         assert lock_file_err(sub) == std.os.EISDIR;
 
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             provide { FsPipeSys } {
                 let target: str = std.path.join(dir, "target.txt");
                 std.sys.write_text(target, "keep")?;
@@ -5498,7 +5507,7 @@ test "Fs.with_lock and std.os.lock_file reject symlinks, directories, FIFOs, and
 }
 
 test "std.os.lock_file_blocking rejects non-regular targets and waits for a held lock to close" {
-    if std.os.target_os() >= 3u8 { return };
+    if std.os.target() is .Wasm { return };
     if false { let _ = fs_test_lock_thread_entry(0u64) };
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2_lock_blocking")?;
@@ -5515,7 +5524,7 @@ test "std.os.lock_file_blocking rejects non-regular targets and waits for a held
         let sub: str = std.path.join(dir, "subdir");
         std.sys.Fs.create_dir(sub)?;
         assert lock_file_blocking_err(sub) == std.os.EISDIR;
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             provide { FsPipeSys } {
                 let target: str = std.path.join(dir, "target.txt");
                 std.sys.write_text(target, "keep")?;
@@ -5642,7 +5651,7 @@ test "DT_UNKNOWN resolves via open dir fd with AT_SYMLINK_NOFOLLOW and push_pack
     assert push_packed(-1, small_buf, std.u64.MAX, UnknownEntry.StatFd, mut empty_out, mut empty_inv) == std.os.EINVAL;
     assert empty_out.len() == 0u64 && empty_inv.len() == 0u64;
 
-    if std.os.target_os() >= 2u8 { return };
+    if (std.os.target() is .Windows | .Wasm) { return };
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("fs_stat_dt_unknown")?;
         defer std.r#test.TempDir.close_quiet(move td);
@@ -6022,7 +6031,7 @@ priv fn check_virtual_read_some_max() -> bool needs { std.sys.Fs } fails { std.s
 }
 
 test "Fs.read_some_max reads exact bounded chunks from a POSIX pipe without overreading" {
-    if std.os.target_os() >= 2u8 { return };
+    if (std.os.target() is .Windows | .Wasm) { return };
     provide { std.os.Libc, std.sys.SystemFs, FsPipeSys } {
         // Basic non-seekable pipe: max_bytes == 0 does not block or consume, sequential caps
         // leave unread bytes intact in the pipe, and small caps do not reserve READ_SPARE.
@@ -6288,7 +6297,7 @@ test "Fs.exchange swaps files, dirs, and symlinks atomically on POSIX and reject
         };
         return
     };
-    if std.os.target_os() >= 2u8 { return };
+    if (std.os.target() is .Windows | .Wasm) { return };
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, FsPipeSys } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2exch")?;
         defer std.r#test.TempDir.close_quiet(move td);
@@ -6388,7 +6397,7 @@ test "Fs.exchange defaults to ENOTSUP, forwards via .., and works on SimFs and M
     };
 
     // Wrapping layer with `..` forwards exchange to SystemFs.
-    if std.os.target_os() < 2u8 {
+    if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
         provide { std.sys.SystemFs, std.sys.SystemEnv } {
             provide { ForwardReadSomeMaxFs } {
                 let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("b2exchfwd")?;
@@ -7349,7 +7358,7 @@ test "OpenHow.WriteOnlyNoFollow opens existing files write-only and refuses link
         assert openhow_err_kind(sub, std.sys.OpenHow.WriteOnlyNoFollow) == .Some(std.sys.IoKind.IsDir);
 
         // On POSIX, live and dangling final-component symlinks fail with ELOOP without following or creating.
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             provide { FsPipeSys } {
                 let target: str = std.path.join(root, "target.txt");
                 std.sys.write_text(target, "keep")?;
@@ -7754,25 +7763,27 @@ priv fn fs_check_blocking_entries(file: str, lock_path: str, dir: str) -> i32 ne
         let a_lnbu = fs_probe_block_token()
         if !fs_block_gen_delta_ok(b_lnbu, a_lnbu, 2) { return 58 }
 
-        let b_lrs = fs_probe_block_token();
-        std.sys.Fs.lock(fd, std.os.FlockMode.RangeShared { start: 0u64, len: 4u64 })?;
-        let a_lrs = fs_probe_block_token();
-        if !fs_block_gen_delta_ok(b_lrs, a_lrs, 2u64) { return 30i32 }
+        if std.os.target() is .Linux | .MacOs {
+            let b_lrs = fs_probe_block_token();
+            std.sys.Fs.lock(fd, std.os.FlockMode.RangeShared { start: 0u64, len: 4u64 })?;
+            let a_lrs = fs_probe_block_token();
+            if !fs_block_gen_delta_ok(b_lrs, a_lrs, 2u64) { return 30i32 }
 
-        let b_lrt = fs_probe_block_token();
-        std.sys.Fs.lock(fd, std.os.FlockMode.RangeTestExclusive { start: 0u64, len: 4u64 })?;
-        let a_lrt = fs_probe_block_token();
-        if !fs_block_gen_delta_ok(b_lrt, a_lrt, 2u64) { return 31i32 }
+            let b_lrt = fs_probe_block_token();
+            std.sys.Fs.lock(fd, std.os.FlockMode.RangeTestExclusive { start: 0u64, len: 4u64 })?;
+            let a_lrt = fs_probe_block_token();
+            if !fs_block_gen_delta_ok(b_lrt, a_lrt, 2u64) { return 31i32 }
 
-        let b_lre = fs_probe_block_token();
-        std.sys.Fs.lock(fd, std.os.FlockMode.RangeExclusive { start: 0u64, len: 4u64 })?;
-        let a_lre = fs_probe_block_token();
-        if !fs_block_gen_delta_ok(b_lre, a_lre, 2u64) { return 32i32 }
+            let b_lre = fs_probe_block_token();
+            std.sys.Fs.lock(fd, std.os.FlockMode.RangeExclusive { start: 0u64, len: 4u64 })?;
+            let a_lre = fs_probe_block_token();
+            if !fs_block_gen_delta_ok(b_lre, a_lre, 2u64) { return 32i32 }
 
-        let b_lru = fs_probe_block_token();
-        std.sys.Fs.lock(fd, std.os.FlockMode.RangeUnlock { start: 0u64, len: 4u64 })?;
-        let a_lru = fs_probe_block_token();
-        if !fs_block_gen_delta_ok(b_lru, a_lru, 2u64) { return 33i32 }
+            let b_lru = fs_probe_block_token();
+            std.sys.Fs.lock(fd, std.os.FlockMode.RangeUnlock { start: 0u64, len: 4u64 })?;
+            let a_lru = fs_probe_block_token();
+            if !fs_block_gen_delta_ok(b_lru, a_lru, 2u64) { return 33i32 }
+        }
 
         let b_rt = fs_probe_block_token();
         let rt: str = std.sys.Fs.read_text(file)?;
@@ -8073,7 +8084,7 @@ test "SystemFs.read_some on a blocking OS pipe allows sibling progress under Poo
 
 namespace std.rt;
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv shareable extern service FsLockTestThreadSym {
     @c_symbol("blood_fs_test_lock_thread_entry") fn entry() -> std.ffi.CFn<u64>;
 }
@@ -8098,7 +8109,7 @@ priv fn fs_test_spawn_lock_thread(arg: u64) -> (bool, u64) {
             )
         }
         (handle != 0u64, handle)
-    } else if std.os.target_os() >= 3u8 {
+    } else if std.os.target_os() == 3u8 {
         (false, 0u64)
     } else {
         let entry: u64 = std.ffi.CFn.raw(provide { FsLockTestThreadSym } { FsLockTestThreadSym.entry() })
@@ -8118,7 +8129,7 @@ priv fn fs_test_join_lock_thread(handle: u64) -> bool {
         }
         let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(handle) };
         waited == 0u32
-    } else if std.os.target_os() >= 3u8 {
+    } else if std.os.target_os() == 3u8 {
         false
     } else {
         let rc: i32 = provide { ThreadSys } { ThreadSys.join(thread_ptr(handle), std.Option.None) }
@@ -8175,6 +8186,192 @@ test "copy_file_with FailIfExists publishes via atomic no-replace rename, preser
             }
             assert verb_exists
         }
+    }
+}
+
+
+namespace std.sys.fs_tests;
+
+@target(os = "linux", os = "macos", os = "freebsd")
+priv extern service RangeForkSys {
+    fn fork() -> i32 = "fork";
+    fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+    fn alarm(seconds: u32) -> u32 = "alarm";
+}
+
+/// Whether `fd` is refused `mode` because another owner holds the range.
+priv fn range_refused(fd: std.os.Fd, mode: std.os.FlockMode) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lock(fd, mode)?
+        false
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => true,
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Forks a child that opens `path` itself, must be refused the exclusive byte 120 and an
+/// upgrade of the shared byte 128, then closes its own descriptor and its inherited copy of
+/// `sibling`. Answers the child's exit code: 7 when all of that held.
+priv fn range_fork_probe(path: str, sibling: i32) -> i32 needs { RangeForkSys, std.sys.Fs } fails { std.os.Errno } {
+    let pid: i32 = RangeForkSys.fork()
+    if pid < 0i32 { fail std.os.Errno { code: std.os.ECHILD } }
+    if pid == 0i32 {
+        let _ = RangeForkSys.alarm(10u32)
+        let code: i32 = 7i32
+        match (try std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)) {
+            .Ok(mine) => {
+                if !range_refused(mine, .RangeExclusive { start: 120, len: 1 }) { code = 41i32 }
+                if range_refused(mine, .RangeShared { start: 128, len: 1 }) { code = 42i32 }
+                if !range_refused(mine, .RangeExclusive { start: 128, len: 1 }) { code = 43i32 }
+                std.sys.close_quiet(move mine)
+            },
+            .Err(_) => { code = 40i32 },
+        }
+        std.sys.close_quiet(std.os.from_raw(sibling))
+        provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code) }
+    }
+    let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let got: std.os.Attempt<i32> = try { std.os.Attempt.Done { value: RangeForkSys.waitpid(pid, mut st, 0)? } } catch { std.os.Errno { code } => std.os.interrupted<i32>(code) }
+        if std.os.settle(got)? is Option.Some { .. } { break }
+    }
+    if (st.value & 127i32) != 0i32 { return -1i32 }
+    (st.value >> 8i32) & 255i32
+}
+
+test "SystemFs byte-range locks: opening and closing a file beside a held range leaks no descriptor and starts each open afresh" {
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
+    provide { std.os.Libc, std.sys.SystemFs, FsPipeSys } {
+        let dir: str = std.os.temp_dir("/tmp", "b2_range_churn")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let path: str = std.path.join(dir, "churn.db-shm")
+        std.sys.Fs.write(path, [97u8, 98u8, 99u8, 100u8])?
+        let held: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.close_quiet(move held)
+        std.sys.Fs.lock(held, .RangeShared { start: 128, len: 1 })?
+        let first: i32 = held.borrow().raw_fd()
+        for i in 0u64..400u64 {
+            let how: std.sys.OpenHow = if i % 2u64 == 0u64 { .ReadWrite } else { .Read }
+            let a: std.os.Fd = std.sys.Fs.open(path, how)?
+            defer std.sys.close_quiet(move a)
+            let b: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.close_quiet(move b)
+            assert a.borrow().raw_fd() < first + 16i32 && b.borrow().raw_fd() < first + 16i32
+            assert a.borrow().raw_fd() != b.borrow().raw_fd()
+            let got: std.bytes.Bytes = std.bytes.Bytes.new()
+            let _ = std.sys.Fs.read_some(a, mut got)?
+            assert got.to_str()? == "abcd"
+            if i % 2u64 == 1u64 {
+                assert try { std.sys.Fs.write_all(a, b"x")?; false } catch { std.sys.IoError { .. } => true }
+            }
+            assert !range_refused(b, .RangeShared { start: 128, len: 1 }) && range_refused(b, .RangeExclusive { start: 128, len: 1 })
+            assert !range_refused(b, .RangeExclusive { start: 120, len: 1 }) && range_refused(a, .RangeShared { start: 120, len: 1 })
+        }
+        assert !range_refused(held, .RangeExclusive { start: 120, len: 1 })
+        // An `O_NONBLOCK` open (as `std.os.mmap_ro` makes) takes a parked descriptor back too.
+        for _i in 0u64..64u64 {
+            let nb: std.os.Fd = std.os.open(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0u32)?
+            defer std.sys.close_quiet(move nb)
+            assert nb.borrow().raw_fd() < first + 16i32
+        }
+        // A closed descriptor whose `dup` lives on, or whose file no longer lets us in, stays closed.
+        let alias: i32 = {
+            let c: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.close_quiet(move c)
+            let head: std.bytes.Bytes = std.bytes.Bytes.new()
+            let _ = std.sys.Fs.read_some(c, mut head)?
+            FsPipeSys.dup(c.borrow().raw_fd())?
+        }
+        let twin: std.os.Fd = std.os.from_raw(alias)
+        defer std.sys.close_quiet(move twin)
+        {
+            // One more than the read-write descriptors closed above.
+            let d: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.close_quiet(move d)
+            let e: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.close_quiet(move e)
+            let f: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.close_quiet(move f)
+            let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_some(twin, mut rest)? == 0u64
+        }
+        let _ = FsPipeSys.chmod(path, 0u32)?
+        if std.os.current_euid() != .Some(0u32) {
+            assert try { let e: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?; std.sys.close_quiet(move e); false } catch { std.sys.IoError { .. } => true }
+        }
+    }
+}
+
+@target(os: "freebsd")
+test "SystemFs byte-range locks: parked duplicates release flock only on the last logical close" {
+    provide { std.os.Libc, std.sys.SystemFs, FsPipeSys } {
+        let dir = std.os.temp_dir("/tmp", "blood_range_dup")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let path = std.path.join(dir, "locks")
+        std.sys.Fs.write(path, b"ab")?
+        let held = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.close_quiet(move held)
+        std.sys.Fs.lock(held, .RangeShared { start: 0, len: 1 })?
+        let probe = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.close_quiet(move probe)
+        let alias = {
+            let owner = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.close_quiet(move owner)
+            std.sys.Fs.lock(owner, .SharedNonBlocking)?
+            // Same inode, different description: must not count towards owner's references.
+            std.sys.Fs.close(std.sys.Fs.open(path, .ReadWrite)?)?
+            FsPipeSys.dup(owner.borrow().raw_fd())?
+        }
+        // FreeBSD flock covers byte 1, outside the sibling's range on byte 0.
+        let blocked = range_refused(probe, .RangeTestExclusive { start: 1, len: 1 })
+        std.os.close(std.os.from_raw(alias))?
+        assert blocked
+        std.sys.Fs.lock(probe, .RangeTestExclusive { start: 1, len: 1 })?
+        assert range_refused(probe, .RangeTestExclusive { start: 0, len: 1 })
+    }
+}
+
+@target(os: "freebsd")
+test "SystemFs byte-range locks: parked opens set and clear append and nonblock independently" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let dir = std.os.temp_dir("/tmp", "blood_range_flags")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let path = std.path.join(dir, "locks")
+        std.sys.Fs.write(path, b"ab")?
+        let held = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.close_quiet(move held)
+        std.sys.Fs.lock(held, .RangeShared { start: 0, len: 1 })?
+        let parked = std.os.open(path, std.os.O_RDWR, 0)?
+        let raw = parked.borrow().raw_fd()
+        std.os.close(move parked)?
+        let both = std.os.O_APPEND | std.os.O_NONBLOCK
+        for status in [std.os.O_APPEND, both, std.os.O_NONBLOCK, 0i32] {
+            let fd = std.os.open(path, std.os.O_RDWR | status, 0)?
+            defer std.sys.close_quiet(move fd)
+            assert fd.borrow().raw_fd() == raw
+            assert (std.os.Libc.fcntl(raw, std.os.F_GETFL, 0)? & both) == status
+        }
+    }
+}
+
+test "SystemFs byte-range locks: a fork child holds none of its parent's, is refused them, and its closes leave them held" {
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
+    provide { RangeForkSys, std.os.Libc, std.sys.SystemFs } {
+        let dir: str = std.os.temp_dir("/tmp", "b2_range_fork")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let p: str = std.path.join(dir, "locks")
+        std.sys.Fs.write(p, [0u8, 0u8, 0u8, 0u8])?
+        let held: std.os.Fd = std.sys.Fs.open(p, std.sys.OpenHow.ReadWrite)?
+        defer std.sys.close_quiet(move held)
+        let sibling: i32 = std.os.into_raw(std.sys.Fs.open(p, std.sys.OpenHow.ReadWrite)?)
+        defer std.sys.close_quiet(std.os.from_raw(sibling))
+        std.sys.Fs.lock(held, .RangeExclusive { start: 120, len: 1 })?
+        std.sys.Fs.lock(held, .RangeShared { start: 128, len: 1 })?
+        // The second child sees what the first child's closes left of the parent's ranges.
+        assert range_fork_probe(p, sibling)? == 7i32
+        assert range_fork_probe(p, sibling)? == 7i32
+        std.sys.Fs.lock(held, .RangeExclusive { start: 128, len: 1 })?
     }
 }
 

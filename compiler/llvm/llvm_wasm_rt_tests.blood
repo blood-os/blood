@@ -111,6 +111,7 @@ priv fn wasm_find_ld() -> str needs { std.os.Libc } {
     if named != "" && wasm_tool_works(named, "--version") { return named }
     for cand in [
         "/usr/bin/wasm-ld-23", "/usr/lib/llvm-23/bin/wasm-ld", "/bin/wasm-ld-23", "wasm-ld-23",
+        "/usr/local/llvm23/bin/wasm-ld", "/usr/local/bin/wasm-ld23", "wasm-ld23",
         "/opt/homebrew/opt/lld@23/bin/wasm-ld", "/opt/homebrew/opt/llvm@23/bin/wasm-ld", "wasm-ld",
     ] {
         if wasm_tool_works(cand, "--version") { return cand.clone() }

@@ -1,4 +1,6 @@
-# pkg/ui/linux — the Linux host behind `ui.Window` (`pkg/ui/window/shell.blood`).
+# pkg/ui/linux — the Linux and FreeBSD host behind `ui.Window` (`pkg/ui/window/shell.blood`).
+
+On FreeBSD the [ports packages](../../../docs/freebsd-bootstrap.md#bterm-and-ui) install wgpu headers in `/usr/local/include/wgpu-native/` without a pkg-config file.
 
 Wayland (xdg-shell and optional layer-shell, X11 fallback) or headless shell, a wgpu-native v29 Vulkan renderer (`shaders.wgsl.inc`, the port of
 `../mac/shaders.metal.inc`), and HarfBuzz + FreeType + Fontconfig text. It reads `../mac/ui_types.h` (derived from

@@ -400,9 +400,13 @@ priv fn write_unit_runtime(rt: RtInput, image: CrashImage) -> str fails { BodyGa
                 push_c_decls(mut decls, ["_NSGetEnviron", "mmap"], target)
                 decls.push(external_global_row("@__dso_handle", "@__dso_handle = external hidden constant i8"))
             } else {
-                push_c_decls(
-                    mut decls, ["open", "fstat", "mmap", "munmap", "close", "getauxval"], target,
-                )
+                if target is .X86_64FreeBsd | .Aarch64FreeBsd {
+                    push_c_decls(mut decls, ["mmap"], target)
+                } else {
+                    push_c_decls(
+                        mut decls, ["open", "fstat", "mmap", "munmap", "close", "getauxval"], target,
+                    )
+                }
                 decls.push(external_global_row("@environ", "@environ = external global ptr"))
             }
         }

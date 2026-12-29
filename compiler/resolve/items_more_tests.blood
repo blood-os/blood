@@ -1545,9 +1545,9 @@ test "target OS words resolve to their wire bits in ABI tag order" {
         assert match d.def.kind { blood.DefKind.Service { ops, .. } => ops.len() == 1 && ops[0].target_mask == mask, _ => false }
     }
     let canon_none = spec_resolve("namespace app; @target(os: \"none\") extern service S { fn f() -> i32 = \"f\"; }", spec_names([]))?
-    assert match canon_none.def.kind { .Service { ops, .. } => ops.len() == 1 && ops[0].target_mask == 16, _ => false }
+    assert match canon_none.def.kind { .Service { ops, .. } => ops.len() == 1 && ops[0].target_mask == 32, _ => false }
     let canon_both = spec_resolve("namespace app; @target(os: \"linux\", os: \"none\") extern service S { fn f() -> i32 = \"f\"; }", spec_names([]))?
-    assert match canon_both.def.kind { .Service { ops, .. } => ops.len() == 1 && ops[0].target_mask == 17, _ => false }
+    assert match canon_both.def.kind { .Service { ops, .. } => ops.len() == 1 && ops[0].target_mask == 33, _ => false }
     let reversed = spec_resolve("namespace app; @target(os = \"wasm\", os = \"linux\") extern service S { fn f() -> i32 = \"f\"; }", spec_names([]))?
     assert match reversed.def.kind { blood.DefKind.Service { ops, .. } => ops.len() == 1 && ops[0].target_mask == 9u8, _ => false }
     let unknown = try {

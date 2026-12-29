@@ -35,8 +35,7 @@ UI_LINUX_DEP_LIB("wgpu_native");
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <webgpu/webgpu.h>
-#include <webgpu/wgpu.h>
+#include "wgpu_headers.h"
 
 // C23 embeds shaders.wgsl.inc as the NUL-terminated ui_shaders_wgsl array.
 #include "shaders_wgsl.h"

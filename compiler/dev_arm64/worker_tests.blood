@@ -10,7 +10,7 @@ priv fn send<T: bind.Pack>(fd: i32, data: T) needs { std.os.Libc } fails { blood
 /// `pipe2(O_CLOEXEC)`; Darwin holds `std.sys.WatchedSpawn` across `pipe()` and both `FD_CLOEXEC`
 /// calls so no concurrent spawn observes either end while still inheritable.
 priv fn open_cloexec_pipe() -> std.sys.PipePair needs { std.os.Libc, std.sys.ProcSys } fails { blood.dev.Fallback } {
-    if std.os.target_os() > 1u8 { fail blood.dev.Fallback { reason: "POSIX pipe required" } }
+    if (std.os.target() is .Windows | .Wasm) { fail blood.dev.Fallback { reason: "POSIX pipe required" } }
     let pair = std.sys.PipePair { read: -1i32, write: -1i32 }
     if std.os.target_os() == 0u8 {
         try { let _ = std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)?; () } catch {
@@ -339,7 +339,7 @@ test "checks single-threaded before installing an image in prepare_cases" {
 }
 
 test "send_reply_until fails closed with write deadline on an expired monotonic deadline" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc } {
         let root: str = std.os.temp_dir("/tmp", "blood-arm64-dl")?
         defer { let _ = (try std.os.remove_all(root)).ok() }
@@ -371,7 +371,7 @@ test "send_reply_until fails closed with write deadline on an expired monotonic 
 }
 
 test "Darwin channel framing maps oversize headers to LayoutOverflow and bad payloads to InvalidIr" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc } {
         let root: str = std.os.temp_dir("/tmp", "blood-arm64-pkt")?
         defer { let _ = (try std.os.remove_all(root)).ok() }
@@ -407,7 +407,7 @@ test "Darwin channel streams replies past 16 MiB packet cap and rejects oversize
     assert !should_retry_precommit(true, .LayoutOverflow("big"))
     assert !should_retry_precommit(true, .InvalidIr("bad"))
     assert !should_retry_precommit(true, .Unsupported("no"))
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         assert (try {
             let _ = blood.dev.receive_case_results(-1i32, [blood.dev.WorkerCaseHead { status: 0, stdout_len: std.sys.MAX_CAPTURE_BYTES + 1u64, stderr_len: 0u64, timed_out: false, elapsed_ms: 0u64, truncated: false }], 100, blood.dev.REPLY_CHUNK_BYTES, std.sys.MAX_CAPTURE_BYTES)?
@@ -591,7 +591,7 @@ test "Darwin channel releases jobs lock after commit and retires only matching i
     assert interpret_precommit(true, .Err(.LayoutOverflow("big"))) == (.Declined("layout overflow: big"), false)
     assert interpret_precommit(true, .Err(.InvalidIr("bad"))) == (.Declined("invalid IR: bad"), false)
 
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         if !std.os.macos() {
             let .Declined(why) = run_worker_checked(dummy_img, [], 1) else { return assert false }
@@ -787,7 +787,7 @@ fn arm_marked_bytes(n: u64, tag: u8) -> Vec<u8> {
 }
 
 test "Darwin channel reply streams at chunk boundaries and rejects oversized streams" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         let root: str = std.os.temp_dir("/tmp", "blood-arm64-bounds")?
         defer { let _ = (try std.os.remove_all(root)).ok() }
@@ -989,7 +989,7 @@ test "spawn_worker_with_ino and dial_or_start_with_idle reap children and keep n
 }
 
 test "open_runtime_lock_bounded times out on contention, acquires after release, and rejects symlinked locks" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let base: str = std.os.temp_dir("/tmp", "blood-arm64-rtlock")?
         defer { let _ = (try std.os.remove_all(base)).ok() }
@@ -1025,7 +1025,7 @@ test "open_runtime_lock_bounded times out on contention, acquires after release,
 }
 
 test "open_runtime_lock_bounded rejects non-leaf names without creating files" {
-    if std.os.target_os() > 1 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let base = std.os.temp_dir("/tmp", "blood-arm64-lock-leaf")?
         defer { let _ = (try std.os.remove_all(base)).ok() }
@@ -1062,7 +1062,7 @@ test "open_runtime_lock_bounded rejects non-leaf names without creating files" {
 }
 
 test "runtime_digest rejects symlinked files and hashes regular files" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let base: str = std.os.temp_dir("/tmp", "blood-arm64-digest")?
         defer { let _ = (try std.os.remove_all(base)).ok() }
@@ -1083,7 +1083,7 @@ priv fn shrink_sndbuf(fd: i32) needs { std.os.Libc } {
 }
 
 test "send_reply_until hits the write deadline under backpressure and restores blocking mode" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc } {
         let root: str = std.os.temp_dir("/tmp", "blood-arm64-bp")?
         defer { let _ = (try std.os.remove_all(root)).ok() }
@@ -1131,7 +1131,7 @@ test "send_reply_until hits the write deadline under backpressure and restores b
 }
 
 test "prepare_worker_socket_path accepts absent paths, rejects symlinks and non-ENOENT lstat errors" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let root: str = std.os.temp_dir("/tmp", "blood-arm64-sockprep")?
         defer { let _ = (try std.os.remove_all(root)).ok() }
@@ -1186,7 +1186,7 @@ test "normalize_worker_rpath trims trailing slashes and stat_worker_exe follows 
     assert normalize_worker_rpath("/a/b/") == .Some("/a/b")
     assert normalize_worker_rpath("/a/b///") == .Some("/a/b")
 
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let root: str = std.os.temp_dir("/tmp", "blood-arm64-wcomp")?
         defer { let _ = (try std.os.remove_all(root)).ok() }
@@ -1250,7 +1250,7 @@ test "rpath validation rejects empty, dot, relative, NUL, and oversize segments 
 }
 
 test "acquire_jobs_lock and stat_worker_dylib pin 0700 dirs and reject symlinks and loose modes" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs } {
         let base = std.os.temp_dir("/tmp", "blood-arm64-rpath")?
         defer { let _ = (try std.os.remove_all(base)).ok() }

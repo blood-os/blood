@@ -64,7 +64,7 @@ priv fn ft_bytes_of(xs: [u8]) -> std.bytes.Bytes {
 }
 
 test "incremental patch rolls back staged functions and layout on stage or io failure" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
         let dir = std.os.temp_dir(root, "blood-arm64-rb")?
@@ -140,7 +140,7 @@ test "page_edits and patch_clone handle partial pages, no-op edits and zero-rese
     let cross = page_edits(2 * HASH_PAGE, [Edit { at: HASH_PAGE - 2, bytes: std.bytes.Bytes.zeroed(4) }])?
     assert cross.contains(0) && cross.contains(1) && !cross.contains(2)
 
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
         let dir = std.os.temp_dir(root, "blood-arm64-pg")?
@@ -206,7 +206,7 @@ test "page_edits and patch_clone handle partial pages, no-op edits and zero-rese
 }
 
 test "patch_clone rejects symlink, same-inode and wrong-size targets without mutating them" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
         let dir = std.os.temp_dir(root, "blood-arm64-pcguard")?
@@ -244,7 +244,7 @@ test "patch_clone rejects symlink, same-inode and wrong-size targets without mut
 }
 
 test "snapshot falls back to copy-and-rename and rejects stale or changed images" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
         let dir = std.os.temp_dir(root, "blood-arm64-snap")?
@@ -307,7 +307,7 @@ test "snapshot falls back to copy-and-rename and rejects stale or changed images
 }
 
 test "check_identity, publish_checked and publish reject drift and unlink temp files" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
         let dir = std.os.temp_dir(root, "blood-arm64-pub")?
@@ -364,7 +364,7 @@ test "dev_arm64 packet send, receive and read_packet map framing and io faults" 
         let bad = "$dir/bad.pkt"
         std.sys.Fs.write(bad, [2u8])?
         assert (try read_packet<bool>(bad)) is .Err(.InvalidIr(_))
-        if std.os.target_os() <= 1u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             let ok = "$dir/ok.pkt"
             write_packet<u64>(ok, 7u64)?
             assert read_packet<u64>(ok)? == 7u64
@@ -373,7 +373,7 @@ test "dev_arm64 packet send, receive and read_packet map framing and io faults" 
             assert (try read_packet<u64>(link)) is .Err(.Io(_))
         }
 
-        if std.os.target_os() > 1u8 { return }
+        if (std.os.target() is .Windows | .Wasm) { return }
         let sock = "$dir/sock"
         let listener = std.os.unix_listen(sock, 1)?
         defer std.os.close_quiet(move listener)
@@ -705,7 +705,7 @@ test "materialize links a cold image past 128 MiB with forward and import veneer
 
 test "reply timeout budget and bounded exclusive locks enforce timeouts" {
     assert reply_send_ms() > 2u64 * blood.dev.REPLY_STREAM_MS.to_u64()
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
         let dir = std.os.temp_dir(root, "blood-arm64-locks")?

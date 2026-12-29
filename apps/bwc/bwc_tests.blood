@@ -1735,7 +1735,7 @@ test "streaming stripe path dispatches at STRIPE_MIN and returns None on truncat
         let file_src: Source = Source.File { path: std.path.OsPath.from_str(file) }
         let b_lens: [u64; 3] = [STRIPE_MIN + 1u64, STRIPE_MIN, STRIPE_MIN - 1u64]
         let b_lines: [u64; 3] = [blocks * 3u64 + 1u64, blocks * 3u64, blocks * 3u64 - 1u64]
-        let f_dupfd_cloexec: i32 = if std.os.linux() { 1030i32 } else { 67i32 }
+        let f_dupfd_cloexec: i32 = std.os.F_DUPFD_CLOEXEC
         for bi in 0u64..3u64 {
             let sz: u64 = b_lens[bi]
             let exp_lines: u64 = b_lines[bi]
@@ -3126,7 +3126,7 @@ test "count_opened_fd stripes both hugeline and lined files" {
             let root: str = std.r#test.TempDir.path(td)
             let blk: std.Vec<u8> = std.Vec.filled<u8>(65_536u64, 'a')
             let n_blks: u64 = STRIPE_MIN / 65_536u64
-            let f_dupfd_cloexec: i32 = if std.os.linux() { 1030i32 } else { 67i32 }
+            let f_dupfd_cloexec: i32 = std.os.F_DUPFD_CLOEXEC
 
             // `STRIPE_MIN` bytes with no newline: `count_opened_fd` merges positioned `read_at`
             // segments in parallel when multi-CPU `PoolTasks.width() > 1` (leaving offset at 0).

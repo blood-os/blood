@@ -321,7 +321,7 @@ test "verify_provider matches symtab and export trie independently and rejects m
     assert (verify_fault(main_flag.view_of(), ["alpha", "beta"]) ?? "").contains("invalid development provider signature")
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv extern service ProvTestFifoSys {
     fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
 }
@@ -381,7 +381,7 @@ test "provision mode/uid helpers and trailing slash normalization" {
 }
 
 test "cache_root, open_runtime_lock, and DirFd reads reject loose dirs, symlinks, and non-regular files" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host, ProvTestFifoSys } {
         let base = std.os.temp_dir("/tmp", "blood-arm64-prov")?
         defer { let _ = try std.os.remove_all(base) }
@@ -502,7 +502,7 @@ priv fn io_fault_reason(res: Result<str, blood.dev.BackendFault>) -> str {
 }
 
 test "provision upgrades existing same-UID 0755 root and objects dirs to 0700 and rejects symlinks" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let base = std.os.temp_dir("/tmp", "blood-arm64-upgrade")?
         defer { let _ = try std.os.remove_all(base) }
@@ -603,7 +603,7 @@ priv fn verify_pinned_provider(root: str) -> str needs { std.os.Libc, std.sys.Fs
 }
 
 test "pin_provider_dir_for_dlopen checks private dir, parent, dylib mode, and receipt digest" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let base = std.os.temp_dir("/tmp", "blood-arm64-dlopen")?
         defer { let _ = try std.os.remove_all(base) }
@@ -687,7 +687,7 @@ test "pin_provider_dir_for_dlopen checks private dir, parent, dylib mode, and re
 }
 
 test "pin_provider_dir_for_dlopen rejects loose parent and detects dylib/root changes" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let base = std.os.temp_dir("/tmp", "blood-arm64-pin")?
         defer { let _ = try std.os.remove_all(base) }
@@ -750,7 +750,7 @@ priv fn chmod_dir(path: str, mode: u32) needs { std.os.Libc } fails { std.os.Err
 }
 
 test "pin_provider_dir_for_dlopen rejects non-sticky writable ancestors and detects post-pin ancestor changes" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let base = std.os.temp_dir("/tmp", "blood-arm64-anc")?
         defer { let _ = try std.os.remove_all(base) }
@@ -791,7 +791,7 @@ test "pin_provider_dir_for_dlopen rejects non-sticky writable ancestors and dete
 }
 
 test "provider_still_pinned rejects parent directory swap" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let base = std.os.temp_dir("/tmp", "blood-arm64-swap-parent")?
         defer { let _ = try std.os.remove_all(base) }
@@ -812,7 +812,7 @@ test "provider_still_pinned rejects parent directory swap" {
 }
 
 test "digest_fd_bounded enforces its byte cap on regular files" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let base = std.os.temp_dir("/tmp", "blood-arm64-digest")?
         defer { let _ = try std.os.remove_all(base) }
@@ -835,7 +835,7 @@ test "arm64_clang_cmd attaches args and scrubbed compiler environment" {
     let Option.Some(env) = cmd.env else { assert false; return }
     assert env.len() == 2u64 && env[0] == "PATH=/usr/bin" && env[1] == "HOME=/tmp"
     assert cmd.args.len() == 2u64 && cmd.args[0] == "-arch" && cmd.args[1] == "arm64"
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc } {
         let probe = "__blood_arm64_m18_scrub_probe__"
         let saved: Vec<Option<str>> = []
@@ -880,7 +880,7 @@ test "arm64_clang_cmd attaches args and scrubbed compiler environment" {
 }
 
 test "tighten_staged_regular strips group/other write bits on freshly staged files" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let base = std.os.temp_dir("/tmp", "blood-arm64-tighten")?
         defer { let _ = (try std.os.remove_all(base)).ok() }

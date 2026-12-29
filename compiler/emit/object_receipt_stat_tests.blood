@@ -59,7 +59,7 @@ priv fn stat_test_get_env(name: str) -> Option<str> needs { std.os.Libc } {
 
 test "settled ProbeStat shortcuts local object receipts and output artifacts safely" {
     provide { std.os.Libc, std.sys.SystemFs } {
-        if !(std.os.target() is .Linux | .MacOs) {
+        if !(std.os.target() is .Linux | .MacOs | .FreeBsd) {
             assert !emit_stat_shortcut_enabled()
             return
         }

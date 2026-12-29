@@ -309,7 +309,7 @@ test "send_vectored2 reports partial writes on a small send buffer and EAGAIN wh
 }
 
 test "send_vectored2 fails on a closed peer without dying of SIGPIPE" {
-    if std.os.target_os() >= 2u8 { return }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
     provide { std.os.Libc, std.sys.Net.Live, std.sys.ProcSys, std.sys.SleepSys } {
         let (client, server) = real_pair()?
         defer std.os.close_quiet(move client)
@@ -406,7 +406,9 @@ test "sendfile streams a file larger than 256 KiB over nonblocking loopback TCP 
         let (client, server) = real_pair()?
         defer std.os.close_quiet(move client)
         defer std.os.close_quiet(move server)
-        std.os.set_option(client, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 4096i32)?
+        // FreeBSD frees a 4 KiB buffer only at each delayed ACK, too slow for the turn limit.
+        let sndbuf: i32 = if std.os.freebsd() { 65536 } else { 4096 }
+        std.os.set_option(client, std.os.SOL_SOCKET, std.os.SO_SNDBUF, sndbuf)?
         std.sys.Net.set_nonblocking(client, true)?
         std.sys.Net.set_nonblocking(server, true)?
         let rx: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -589,7 +591,7 @@ test "Fs.native_fd answers Some only for SystemFs host descriptors" {
 }
 
 test "sendfile on a client socket fails under SIG_DFL without killing the process" {
-    if std.os.target_os() >= 2u8 { return }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
     provide { std.os.Libc, std.sys.Net.Live, std.sys.SystemFs, std.sys.ProcSys, std.sys.SleepSys } {
         let dir: str = std.os.temp_dir("/tmp", "b2_net_sendfile_sigpipe")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
@@ -611,7 +613,7 @@ test "sendfile on a client socket fails under SIG_DFL without killing the proces
 }
 
 test "sendfile on an accepted socket with a closed client fails under SIG_DFL" {
-    if std.os.target_os() >= 2u8 { return }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
     provide { std.os.Libc, std.sys.Net.Live, std.sys.SystemFs, std.sys.ProcSys, std.sys.SleepSys } {
         let dir: str = std.os.temp_dir("/tmp", "b2_net_sendfile_accept_sigpipe")?
         defer { let _ = (try std.os.remove_all(dir)).ok() }
@@ -631,7 +633,7 @@ test "sendfile on an accepted socket with a closed client fails under SIG_DFL" {
 
 @timeout(ms: 5000)
 test "Net.send_vectored2 writes both slices when socket waits are sliced" {
-    if (std.os.target() is .Wasm) || std.rt.fibers_active() { return }
+    if std.os.target() is .Wasm || std.rt.fibers_active() { return }
     provide { std.os.Libc, std.sys.Net.Live, std.tasks.PoolTasks } {
         let (client, server) = real_pair()?
         defer std.os.close_quiet(move client)
@@ -662,7 +664,7 @@ test "Net.send_vectored2 writes both slices when socket waits are sliced" {
 
 @timeout(ms: 5000)
 test "Net.send_vectored2 caps sliced two-slice writes and cancels on a full buffer" {
-    if (std.os.target() is .Wasm) || std.rt.fibers_active() { return }
+    if std.os.target() is .Wasm || std.rt.fibers_active() { return }
     provide { std.os.Libc, std.sys.Net.Live, std.tasks.PoolTasks } {
         let a = pattern(40_000, 5)
         let b = pattern(40_000, 11)

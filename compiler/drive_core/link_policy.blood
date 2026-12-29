@@ -1805,6 +1805,8 @@ priv fn link_platform_args(target: Target, kind: LinkKind, purpose: EmitPurpose,
                 out.push("-Wl,--pop-state")
             } else {
                 out.push("-lm")
+                // FreeBSD's pthread_create lives in libthr, not libc.
+                if target.os() is compiler.TargetOsKind.FreeBsd { out.push("-pthread") }
             }
             let flavor: LinkFlavor = if lld is LinkLld.Absent { LinkFlavor.Elf } else { LinkFlavor.ElfIcf }
             let keep = keep_syms || !link_release_strips(kind)

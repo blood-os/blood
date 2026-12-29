@@ -1241,7 +1241,7 @@ test "Net.listen supports ListenOptions and rest forwarding wrappers on IPv4 and
                     defer std.sys.Net.close_quiet(move l0)
                     assert std.sys.Net.local_port(l0)? > 0u16
                 },
-                .Linux | .MacOs => {
+                .Linux | .MacOs | .FreeBsd => {
                     let l_def: std.os.Fd = std.sys.Net.listen(v4_0, std.sys.ListenOptions {})?
                     defer std.sys.Net.close_quiet(move l_def)
                     assert std.sys.Net.local_port(l_def)? > 0u16
@@ -1317,7 +1317,7 @@ test "Net.listen v6_only sets IPV6_V6ONLY on IPv6, rejects IPv4, and SimNet reje
     let v6_0: std.sys.SocketAddr = std.sys.SocketAddr.localhost_v6(0u16)
     let v6_true: std.sys.ListenOptions = std.sys.ListenOptions { backlog: 8, v6_only: .Some(true) }
     assert std.os.IPPROTO_IPV6 == 41i32
-    assert std.os.IPV6_V6ONLY == match std.os.target() { .Linux => 26i32, .MacOs | .Windows => 27i32, .Wasm => 0i32 }
+    assert std.os.IPV6_V6ONLY == match std.os.target() { .Linux => 26i32, .MacOs | .FreeBsd | .Windows => 27i32, .Wasm => 0i32 }
 
     let state: std.sync.Shared<std.sync.Mutex<ListenProbeState>> = listen_probe_new()
     defer std.sync.Shared.release_mutex<ListenProbeState>(move state)
@@ -1449,7 +1449,7 @@ test "Net.Live set_mark sets Linux SO_MARK or fails NotPermitted; unsupported el
                 defer { let _ = std.os.into_raw(move bad) }
                 assert set_mark_err_kind(bad, 0x1234u32) == .Some(std.sys.io_of(std.os.EBADF, "").kind)
             },
-            .MacOs | .Windows => {
+            .MacOs | .FreeBsd | .Windows => {
                 assert std.os.SO_MARK == 0i32
                 let want_noopt: Option<std.sys.IoKind> = .Some(std.sys.io_of(std.os.ENOPROTOOPT, "").kind)
                 let udp: std.os.Fd = std.sys.Net.socket(.V4, std.sys.SockKind.Datagram)?
@@ -1516,7 +1516,7 @@ test "Net set_mark defaults to ENOTSUP without touching Net.Live and supports ov
                     defer { let _ = std.os.into_raw(move bad) }
                     assert set_mark_err_kind(bad, 1u32) == .Some(std.sys.io_of(std.os.EBADF, "").kind)
                 },
-                .MacOs | .Windows => {
+                .MacOs | .FreeBsd | .Windows => {
                     let bad: std.os.Fd = std.os.from_raw(-1i32)
                     defer { let _ = std.os.into_raw(move bad) }
                     assert set_mark_err_kind(bad, 1u32) == .Some(std.sys.io_of(std.os.ENOPROTOOPT, "").kind)
@@ -1546,7 +1546,7 @@ test "Net.Live set_broadcast toggles SO_BROADCAST on a UDP socket" {
                 }
                 assert kind == .Some(std.sys.io_of(std.os.ENOSYS, "").kind)
             },
-            .Linux | .MacOs | .Windows => {
+            .Linux | .MacOs | .FreeBsd | .Windows => {
                 let want_const: i32 = if std.os.target() is .Linux { 6i32 } else { 32i32 }
                 assert std.os.SO_BROADCAST == want_const
                 let fd: std.os.Fd = std.sys.Net.socket(.V4, std.sys.SockKind.Datagram)?
@@ -1575,7 +1575,7 @@ priv fn set_v6_only_err_kind(fd: std.os.Fd, on: bool) -> Option<std.sys.IoKind> 
 
 test "Net.Live set_v6_only rejects IPv4 on Unix and keeps IPV6_V6ONLY set across IPv6 UDP bind" {
     assert std.os.IPPROTO_IPV6 == 41i32
-    assert std.os.IPV6_V6ONLY == match std.os.target() { .Linux => 26i32, .MacOs | .Windows => 27i32, .Wasm => 0i32 }
+    assert std.os.IPV6_V6ONLY == match std.os.target() { .Linux => 26i32, .MacOs | .FreeBsd | .Windows => 27i32, .Wasm => 0i32 }
     provide { std.sys.Net.Live } {
         match std.os.target() {
             .Wasm => {
@@ -1583,7 +1583,7 @@ test "Net.Live set_v6_only rejects IPv4 on Unix and keeps IPV6_V6ONLY set across
                 defer { let _ = std.os.into_raw(move bad) }
                 assert set_v6_only_err_kind(bad, true) == .Some(std.sys.io_of(std.os.ENOSYS, "").kind)
             },
-            .Linux | .MacOs | .Windows => {
+            .Linux | .MacOs | .FreeBsd | .Windows => {
                 let bad: std.os.Fd = std.os.from_raw(-1i32)
                 defer { let _ = std.os.into_raw(move bad) }
                 assert set_v6_only_err_kind(bad, true) == .Some(std.sys.io_of(std.os.EBADF, "").kind)
@@ -2775,7 +2775,7 @@ test "Net.Live accept_nonblocking on blocking listener and blocking recv_upto en
 }
 
 priv shareable extern service NetTestSockOptSys {
-    @target(os: "linux", os: "macos")
+    @target(os: "linux", os: "macos", os: "freebsd")
     fn setsockopt(fd: i32, level: i32, name: i32, val: std.os.SockValue, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
 }
 
@@ -2863,7 +2863,7 @@ test "Net.Live net_sock_timeout_end_ns parses SO_RCVTIMEO and net_poll_wait_slic
 }
 
 priv shareable extern service NetTestPipeSys {
-    @target(os: "linux", os: "macos")
+    @target(os: "linux", os: "macos", os: "freebsd")
     fn pipe(mut fds: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe";
 }
 
@@ -2906,18 +2906,30 @@ test "Net.Live POSIX connected TCPv4 is not waitable, connect_fd_at preserves no
         defer std.os.close_quiet(move pipe_read)
         let pipe_write: std.os.Fd = std.os.from_raw(fds.write);
         defer std.os.close_quiet(move pipe_write)
-        let rx: std.bytes.Bytes = std.bytes.Bytes.new();
-        let recv_res: Result<u64, std.sys.IoError> = try {
-            Result.Ok(std.sys.Net.recv_upto(pipe_write, mut rx, 16u64)?)
-        } catch {
-            e => Result.Err(e),
-        };
-        match recv_res {
-            Result.Ok(_) => assert false,
-            Result.Err(e) => match e.kind {
-                std.sys.IoKind.Other { code } => assert code == std.os.ENOTSOCK || code == std.os.EBADF,
-                _ => assert false,
-            },
+        if std.os.target() is .FreeBsd {
+            // FreeBSD `pipe(2)` fds are full-duplex `O_RDWR` with cross-connected queues:
+            // `recv` fails `ENOTSOCK`, and `recv_upto`'s `read` fallback reads the peer's writes.
+            let fl_w: i32 = provide { std.os.Libc } { std.os.Libc.fcntl(fds.write, std.os.F_GETFL, 0)? };
+            assert (fl_w & 3) == 2; // O_RDWR on both pipe ends on FreeBSD
+            let n_wr: i64 = provide { std.os.Libc } { std.os.Libc.write(fds.read, b"hi")? };
+            assert n_wr == 2;
+            let rx: std.bytes.Bytes = std.bytes.Bytes.new();
+            let got: u64 = std.sys.Net.recv_upto(pipe_write, mut rx, 16u64)?;
+            assert got == 2u64 && rx.view_of().eq(b"hi");
+        } else {
+            let rx: std.bytes.Bytes = std.bytes.Bytes.new();
+            let recv_res: Result<u64, std.sys.IoError> = try {
+                Result.Ok(std.sys.Net.recv_upto(pipe_write, mut rx, 16u64)?)
+            } catch {
+                e => Result.Err(e),
+            };
+            match recv_res {
+                Result.Ok(_) => assert false,
+                Result.Err(e) => match e.kind {
+                    std.sys.IoKind.Other { code } => assert code == std.os.ENOTSOCK || code == std.os.EBADF,
+                    _ => assert false,
+                },
+            }
         }
     }
 }
@@ -3558,7 +3570,7 @@ priv fn net_test_wake_probe(cell: u64, timeout_ms: i32) -> i32 {
     if std.os.target() is .Windows {
         let pfd = std.sys.WsaPollFd.new(net_wake_win_sock(cell), std.sys.WSA_POLLRDNORM)
         provide { WinNetSys } { WinNetSys.wsa_poll(mut pfd, 1u32, timeout_ms) }
-    } else if std.os.target() is .Linux | .MacOs {
+    } else if std.os.target() is .Linux | .MacOs | .FreeBsd {
         let pfd = std.os.poll_batch(net_test_wake_fd(cell), std.os.POLLIN)
         provide { std.os.Libc } {
             loop {

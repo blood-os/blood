@@ -54,6 +54,29 @@ priv fn sig_tbl_saved_linux_get(base: u64) -> std.os.LinuxSigaction {
     }
 }
 
+/// FreeBSD saved `sigaction` image inside one 160-byte `SIG_TBL_ACT_*` block: handler at
+/// `SIG_TBL_ACT_HANDLER`, flags at `SIG_TBL_ACT_FLAGS`, and the four 32-bit `sigset_t` words
+/// contiguously at `20..36` (used only by FreeBSD readers and writers of this block).
+priv fn sig_tbl_saved_freebsd_set(base: u64, act: std.os.FreeBsdSigaction) {
+    std.rt.atomic_store_at<u64>(base + SIG_TBL_ACT_HANDLER, act.handler, .Relaxed)
+    std.rt.atomic_store_at<i32>(base + SIG_TBL_ACT_FLAGS, act.flags, .Relaxed)
+    for i in 0u64..4u64 {
+        std.rt.atomic_store_at<u32>(base + 20u64 + i * 4u64, act.mask[i], .Relaxed)
+    }
+}
+
+priv fn sig_tbl_saved_freebsd_get(base: u64) -> std.os.FreeBsdSigaction {
+    let mask: [u32; 4] = [0u32; 4]
+    for i in 0u64..4u64 {
+        mask[i] = std.rt.atomic_load_at<u32>(base + 20u64 + i * 4u64, .Relaxed)
+    }
+    std.os.FreeBsdSigaction {
+        handler: std.rt.atomic_load_at<u64>(base + SIG_TBL_ACT_HANDLER, .Relaxed),
+        flags: std.rt.atomic_load_at<i32>(base + SIG_TBL_ACT_FLAGS, .Relaxed),
+        mask,
+    }
+}
+
 /// Installs `SIG_IGN` for `SIGPIPE` permanently under `sig_table_lock` and clears any live
 /// [[std.sys.SigpipeGuard]] ownership so dropping active guards will not undo it.
 priv fn std.sigpipe_ignore_permanent() {
@@ -146,6 +169,30 @@ pub fn std.sys.ignore_sigpipe_scoped() -> std.sys.SigpipeGuard needs { std.sys.P
         sigpipe_owned_set(tbl, owned);
         sigpipe_count_set(tbl, 1u32);
         std.sys.SigpipeGuard { active: true, is_owned: owned }
+    } else if std.os.target() is .FreeBsd {
+        let cur: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] };
+        let qrc: i32 = provide { std.sys.ProcSys } { freebsd_sigaction_retry(std.sys.SIGPIPE, std.Option.None, mut cur) };
+        if qrc != 0 {
+            fail std.os.Errno { code: qrc }
+        };
+        if cur.handler == std.os.SIG_IGN {
+            sigpipe_owned_set(tbl, false);
+            sigpipe_count_set(tbl, 1u32);
+            return std.sys.SigpipeGuard { active: true, is_owned: false }
+        };
+        let ign: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: std.os.SIG_IGN, flags: 0i32, mask: [0u32; 4] };
+        let prev: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] };
+        let rc: i32 = provide { std.sys.ProcSys } { freebsd_sigaction_retry(std.sys.SIGPIPE, std.Option.Some { value: ign }, mut prev) };
+        if rc != 0 {
+            fail std.os.Errno { code: rc }
+        };
+        let owned: bool = prev.handler != std.os.SIG_IGN;
+        if owned {
+            sig_tbl_saved_freebsd_set(tbl + SIG_TBL_SIGPIPE, prev)
+        };
+        sigpipe_owned_set(tbl, owned);
+        sigpipe_count_set(tbl, 1u32);
+        std.sys.SigpipeGuard { active: true, is_owned: owned }
     } else {
         std.sys.SigpipeGuard { active: false, is_owned: false }
     }
@@ -208,6 +255,22 @@ pub fn std.sys.SigpipeGuard.restore(move g: std.sys.SigpipeGuard) needs { std.sy
                         restorer: 0,
                     }
                     let _ = linux_sigaction_retry(std.sys.SIGPIPE, .Some(prev), mut dummy)
+                }
+            } else if std.os.target() is .FreeBsd {
+                provide { std.sys.ProcSys } {
+                    let cur: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] };
+                    if freebsd_sigaction_retry(std.sys.SIGPIPE, std.Option.None, mut cur) == 0
+                        && cur.handler == std.os.SIG_IGN
+                        && cur.flags == 0i32
+                        && cur.mask[0] == 0u32
+                        && cur.mask[1] == 0u32
+                        && cur.mask[2] == 0u32
+                        && cur.mask[3] == 0u32
+                    {
+                        let prev: std.os.FreeBsdSigaction = sig_tbl_saved_freebsd_get(tbl + SIG_TBL_SIGPIPE)
+                        let dummy: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] }
+                        let _ = freebsd_sigaction_retry(std.sys.SIGPIPE, std.Option.Some { value: prev }, mut dummy)
+                    }
                 }
             }
         }

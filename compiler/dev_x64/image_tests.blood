@@ -301,7 +301,7 @@ test "only typed capacity faults, never Fallback refusals, retry from a fresh ge
 }
 
 test "cache_root enforces a private 0700 directory and rejects symlinks and loose modes" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs } {
         let root = std.os.temp_dir("/tmp", "blood-cache-root")?
         defer { let _ = try std.os.remove_all(root) }

@@ -900,6 +900,11 @@ test "bdev PE32+ validation accepts AMD64/ARM64 PE32+ and rejects empty, PE32, b
     assert !target_is_host_runnable_for(.Some("arm64foo-apple-darwin"), 1u8, std.os.CpuArch.Aarch64)
     assert !target_is_host_runnable_for(.Some("custom-pc-windows-msvc"), 2u8, std.os.CpuArch.Aarch64)
     assert !target_is_host_runnable_for(.Some("aarch64-pc-windows-msvc"), 0u8, std.os.CpuArch.Aarch64)
+    assert target_is_host_runnable_for(.Some("freebsd-arm64"), 4u8, std.os.CpuArch.Aarch64)
+    assert target_is_host_runnable_for(.Some("aarch64-unknown-freebsd14.5"), 4u8, std.os.CpuArch.Aarch64)
+    assert target_is_host_runnable_for(.Some("freebsd-x64"), 4u8, std.os.CpuArch.X86_64)
+    assert !target_is_host_runnable_for(.Some("freebsd-x64"), 4u8, std.os.CpuArch.Aarch64)
+    assert !target_is_host_runnable_for(.Some("freebsd-arm64"), 0u8, std.os.CpuArch.Aarch64)
 
     // Expected Windows PE COFF Machine resolution & verify_win_pe_gate mismatch rejection.
     assert expected_win_pe_machine_for(.Some("aarch64-pc-windows-msvc"), std.os.CpuArch.X86_64) == PE_MACHINE_ARM64

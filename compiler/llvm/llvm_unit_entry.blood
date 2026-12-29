@@ -58,6 +58,8 @@ priv fn entry_test_done_open_flags(target: LlvmTarget) -> Option<i32> {
             .Some(std.os.O_WRONLY | DARWIN_O_CREAT | DARWIN_O_EXCL | DARWIN_O_CLOEXEC | std.os.o_nofollow_for(false, .Aarch64))
         .X86_64MacOs =>
             .Some(std.os.O_WRONLY | DARWIN_O_CREAT | DARWIN_O_EXCL | DARWIN_O_CLOEXEC | std.os.o_nofollow_for(false, .X86_64))
+        // FreeBSD <sys/fcntl.h>: O_CREAT, O_EXCL, O_NOFOLLOW, O_CLOEXEC.
+        .X86_64FreeBsd | .Aarch64FreeBsd => .Some(std.os.O_WRONLY | 0x0200 | 0x0800 | 0x0100 | 0x00100000)
         .X86_64Linux =>
             .Some(std.os.O_WRONLY | LINUX_O_CREAT | LINUX_O_EXCL | LINUX_O_CLOEXEC | std.os.o_nofollow_for(true, .X86_64))
         .Aarch64Linux | .Aarch64Android =>

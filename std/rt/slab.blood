@@ -51,12 +51,15 @@ pub const SLAB_L2_BYTES: u64 = 524288u64;
 pub const SLAB_VA_LIMIT: u64 = 0x1_0000_0000_0000u64;
 
 /// How a released slab's pages go back: `MADV_DONTNEED` (`4`) on Linux, which zeroes and reclaims
-/// them now, and `MADV_FREE_REUSABLE` (`7`) on Darwin, where `4` is a lazy no-op that leaves the
-/// pages counted in the process's resident size until the kernel wants them. Darwin expects a
-/// caller that uses such pages again to claim them first. A released slab itself is
+/// them now; `MADV_FREE` (`5`) on FreeBSD, whose `4` only deactivates the pages (still dirty, so
+/// reclaiming them means swapping them out) while `5` marks them clean for the kernel to drop
+/// without writing them anywhere; and `MADV_FREE_REUSABLE` (`7`) on Darwin, where `4` is a lazy
+/// no-op that leaves the pages counted in the process's resident size until the kernel wants them.
+/// Darwin expects a caller that uses such pages again to claim them first (FreeBSD's `7` is
+/// `MADV_AUTOSYNC`, a file-flush hint that frees nothing). A released slab itself is
 /// never carved again: [[slab_page]] hands out a kept slab (which [[slab_retire]] kept without
 /// advising) or the chunk's next slab at its cursor, so every released slab lies behind both lists.
-pub const SLAB_MADV_RELEASE: i32 = if std.os.linux() { 4 } else { 7 };
+pub const SLAB_MADV_RELEASE: i32 = if std.os.target() is .Linux { 4 } else if std.os.target() is .FreeBsd { 5 } else { 7 };
 
 /// Minimum kept-slab admission cap for a non-worker thread, pages and all: 4 MiB. A kept slab
 /// costs no page fault when it is carved again; at 4 or 64 the refaults ate the whole wall-clock
@@ -497,10 +500,11 @@ priv fn slab_can_madvise(addr: u64, page_size: u64) -> bool {
 }
 
 /// Hands slab `s`, which no block of is out, back to the host: its class word first, so the header
-/// a late free reads names no class on a host that keeps the page's bytes (`MADV_FREE_REUSABLE`
-/// does, `MADV_DONTNEED` does not), then its owner, so no thread reads the slab as one of its own
-/// ([[slab_owned]]) where the host keeps the page, then its pages, then its count in its chunk, so
-/// the chunk is never unmapped under a slab still being given back.
+/// a late free reads names no class on a host that keeps the page's bytes (Darwin's
+/// `MADV_FREE_REUSABLE` does and FreeBSD's `MADV_FREE` may, Linux's `MADV_DONTNEED` does not),
+/// then its owner, so no thread reads the slab as one of its own ([[slab_owned]]) where the host
+/// keeps the page, then its pages, then its count in its chunk, so the chunk is never unmapped
+/// under a slab still being given back.
 ///
 /// When [[slab_can_madvise]] is false (for example 64 KiB Linux arm64 pages or an unknown page
 /// size), per-slab `madvise` / `MEM_RESET` is skipped so adjacent live slabs sharing the OS page

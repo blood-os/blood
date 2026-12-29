@@ -493,7 +493,7 @@ pub fn push_aes_gcm_decls(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttr
         .Ghash => clmul_hw_disabled(target, attrs)
     }
     if disabled { return }
-    let is_arm = target_is_apple_arm64(target) || target is LlvmTarget.Aarch64Linux || target is LlvmTarget.Aarch64Android || target is LlvmTarget.Aarch64Windows
+    let is_arm = target_is_apple_arm64(target) || target is LlvmTarget.Aarch64Linux || target is LlvmTarget.Aarch64Android || target is LlvmTarget.Aarch64Windows || target is LlvmTarget.Aarch64FreeBsd
     let apple_off = target_is_apple_arm64(target) && !(isa is SimdIsa.NeonCrypto)
     if (op is .AesCtr) && (is_x86_64_target(target) || (is_arm && !apple_off)) {
         set.push(c_decl("llvm.bswap.i32", DECL_BSWAP_I32))
@@ -535,6 +535,8 @@ pub fn emit_crypto_aes_ctr_xor(mut out: str, mut fe: FnEmitter, c: FnCtx, m: Bir
         fe.traps.allocs.push(text_def_row("@__blood_aes_ctr_x86", aes_ctr_x86_ir(), true))
         fe.traps.allocs.push(text_def_row("@__blood_try_aes_ctr", aes_ctr_dispatch_ir("@__blood_has_aesni", "@__blood_aes_ctr_x86"), true))
         "@__blood_try_aes_ctr"
+    } else if c.target is LlvmTarget.Aarch64FreeBsd {
+        if c.simd_isa is SimdIsa.NeonCrypto { push_aes_arm_helpers(c.target_attrs, mut fe.traps); "direct:@__blood_aes_ctr_arm" } else { "none" }
     } else if c.target is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android {
         push_aes_arm_helpers(c.target_attrs, mut fe.traps)
         if c.simd_isa is SimdIsa.NeonCrypto { "direct:@__blood_aes_ctr_arm" } else {
@@ -589,6 +591,8 @@ pub fn emit_crypto_ghash_blocks(mut out: str, mut fe: FnEmitter, c: FnCtx, m: Bi
         push_ghash_common_helpers("@__blood_ghash_x86", "@__blood_ghash_pows_x86", "@__blood_crc32_x86_clmul", false, mut fe.traps)
         push_ghash_dispatch_pair("@__blood_has_pclmul", "@__blood_ghash_x86", "@__blood_ghash_pows_x86", mut fe.traps)
         ("@__blood_try_ghash", "@__blood_try_ghash_pows", false)
+    } else if c.target is LlvmTarget.Aarch64FreeBsd {
+        if c.simd_isa is SimdIsa.NeonCrypto { push_ghash_arm_helpers(c.target_attrs, mut fe.traps); ("@__blood_ghash_arm", "@__blood_ghash_pows_arm", true) } else { ("", "", false) }
     } else if c.target is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android {
         push_ghash_arm_helpers(c.target_attrs, mut fe.traps)
         if c.simd_isa is SimdIsa.NeonCrypto { ("@__blood_ghash_arm", "@__blood_ghash_pows_arm", true) } else {

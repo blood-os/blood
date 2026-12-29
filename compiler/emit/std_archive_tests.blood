@@ -538,6 +538,12 @@ test "load_verified_std_archive_at rejects mismatched index key and target" {
     }
 }
 
+test "std_archive supports both FreeBSD machine targets" {
+    assert std_archive_supported_target(.X86_64FreeBsd)
+    assert std_archive_supported_target(.Aarch64FreeBsd)
+    assert !std_archive_supported_target(.Wasm32Wasi)
+}
+
 test "std_archive packing refuses aarch64-apple-darwin on non-macOS hosts" {
     provide { std.os.Libc } {
         if std.os.macos() || std.os.windows() { return }

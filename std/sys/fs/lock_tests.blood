@@ -2,7 +2,7 @@
 /// `MemFs`, and deterministic forwarding `Fs` and `Clock` layers.
 namespace std.sys.fs_lock_tests
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv extern service PosixFifo {
     fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo"
 }

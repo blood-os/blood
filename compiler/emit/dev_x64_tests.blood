@@ -50,7 +50,7 @@ priv fn dx_stream(root: str) -> DevStream {
 priv fn dx_write_tool(root: str, bytes: Vec<u8>) -> str needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
     let tool = if std.os.target_os() == 2u8 { "$root/cc.exe" } else { "$root/cc" }
     std.sys.Fs.write(tool, bytes)?
-    if std.os.target_os() < 2u8 {
+    if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
         let fd = std.os.open(tool, std.os.O_RDONLY, 0u32)?
         defer { std.os.close_quiet(move fd) }
         std.os.fchmod(fd.raw, 493u32)?
@@ -259,7 +259,7 @@ test "standalone x64: cached provider snapshot verifies tool identity and refuse
         std.sys.Fs.write("$root/${img_prov.hex()}.so", [8u8])?
         let emitter = compiler.unit_emitter_id(blood.Hash.def(dx_hash(91)), "")?
         // Provider-stub checks invoke POSIX `#!/bin/sh` stubs via `dev_provider_cc`.
-        if std.os.target_os() <= 1u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             let t1_dir = "$root/t1"
             let t2_dir = "$root/t2"
             std.sys.Fs.make_dir_all(t1_dir.clone())?
@@ -420,7 +420,7 @@ test "standalone x64: x64_const_unit_blobs lowers strings, side rows, zeroed blo
 }
 
 test "x64: warm snapshot reopen rejects a widened provider directory" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let root = std.os.temp_dir(provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp", "blood-x64-mode")?
         defer { std.sys.Fs.remove_tree(root) ?? () }
@@ -623,7 +623,7 @@ test "x64: x64_provision_modules compiles with in-process libLLVM -O0 and hits w
 priv fn dx_write_named_tool(dir: str, name: str, bytes: Vec<u8>) -> str needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
     let tool = "$dir/$name"
     std.sys.Fs.write(tool, bytes)?
-    if std.os.target_os() < 2u8 {
+    if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
         let fd = std.os.open(tool, std.os.O_RDONLY, 0u32)?
         defer { std.os.close_quiet(move fd) }
         std.os.fchmod(fd.raw, 493u32)?
@@ -836,7 +836,7 @@ test "x64: restaging identical verified .so and .unit preserves inode" {
 }
 
 test "x64: linker identity fails closed and binds env vars, -fuse-ld, default ld, and stream" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let names: Vec<str> = [
             "PATH", "LIBRARY_PATH", "LD_RUN_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX",
@@ -939,7 +939,7 @@ test "dev_provider_cc keeps clang identity for non-x64 even with BLOOD_DEV_CC=li
 }
 
 test "x64: linker resolution queries -print-prog-name, preserves -B order/env, and fails closed" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let root = std.os.temp_dir(provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp", "blood-x64-lld-shadow")?
         defer { std.sys.Fs.remove_tree(root) ?? () }
@@ -1080,7 +1080,7 @@ test "x64: x64_linker_env_tag distinguishes LD_RUN_PATH unset, empty, and non-em
 }
 
 test "x64: libLLVM resolution fails closed and declined standalone snapshots verify linker and libLLVM" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host, NoDevProviderProbe } {
         let root = std.os.temp_dir(provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp", "blood-x64-tools-seal")?
         defer { std.sys.Fs.remove_tree(root) ?? () }
@@ -1216,7 +1216,7 @@ test "x64: finish_provider_locked rejects mismatched recipe, stale/forged hit, a
 }
 
 test "arm64: dev_arm64_published verifies runtime ToolGeneration and ProviderReceipt digest" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let root = std.os.temp_dir(provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp", "blood-arm64-pub")?
         defer { std.sys.Fs.remove_tree(root) ?? () }
@@ -1255,7 +1255,7 @@ test "arm64: dev_arm64_published verifies runtime ToolGeneration and ProviderRec
 }
 
 test "x64_resolve_driver_tool scrubs NATIVE_SCRUBBED_ENV" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc } {
         let dir = std.os.temp_dir("/tmp", "blood-x64-scrub")?
         defer { std.os.remove_all(dir) ?? () }
@@ -3285,7 +3285,7 @@ priv fn dx_assert_probe_swap_mode(
 }
 
 test "selection_hot_eligible revalidates sealed tool after DevProviderProbe.before_provider" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let names: Vec<str> = [
             "BLOOD_DEV_STANDALONE", "BLOOD_DEV_STRICT", "BLOOD_DEV_CC", "BLOOD_CC",

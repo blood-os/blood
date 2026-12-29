@@ -3,7 +3,7 @@ namespace blood.drive
 
 test "BuildFast stamps live boot_id and rejects stale or forged all-zero boot_id" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
-        if !(std.os.target() is .Linux | .MacOs) { return }
+        if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
         let .Some(live_boot) = blood.drive_core.host_boot_id() else { assert false; return }
         let zero_boot = blood.codec.unpack_bytes<blood.drive_core.BootId>(b"\0\0")?
         let flipped = blood.codec.pack(live_boot)

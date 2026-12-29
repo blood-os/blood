@@ -1,5 +1,5 @@
 /// Tests for `target.blood`: projection parity with `compiler/codegen/target_profile.blood` across
-/// all nineteen `TARGET_PROFILES` rows and both Linux musl environments, short-name/triple/Pack
+/// all twenty-four `TARGET_PROFILES` rows and both Linux musl environments, short-name/triple/Pack
 /// round-trips, negative parsing refusals, and platform-specific manifest native inputs.
 namespace blood.drive_core;
 
@@ -76,6 +76,8 @@ priv fn target_test_cases() -> Vec<TargetSpecCase> {
         TargetSpecCase { target: ANDROID_ARM64, llvm_target: compiler.LlvmTarget.Aarch64Android, arch: compiler.TargetArch.Aarch64, os: compiler.TargetOsKind.Android, obj_format: compiler.ObjFormat.Elf, env: compiler.ParsedEnv.Android, short: "android-arm64", triple: "aarch64-unknown-linux-android28" },
         TargetSpecCase { target: NONE_X64, llvm_target: .X86_64None, arch: .X86_64, os: .Bare, obj_format: .Elf, env: .Bare, short: "none-x64", triple: "x86_64-unknown-none" },
         TargetSpecCase { target: NONE_ARM64, llvm_target: .Aarch64None, arch: .Aarch64, os: .Bare, obj_format: .Elf, env: .Bare, short: "none-arm64", triple: "aarch64-unknown-none" },
+        TargetSpecCase { target: FREEBSD_X64, llvm_target: compiler.LlvmTarget.X86_64FreeBsd, arch: compiler.TargetArch.X86_64, os: compiler.TargetOsKind.FreeBsd, obj_format: compiler.ObjFormat.Elf, env: compiler.ParsedEnv.FreeBsd, short: "freebsd-x64", triple: "x86_64-unknown-freebsd14.5" },
+        TargetSpecCase { target: FREEBSD_ARM64, llvm_target: compiler.LlvmTarget.Aarch64FreeBsd, arch: compiler.TargetArch.Aarch64, os: compiler.TargetOsKind.FreeBsd, obj_format: compiler.ObjFormat.Elf, env: compiler.ParsedEnv.FreeBsd, short: "freebsd-arm64", triple: "aarch64-unknown-freebsd14.5" },
     ]
 }
 
@@ -142,6 +144,16 @@ test "every target's short name and canonical triple parse back to the same targ
         assert Target.parse(spell)? == ANDROID_ARM64
     }
     assert ANDROID_ARM64.triple() == "aarch64-unknown-linux-android28"
+    for spell in ["freebsd-x64", "x86_64-unknown-freebsd", "x86_64-unknown-freebsd14.5", "x86_64-unknown-freebsd14.6", "x86_64-unknown-freebsd15.1", "amd64-freebsd16"] {
+        assert Target.parse(spell)? == FREEBSD_X64
+    }
+    assert FREEBSD_X64.is_elf() && !FREEBSD_X64.is_linux()
+    for spell in ["freebsd-arm64", "aarch64-unknown-freebsd", "aarch64-unknown-freebsd14.5", "arm64-freebsd14.6", "aarch64-unknown-freebsd15.1", "arm64-freebsd16"] {
+        assert Target.parse(spell)? == FREEBSD_ARM64
+    }
+    assert FREEBSD_ARM64.is_elf() && !FREEBSD_ARM64.is_linux()
+    assert host_target_of(.X86_64, .FreeBsd) == FREEBSD_X64
+    assert host_target_of(.Aarch64, .FreeBsd) == FREEBSD_ARM64
     assert ANDROID_ARM64.is_elf() && !ANDROID_ARM64.is_apple() && !ANDROID_ARM64.is_windows() && !ANDROID_ARM64.is_wasm() && !ANDROID_ARM64.is_musl()
     assert ANDROID_ARM64.is_android() && !LINUX_ARM64.is_android()
     for spell in ["none-x64", "x86_64-unknown-none", "x86_64-unknown-none-elf", "x86_64-none", "amd64-none-elf"] {
@@ -415,7 +427,13 @@ test "invalid names, bare architectures and unsupported combinations fail Target
         "WASM32-WASI",
         "sparc-linux",
         "mips-unknown-linux-gnu",
-        "x86_64-unknown-freebsd",
+        "x86_64-unknown-freebsd14.4",
+        "x86_64-unknown-freebsd14",
+        "x86_64-unknown-freebsd15.",
+        "aarch64-unknown-freebsd14.4",
+        "aarch64-unknown-freebsd14",
+        "aarch64-unknown-freebsd15.",
+        "aarch64-unknown-freebsd15-gnu",
         "x86_64-apple-linux",
         "aarch64-windows-gnu",
         "x86_64-windows-gnu",
@@ -500,7 +518,7 @@ test "all twenty-two canonical targets differ in equality, ordering, hash, Show,
     assert !(MACOS_ARM64 == MACOS_X64)
 
     let all = target_test_all_canonical()
-    assert all.len() == 22
+    assert all.len() == 24
     for i in 0..all.len() {
         let ti = all[i]
         assert Target.parse(ti.triple())? == ti
@@ -602,7 +620,7 @@ test "refuses x86_64 and wasm32 Apple app device, simulator and Catalyst triples
 test "cartesian arch-vendor-os-env matrix accepts only aliases of the twenty-two canonical targets" {
     let arches: [str; 3] = ["aarch64", "x86_64", "wasm32"]
     let vendors: [str; 3] = ["apple", "pc", "unknown"]
-    let oses: [str; 10] = ["darwin", "linux", "windows", "wasi", "unknown", "ios", "tvos", "xros", "watchos", "none"]
+    let oses: [str; 11] = ["darwin", "linux", "windows", "wasi", "unknown", "ios", "tvos", "xros", "watchos", "freebsd", "none"]
     let envs: [str; 11] = ["", "gnu", "musl", "msvc", "darwin", "wasm", "simulator", "macabi", "android", "android28", "elf"]
     let canonical = target_test_all_canonical()
     let accepted: u64 = 0
@@ -653,7 +671,7 @@ test "pkg_native_link selects platform-specific manifest sections across targets
             let spec = pkg_native_link(mut d, "repo", "main.blood", win_target)?
             assert spec.libs == ["cbase", "ws2_32"] && spec.frameworks.len() == 0
         }
-        for common_only in ["wasm32-unknown", "wasm32-wasi", "wasm32-unknown-unknown", "wasm32-wasip1", "ios-arm64", "ios-sim-arm64", "maccatalyst-arm64", "tvos-arm64", "visionos-arm64", "watchos-arm64", "android-arm64", "aarch64-unknown-linux-android28"] {
+        for common_only in ["wasm32-unknown", "wasm32-wasi", "wasm32-unknown-unknown", "wasm32-wasip1", "ios-arm64", "ios-sim-arm64", "maccatalyst-arm64", "tvos-arm64", "visionos-arm64", "watchos-arm64", "android-arm64", "aarch64-unknown-linux-android28", "freebsd-x64", "freebsd-arm64", "x86_64-unknown-freebsd", "aarch64-unknown-freebsd"] {
             let spec = pkg_native_link(mut d, "repo", "main.blood", common_only)?
             assert spec.libs == ["cbase"] && spec.frameworks.len() == 0
         }

@@ -296,13 +296,13 @@ pub shareable service std.sys.Fs default std.sys.SystemFs {
         fail std.sys.io_of(std.os.ENOTSUP, "")
     }
     /// Atomically exchanges the directory entries at `from` and `to` without following a trailing
-    /// symbolic link on either path (`renameat2(RENAME_EXCHANGE)` on Linux,
+    /// symbolic link on either path (`renameat2(RENAME_EXCHANGE)` on Linux and FreeBSD 15.2+,
     /// `renameatx_np(RENAME_SWAP)` on macOS). Both paths must already exist on the same filesystem
     /// and may differ in kind (for example a regular file and a directory, or a file and a
     /// symbolic link). Exchanging an existing path with itself is a no-op; a missing path leaves
     /// the other untouched and fails `NotFound`. Never simulates exchange with a non-atomic
-    /// multi-step rename: [[std.sys.SystemFs]] fails `std.os.ENOTSUP` on Windows, `std.os.ENOSYS`
-    /// on WASM, and propagates unsupported-filesystem errors unchanged. Layers that do not
+    /// multi-step rename: [[std.sys.SystemFs]] fails `std.os.ENOTSUP` on Windows and FreeBSD without `renameat2`,
+    /// `std.os.ENOSYS` on WASM, and propagates unsupported-filesystem errors unchanged. Layers that do not
     /// override this op fail `std.os.ENOTSUP`.
     fn exchange(_from: str, _to: str) fails { std.sys.IoError } {
         fail std.sys.io_of(std.os.ENOTSUP, "")
@@ -458,8 +458,8 @@ priv fn system_set_times_path(path: str, atime: std.sys.FileTime, mtime: std.sys
     try {
         if std.os.target() is .Windows {
             std.rt.win_set_times_path(path, atime, mtime, follow)?
-        } else if (std.os.target() is .Linux) && (atime is std.sys.FileTime.Omit) && (mtime is std.sys.FileTime.Omit) {
-            // Linux utimensat(2) returns 0 for two UTIME_OMIT slots without validating the path.
+        } else if (std.os.target() is .Linux | .FreeBsd) && (atime is std.sys.FileTime.Omit) && (mtime is std.sys.FileTime.Omit) {
+            // Linux and FreeBSD utimensat(2) return 0 for two UTIME_OMIT slots without validating the path.
             provide { std.os.Libc } {
                 let _ = if follow { std.os.stat_bytes(path)? } else { std.os.lstat_bytes(path)? };
             }
@@ -1009,8 +1009,8 @@ pub layer std.sys.SystemFs: std.sys.Fs {
         try {
             if std.os.target() is .Windows {
                 std.rt.win_set_times_fd(raw, atime, mtime)?
-            } else if (std.os.target() is .Linux) && (atime is std.sys.FileTime.Omit) && (mtime is std.sys.FileTime.Omit) {
-                // Linux futimens(2) returns 0 for two UTIME_OMIT slots without checking closed fds.
+            } else if (std.os.target() is .Linux | .FreeBsd) && (atime is std.sys.FileTime.Omit) && (mtime is std.sys.FileTime.Omit) {
+                // Linux and FreeBSD futimens(2) return 0 for two UTIME_OMIT slots without checking closed fds.
                 let _ = provide { std.os.Libc } { fd.borrow().fstat()? };
             } else {
                 provide { std.os.Libc } { std.os.futimens(raw, file_times_os(atime, mtime))? }
@@ -1636,7 +1636,7 @@ priv fn fs_copy_bytes_fd(
 }
 
 /// Publishes the already-created temp file `tmp` at `to`: `rename` replaces `to`, while
-/// `FailIfExists` prefers atomic no-replace rename (`renameat2(RENAME_NOREPLACE)` on Linux,
+/// `FailIfExists` prefers atomic no-replace rename (`renameat2(RENAME_NOREPLACE)` on Linux and FreeBSD,
 /// `renameatx_np(RENAME_EXCL)` on macOS, `win_rename_at_noreplace` on Windows, requiring no
 /// hard-link support on ReFS/FAT32/exFAT and never holding a transient `nlink == 2`), falling
 /// back to `link` + best-effort `unlink_quiet(tmp)` only when the host lacks no-replace rename.

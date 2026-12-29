@@ -1067,7 +1067,7 @@ test "wasm-ld bitcode hint names the producer or Clang LLVM major version" {
         host_setenv("PATH", path_join_sep(dir, "bin"))
         host_setenv("BLOOD_CC", cc19)
         host_unsetenv("BLOOD_WASM_LD")
-        let (want_pkg, old_pkg) = if std.os.target() is .MacOs { ("lld@19", "lld@23") } else { ("lld-19", "lld-23") }
+        let (want_pkg, old_pkg) = if std.os.target() is .MacOs { ("lld@19", "lld@23") } else if std.os.freebsd() { ("llvm19", "llvm23") } else { ("lld-19", "lld-23") }
         let h_sum = diagnose_cc_failure(wld18, .Some(WASM32_UNKNOWN), "wasm-ld-18: error: Invalid summary version 14.", false) ?? ""
         assert h_sum.contains("LLVM 19 bitcode") && h_sum.contains(want_pkg) && h_sum.contains("wasm-ld-19")
             && !h_sum.contains(old_pkg) && !h_sum.contains("wasm-ld-23")
@@ -2022,7 +2022,7 @@ test "drive test_runner: Android NDK Windows PATH resolution skips drive-relativ
         assert android_ndk_resolve_cc_in_path_with("clang", good_bin, ".EXE", [extra_bin.clone()], PathStyle.Windows) == Option.Some(good_exe)
         assert android_ndk_resolve_cc_in_path_with(absent_drive_exe, "", ".EXE", [extra_bin], PathStyle.Windows) is Option.None
 
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             // Even an existing relative directory ahead of `good_bin` is skipped under Windows style.
             let decoy_bin = path_join_sep(dir, "decoy-bin")
             std.os.mkdir_all(decoy_bin.clone())?
@@ -2063,7 +2063,7 @@ test "POSIX Android NDK helpers enforce effective X_OK and treat backslashes as 
     assert host_path_parent_dir("/a//b", .Posix) == "/a"
     assert android_ndk_valid_prebuilt_parent("/ndk\\bin", .Posix) is Option.None
     assert android_ndk_valid_prebuilt_parent("///bin", .Posix) is Option.None
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc } {
         let os = std.os.target()
         let Option.Some(tag) = android_ndk_host_tag(os) else { return }
@@ -2281,7 +2281,7 @@ test "clang_print_targets_has and cc_prereq_hint diagnose missing wasm32 WebAsse
     assert cc_cands.contains("/opt/homebrew/opt/llvm@23/bin/clang") && cc_cands.contains("/usr/local/opt/llvm@23/bin/clang")
     assert cc_cands.contains("/opt/homebrew/opt/llvm/bin/clang") && cc_cands.contains("/usr/local/opt/llvm/bin/clang")
 
-    let all_os: [std.os.Os; 4] = [.MacOs, .Linux, .Windows, .Wasm]
+    let all_os: [std.os.Os; 5] = [.MacOs, .Linux, .Windows, .Wasm, .FreeBsd]
     for os in all_os {
         let diag = format_missing_wasm32_backend("clang", "/Library/Developer/CommandLineTools/usr/bin/clang", "wasm32-unknown-unknown", os)
         assert diag.contains("cannot target `wasm32-unknown-unknown`")

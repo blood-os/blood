@@ -119,7 +119,7 @@ priv fn physical_path_windows(path: str) -> str fails { std.os.Errno } {
     }
 }
 
-priv fn physical_path_linux(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+priv fn physical_path_posix(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
     let _ = std.os.stat_bytes(path)?
     let resolved = try {
         provide { std.sys.SystemFs } { std.sys.Fs.resolve(path)? }
@@ -144,9 +144,9 @@ priv fn physical_path_linux(path: str) -> str needs { std.os.Libc } fails { std.
 /// filesystem's stored case. On macOS, `F_GETPATH` opens the target with `O_RDONLY`, so search-only
 /// (`0111`) directories fail with `EACCES`. On Windows, a leading `\\?\` verbatim prefix is
 /// stripped only when reopening the normalized path without following reparse points yields the
-/// same `FileIdInfo` identity; otherwise the verbatim path is kept. On Linux, symlink expansion
+/// same `FileIdInfo` identity; otherwise the verbatim path is kept. On Linux and FreeBSD, symlink expansion
 /// and dot folding run via [[std.sys.SystemFs]] and do not recover stored case on
-/// case-insensitive Linux mounts. Other targets fail `ENOSYS`.
+/// case-insensitive mounts. Other targets fail `ENOSYS`.
 pub fn std.os.physical_path(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
     if path.len() == 0 { fail std.os.Errno { code: std.os.ENOENT } }
     if std.text.find_byte_in(path, 0, path.len(), 0) < path.len() {
@@ -156,8 +156,8 @@ pub fn std.os.physical_path(path: str) -> str needs { std.os.Libc } fails { std.
         physical_path_darwin(path)?
     } else if std.os.target() is .Windows {
         physical_path_windows(path)?
-    } else if std.os.linux() {
-        physical_path_linux(path)?
+    } else if std.os.target() is .Linux | .FreeBsd {
+        physical_path_posix(path)?
     } else {
         fail std.os.Errno { code: std.os.ENOSYS }
     }

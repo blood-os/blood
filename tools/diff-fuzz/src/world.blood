@@ -606,7 +606,7 @@ priv fn step_header_name(verb: StepVerb) -> str {
 /// `--incremental` builds a POSIX-only replacement environment and publishes workspace files via
 /// descriptor-relative `renameat` (`ENOSYS` on Windows and Wasm).
 priv fn incremental_host_supported(os: std.os.Os) -> bool {
-    os is .Linux | .MacOs
+    os is .Linux | .MacOs | .FreeBsd
 }
 
 /// Expands `{SLOT}` (the only supported placeholder) in step env edits, args, and C drivers.

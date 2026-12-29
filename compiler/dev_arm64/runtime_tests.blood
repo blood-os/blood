@@ -130,7 +130,7 @@ priv fn sum_inst(move op: compiler.BirOp) -> compiler.BirInst {
     compiler.BirInst { ownership: .None, origin: .None, op, body_start: 0, body_len: 0 }
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv extern service DevArm64TestLinkSys {
     fn symlink(target: str, link: str) -> i32 fails { std.os.Errno } = "symlink";
 }
@@ -201,7 +201,7 @@ fn arm64_run_cold(dir: str, path: str, imm: u8, started: std.sync.Atomic<u32>, s
 }
 
 test "refuses stale images before rename, unlinks temp clones, and rejects symlink locks" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host, DevArm64TestLinkSys } {
         let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
         let dir = std.os.temp_dir(root, "blood-arm64-stale")?
@@ -274,7 +274,7 @@ test "refuses stale images before rename, unlinks temp clones, and rejects symli
 }
 
 test "image_lock_path uses a private 0700 directory and honors per-OS lock scoping" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host, DevArm64TestLinkSys } {
         let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
         let dir = std.os.temp_dir(root, "blood-arm64-lockpath")?
@@ -377,7 +377,7 @@ test "image_lock_canonical_key, image_lock_file_name, and windows_lock_base_in h
 }
 
 test "lstat_regular_sized checks regular file kind and exact length without following symlinks" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host, DevArm64TestLinkSys } {
         let dir = std.os.temp_dir("/tmp", "blood-arm64-lstat")?
         defer { std.sys.Fs.remove_tree(dir) ?? () }
@@ -519,7 +519,7 @@ test "serializes case-variant and Unicode-alias output paths on macOS" {
 }
 
 test "serializes patch_objects and publish_objects on the shared writer lock" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
         let dir = std.os.temp_dir(root, "blood-arm64-lock")?

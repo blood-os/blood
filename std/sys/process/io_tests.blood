@@ -88,6 +88,15 @@ priv fn io_test_query_sigpipe() -> u64 needs { std.sys.ProcSys } {
             std.os.Errno { .. } => false,
         }
         if ok { old.handler } else { 0u64 }
+    } else if std.os.target() is .FreeBsd {
+        let old: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] }
+        let ok: bool = try {
+            let _ = std.sys.ProcSys.freebsd_sigaction(std.sys.SIGPIPE, .None, mut old)?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+        if ok { old.handler } else { 0u64 }
     } else {
         0u64
     }
@@ -386,6 +395,7 @@ test "IoChild write_all returns BrokenPipe without SIGPIPE crash and restores SI
 priv struct IoTestSavedSigpipe {
     priv linux: std.os.LinuxSigaction,
     priv darwin: std.os.DarwinSigaction,
+    priv freebsd: std.os.FreeBsdSigaction,
 }
 
 priv fn io_test_reset_sigpipe_dfl() -> IoTestSavedSigpipe fails { std.os.Errno } {
@@ -394,6 +404,9 @@ priv fn io_test_reset_sigpipe_dfl() -> IoTestSavedSigpipe fails { std.os.Errno }
     }
     let orig_darwin: std.os.DarwinSigaction = std.os.DarwinSigaction {
         handler: 0u64, mask: 0u32, flags: 0i32,
+    }
+    let orig_freebsd: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction {
+        handler: 0u64, flags: 0i32, mask: [0u32; 4],
     }
     provide { std.sys.ProcSys } {
         if std.os.linux() {
@@ -406,9 +419,14 @@ priv fn io_test_reset_sigpipe_dfl() -> IoTestSavedSigpipe fails { std.os.Errno }
                 handler: std.os.SIG_DFL, mask: 0u32, flags: 0i32,
             }
             let _ = std.sys.ProcSys.darwin_sigaction(std.sys.SIGPIPE, .Some(dfl), mut orig_darwin)?
+        } else if std.os.target() is .FreeBsd {
+            let dfl: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction {
+                handler: std.os.SIG_DFL, flags: 0i32, mask: [0u32; 4],
+            }
+            let _ = std.sys.ProcSys.freebsd_sigaction(std.sys.SIGPIPE, .Some(dfl), mut orig_freebsd)?
         }
     }
-    IoTestSavedSigpipe { linux: orig_linux, darwin: orig_darwin }
+    IoTestSavedSigpipe { linux: orig_linux, darwin: orig_darwin, freebsd: orig_freebsd }
 }
 
 priv fn io_test_restore_sigpipe(saved: IoTestSavedSigpipe) {
@@ -426,6 +444,13 @@ priv fn io_test_restore_sigpipe(saved: IoTestSavedSigpipe) {
             }
             let _ = try std.sys.ProcSys.darwin_sigaction(
                 std.sys.SIGPIPE, .Some(saved.darwin), mut dummy,
+            )
+        } else if std.os.target() is .FreeBsd {
+            let dummy: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction {
+                handler: 0u64, flags: 0i32, mask: [0u32; 4],
+            }
+            let _ = try std.sys.ProcSys.freebsd_sigaction(
+                std.sys.SIGPIPE, .Some(saved.freebsd), mut dummy,
             )
         }
     }
@@ -913,10 +938,14 @@ test "IoChild piped stdin does not leak SIG_IGN to unrelated spawns while preser
                 let ign: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: std.os.SIG_IGN, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
                 let dummy: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
                 (try std.sys.ProcSys.linux_sigaction(std.sys.SIGPIPE, .Some(ign), mut dummy)).is_ok()
-            } else {
+            } else if std.os.target() is .MacOs {
                 let ign: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: std.os.SIG_IGN, mask: 0u32, flags: 0i32 }
                 let dummy: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
                 (try std.sys.ProcSys.darwin_sigaction(std.sys.SIGPIPE, .Some(ign), mut dummy)).is_ok()
+            } else {
+                let ign: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: std.os.SIG_IGN, flags: 0i32, mask: [0u32; 4] }
+                let dummy: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] }
+                (try std.sys.ProcSys.freebsd_sigaction(std.sys.SIGPIPE, .Some(ign), mut dummy)).is_ok()
             }
         }
         assert set_ign_ok
@@ -1210,7 +1239,7 @@ test "IoChild wait_within caps wait slice by remaining command budget and fails 
     }
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv extern service IoTestSessionSys {
     fn getsid(pid: i32) -> i32 fails { std.os.Errno } = "getsid";
     fn getpgid(pid: i32) -> i32 fails { std.os.Errno } = "getpgid";
@@ -1250,6 +1279,24 @@ priv fn io_test_detach_ok(move c: std.sys.IoChild) -> u32 needs { std.sys.Proces
 
 test "IoChild spawn_io detached starts a new session, detaches without blocking, appends log, and leaks no FDs" {
     if std.os.target() is .Windows | .Wasm { return }
+    if std.os.target() is .FreeBsd {
+        // FreeBSD's `posix_spawn` has no `POSIX_SPAWN_SETSID`; detached spawn refuses `ENOTSUP`.
+        provide { std.sys.SystemProcess } {
+            let dcmd: std.sys.Command = std.sys.command("/bin/sh")
+            std.sys.arg(mut dcmd, "-c")
+            std.sys.arg(mut dcmd, "exit 0")
+            let dopts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+                stdin: std.sys.StdinMode.Null,
+                stdout: std.sys.Stream.Null,
+                stderr: std.sys.Stream.Null,
+                own_group: false,
+                reset_sigpipe: true,
+                detached: true,
+            }
+            assert io_test_expect_spawn_kind(dcmd, dopts, std.sys.io_of(std.os.ENOTSUP, "").kind)
+        }
+        return
+    }
     let lowest_before: i32 = provide { std.os.Libc } { io_test_lowest_fd()? }
     let fds_before: u64 = io_test_fd_count()?
     let sigpipe_before: u64 = provide { std.sys.ProcSys } { io_test_query_sigpipe() }

@@ -1027,7 +1027,7 @@ pub fn read_host_info(priv_pairs: Vec<ScrubPair>) -> HostInfo
     let burst = match cg.quota_cpus { .Some(q) => q < par.to_f64(), .None => false }
 
     let uts = std.os.UtsName { bytes: [0; 1536] }
-    let _ = std.os.UnameSys.uname(mut uts)
+    let _ = std.os.uname(mut uts)
     let field_len: u64 = if std.os.linux() { 65 } else { 256 }
     let sysname = cstr_from_slice(uts.bytes, 0, field_len)
     let release = cstr_from_slice(uts.bytes, field_len * 2, field_len)

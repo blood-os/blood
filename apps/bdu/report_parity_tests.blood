@@ -319,12 +319,17 @@ test "-L descends inner symlinked dirs once, skips cycles, and honors -l (fail-f
         assert dsc.root_errno == 0
         assert dt.file_count == 1u64 && dt.dir_count == 2u64
         let (rt, rsc) = scan_at(join_host_path(root, "real"), ScanOpts.default()); rsc.scan_all(mut rt)
-        assert dt.du_bytes(false) == rt.du_bytes(false) + dt.dirs[0].own_dsize
+        // Under `-L` symlink entries contribute no own `dsize`, while non-deref `rt` counts `up`'s
+        // `st_blocks` (0 on APFS fast symlinks, 512 on ZFS). Subtract `up`'s measured disk bytes.
+        let cwd_fd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+        defer { let _ = std.os.DirFd.into_raw(move cwd_fd) }
+        let up_d: u64 = stat_disk_bytes(cwd_fd.fstatat("$root/real/up", std.os.AT_SYMLINK_NOFOLLOW)?)
+        assert dt.du_bytes(false) == rt.du_bytes(false) - up_d + dt.dirs[0].own_dsize
         let lo: ScanOpts = ScanOpts.default(); lo.deref = true; lo.count_links = true
         let (lt, lsc) = scan_at(root.clone(), lo); lsc.scan_all(mut lt)
         assert lsc.root_errno == 0
         assert lt.file_count == 2u64
-        assert lt.du_bytes(false) == rt.du_bytes(false) * 2u64 + lt.dirs[0].own_dsize
+        assert lt.du_bytes(false) == (rt.du_bytes(false) - up_d) * 2u64 + lt.dirs[0].own_dsize
         let uo: ScanOpts = ScanOpts.default(); uo.deref = true; uo.force_dt_unknown = true
         let (ut, usc) = scan_at(root.clone(), uo); usc.scan_all(mut ut)
         assert usc.root_errno == 0

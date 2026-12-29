@@ -496,11 +496,14 @@ test "profile static: cross-target L1I uses target is_apple, rejects Linux objdu
     let win_arm = prof_static_target_info("aarch64-pc-windows-msvc")
     assert !win_arm.is_apple && !win_arm.is_elf
     assert prof_static_l1i_estimate(win_arm.arch, win_arm.is_apple) == (65_536u64, "64 KiB (est)")
+    let bsd_arm = prof_static_target_info("aarch64-unknown-freebsd")
+    assert bsd_arm.arch is .Aarch64 && !bsd_arm.is_apple && bsd_arm.is_elf
+    assert prof_static_l1i_estimate(bsd_arm.arch, bsd_arm.is_apple) == (65_536u64, "64 KiB (est)")
     let mac_arm = prof_static_target_info("aarch64-apple-darwin")
     assert mac_arm.is_apple && !mac_arm.is_elf
     assert prof_static_l1i_estimate(mac_arm.arch, mac_arm.is_apple).0 == 131_072u64
     let bad_triples = [
-        "riscv64-unknown-linux-gnu", "aarch64-unknown-freebsd",
+        "riscv64-unknown-linux-gnu", "aarch64-unknown-netbsd",
         "wasm32-apple-unknown", "arm64-apple-macosx13.0",
     ]
     for bad in bad_triples {

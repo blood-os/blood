@@ -304,6 +304,7 @@ priv fn pkg_link_validate_spec(mut disk: Disk, from: LinkSpec, root: str, dir: s
 priv fn FfiSpec.os_section(ffi: FfiSpec, os: compiler.TargetOsKind) -> Option<view LinkSpec> {
     match os {
         .Linux => .Some(ffi.linux)
+        .FreeBsd => .Some(ffi.freebsd)
         .MacOs => .Some(ffi.macos)
         .Windows => .Some(ffi.windows)
         .Bare => .Some(ffi.none)

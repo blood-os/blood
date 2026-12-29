@@ -514,6 +514,8 @@ priv fn push_sym_lookup(mut out: str, is_darwin: bool) {
 }
 priv fn push_unwind_writer(mut out: str, link: str, target: LlvmTarget, layout: CrashTargetLayout, errno_fn: str, image: CrashImage) {
     let is_darwin = target_is_darwin(target)
+    // FreeBSD has neither Linux procfs layout nor glibc getauxval. Keep raw PCs signal-safe.
+    let symbolize = !(target is .X86_64FreeBsd | .Aarch64FreeBsd)
     // Zero-alloca wrapper so `BLOOD_BACKTRACE=0` (no alternate stack on software traps) never probes
     // the symbolizer frame at `-O0`; the `noinline` body keeps allocas in `entry:` for Apple Clang AArch64 SP alignment.
     push_unwind_write_wrapper(mut out, link)
@@ -522,7 +524,7 @@ priv fn push_unwind_writer(mut out: str, link: str, target: LlvmTarget, layout: 
         "entry:\n  %buf = alloca [4096 x i8], align 16\n  %pos = alloca i64, align 8\n  %num_tmp = alloca [24 x i8], align 1",
         "  %pcs = alloca [$CRASH_MAX_FRAMES x i64], align 8\n  %reps = alloca [$CRASH_MAX_FRAMES x i32], align 4\n  %nf = alloca i64, align 8",
     ])
-    push_sym_allocas(mut out, is_darwin)
+    if symbolize { push_sym_allocas(mut out, is_darwin) }
     push_ir_lines(mut out, [
         "  %entry_ep = call ptr @$errno_fn()\n  %entry_e0 = load i32, ptr %entry_ep, align 4",
         "  store i64 0, ptr %pos, align 8\n  store i64 0, ptr %nf, align 8",
@@ -560,8 +562,12 @@ priv fn push_unwind_writer(mut out: str, link: str, target: LlvmTarget, layout: 
     out.push("  br label %hdr_flush\nhdr_flush:\n")
     push_buf_flush(mut out, "hdr", errno_fn)
     push_unwind_collect(mut out, layout)
-    out.push("  %total_init = load i64, ptr %nf, align 8\n  %has_fr = icmp ne i64 %total_init, 0\n  br i1 %has_fr, label %sym_init, label %bt_hdr\nsym_init:\n")
-    if is_darwin { push_sym_init_darwin(mut out, image) } else { push_sym_init_linux(mut out, errno_fn) }
+    if symbolize {
+        out.push("  %total_init = load i64, ptr %nf, align 8\n  %has_fr = icmp ne i64 %total_init, 0\n  br i1 %has_fr, label %sym_init, label %bt_hdr\nsym_init:\n")
+        if is_darwin { push_sym_init_darwin(mut out, image) } else { push_sym_init_linux(mut out, errno_fn) }
+    } else {
+        out.push("  br label %bt_hdr\n")
+    }
     out.push("bt_hdr:\n")
     push_buf_copy_cstr(mut out, "bt", CRASH_BT)
     push_ir_lines(mut out, [
@@ -575,15 +581,17 @@ priv fn push_unwind_writer(mut out: str, link: str, target: LlvmTarget, layout: 
     push_buf_copy_cstr(mut out, "fr", CRASH_FRM)
     push_buf_dec(mut out, "fi", "%pi")
     out.push("  %fpp = getelementptr inbounds i64, ptr %pcs, i64 %pi\n  %fpc = load i64, ptr %fpp, align 8\n")
-    push_sym_lookup(mut out, is_darwin)
-    out.push("  %hlen = load i64, ptr %hit_len, align 8\n  %has_nm = icmp ne i64 %hlen, 0\n  br i1 %has_nm, label %pr_named, label %pr_raw\npr_named:\n")
-    push_buf_copy_cstr(mut out, "nsp", CRASH_SP)
-    out.push("  %hptr = load ptr, ptr %hit_ptr, align 8\n")
-    push_buf_copy(mut out, BufCopySpec { id: "nnm", src: "%hptr", len: "%hlen" })
-    push_buf_copy_cstr(mut out, "nlp", CRASH_LP_HEX)
-    push_buf_hex(mut out, "nfpc", "%fpc")
-    push_buf_copy_cstr(mut out, "nrp", CRASH_RP_NL)
-    out.push("  br label %pr_after_pc\npr_raw:\n")
+    if symbolize {
+        push_sym_lookup(mut out, is_darwin)
+        out.push("  %hlen = load i64, ptr %hit_len, align 8\n  %has_nm = icmp ne i64 %hlen, 0\n  br i1 %has_nm, label %pr_named, label %pr_raw\npr_named:\n")
+        push_buf_copy_cstr(mut out, "nsp", CRASH_SP)
+        out.push("  %hptr = load ptr, ptr %hit_ptr, align 8\n")
+        push_buf_copy(mut out, BufCopySpec { id: "nnm", src: "%hptr", len: "%hlen" })
+        push_buf_copy_cstr(mut out, "nlp", CRASH_LP_HEX)
+        push_buf_hex(mut out, "nfpc", "%fpc")
+        push_buf_copy_cstr(mut out, "nrp", CRASH_RP_NL)
+        out.push("  br label %pr_after_pc\npr_raw:\n")
+    }
     push_buf_copy_cstr(mut out, "hx", CRASH_HEX)
     push_buf_hex(mut out, "fpc", "%fpc")
     push_buf_copy_cstr(mut out, "fnl", CRASH_NL)
@@ -598,7 +606,7 @@ priv fn push_unwind_writer(mut out: str, link: str, target: LlvmTarget, layout: 
     push_buf_copy_cstr(mut out, "rr", CRASH_REP_R)
     out.push("  br label %pr_next\npr_next:\n  %pi1 = add i64 %pi, 1\n  br label %pr_loop\npr_end:\n")
     push_buf_flush(mut out, "end", errno_fn)
-    if !is_darwin {
+    if symbolize && !is_darwin {
         push_ir_lines(mut out, [
             "  %ma_end = load i64, ptr %map_addr, align 8\n  %ml_end = load i64, ptr %map_len, align 8",
             "  %has_map = icmp ne i64 %ma_end, 0\n  br i1 %has_map, label %do_unmap, label %ret_out",

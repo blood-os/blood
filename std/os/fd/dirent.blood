@@ -61,6 +61,8 @@ priv fn read_dents_raw_fd(raw_fd: i32, mut buf: [u8], mut seek: std.sys.DirSeek)
                         std.os.getdents64(raw_fd, mut buf)?
                     } else if std.os.target() is .MacOs {
                         std.os.FdAtSys.getdirentries(raw_fd, mut buf, mut seek)?
+                    } else if std.os.target() is .FreeBsd {
+                        std.os.FdAtSys.freebsd_direntries(raw_fd, mut buf, mut seek)?
                     } else {
                         fail std.os.Errno { code: std.os.ENOSYS }
                     }
@@ -254,6 +256,12 @@ priv struct RmChildSpan { priv off: u64, priv len: u16, priv dtype: u8 }
 /// deeper subtrees (and `EMFILE` hits under tight `RLIMIT_NOFILE`) unwind and re-descend
 /// iteratively via `open_dir_chain_borrowed` using at most 2 open descriptors.
 priv const RM_TREE_MAX_OPEN_DIRS: u64 = 64u64
+
+/// FreeBSD reports EMLINK for a final symlink rejected by O_NOFOLLOW. Only
+/// classify that errno after the directory open, never after traversing it.
+priv fn rm_not_directory(code: i32) -> bool {
+    code == std.os.ENOTDIR || code == std.os.ELOOP || (std.os.target() is .FreeBsd && code == std.os.EMLINK)
+}
 
 @derive(Copy)
 priv enum RmByteEntry {
@@ -468,7 +476,7 @@ priv fn rm_dir_entry_at_bytes(
         }
     } else if !opened && err == std.os.ENOENT {
         RmByteEntry.Done
-    } else if !opened && (err == std.os.ENOTDIR || err == std.os.ELOOP) {
+    } else if !opened && rm_not_directory(err) {
         RmByteEntry.NotDir
     } else if !opened && err == std.os.EMFILE && open_depth > 1u64 {
         let res: RmByteEntry = try {

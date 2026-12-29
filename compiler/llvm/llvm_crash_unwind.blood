@@ -49,6 +49,19 @@ priv fn posix_crash_target_layout(target: LlvmTarget) -> Option<CrashTargetLayou
             fp_off: 248, sp_off: 264, pc_off: 272, lr_off: .Some(256), ret_sub: 4, map_anon: 4096,
             ss_disable: 4,
         })
+        LlvmTarget.X86_64FreeBsd => .Some(CrashTargetLayout {
+            sigbus: 10, sig_unblock: 2, sa_size: 32, sa_handler_off: 0, sa_flags_off: 8, sa_flags: 69,
+            st_size_off: 8, st_flags_off: 16, si_addr_off: 24, mc_ptr_off: .None,
+            fp_off: 88, sp_off: 200, pc_off: 176, lr_off: .None, ret_sub: 1, map_anon: 4096,
+            ss_disable: 4,
+        })
+        // FreeBSD arm64 ucontext_t: uc_mcontext at 16, gp_x[29], gp_lr, gp_sp, gp_elr.
+        LlvmTarget.Aarch64FreeBsd => .Some(CrashTargetLayout {
+            sigbus: 10, sig_unblock: 2, sa_size: 32, sa_handler_off: 0, sa_flags_off: 8, sa_flags: 69,
+            st_size_off: 8, st_flags_off: 16, si_addr_off: 24, mc_ptr_off: .None,
+            fp_off: 248, sp_off: 264, pc_off: 272, lr_off: .Some(256), ret_sub: 4, map_anon: 4096,
+            ss_disable: 4,
+        })
         LlvmTarget.X86_64Linux => .Some(CrashTargetLayout {
             sigbus: 7, sig_unblock: 1, sa_size: 152, sa_handler_off: 0, sa_flags_off: 136, sa_flags: LINUX_SA_FLAGS,
             st_size_off: 16, st_flags_off: 8, si_addr_off: 16, mc_ptr_off: .None,
@@ -190,11 +203,11 @@ priv const CRASH_DECL_GET_MODULE_FILE_NAME_W: str = base_c_decl_for("GetModuleFi
 priv fn push_crash_globals(mut out: str, target: LlvmTarget, globals: CrashGlobalsMode, tls: str) {
     let is_darwin = target_is_darwin(target)
     let nonlazy = target_uses_nonlazybind(target)
-    if !is_darwin {
+    if !is_darwin && !(target is .X86_64FreeBsd | .Aarch64FreeBsd) {
         out.push(if nonlazy { CRASH_DECL_READ_LINE_NONLAZY } else { CRASH_DECL_READ_LINE })
     }
     if !(globals is .Library) {
-        if is_darwin {
+        if is_darwin || target is .X86_64FreeBsd | .Aarch64FreeBsd {
             out.push(CRASH_DECL_MUNMAP_LINE)
             ensure_rt_decl(mut out, "@issetugid", "declare i32 @issetugid() nounwind")
         } else {
@@ -393,7 +406,7 @@ priv fn push_crash_init(mut out: str, link: str, target: LlvmTarget, layout: Cra
     // Reserve closed 0/1/2 before any early return (privileged or BLOOD_BACKTRACE=0) or file open.
     out.push("  call void @__blood_reserve_stdio_fds()\n")
     // Share the explicit opt-out path: software traps must omit addresses too.
-    if target_is_darwin(target) {
+    if target_is_darwin(target) || target is .X86_64FreeBsd | .Aarch64FreeBsd {
         out.push("  %privileged = call i32 @issetugid()\n  %secure = icmp ne i32 %privileged, 0\n")
     } else {
         out.push("  %privileged = call i64 @getauxval(i64 23)\n  %secure = icmp ne i64 %privileged, 0\n")

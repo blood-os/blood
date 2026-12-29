@@ -652,10 +652,10 @@ priv fn BlobTier.stat_ok(tier: BlobTier, st: std.sys.CStat) -> bool needs { std.
 }
 
 /// Whether this host and environment allow skipping a full byte hash via a settled `ProbeStat`.
-/// Strictly POSIX (`Linux | MacOs`, never `Windows` or `Wasm`) and bypassed whenever
+/// Strictly POSIX (`Linux | MacOs | FreeBsd`, never `Windows` or `Wasm`) and bypassed whenever
 /// `VerifyMode` is not `.Remember` or `BLOOD_VERIFY_INCREMENTAL` is enabled.
 priv fn emit_stat_shortcut_enabled() -> bool needs { std.os.Libc } {
-    (std.os.target() is .Linux | .MacOs)
+    (std.os.target() is .Linux | .MacOs | .FreeBsd)
         && (blood.drive_core.VerifyMode.from_env() is .Remember)
         && !emit_receipt_verify_enabled()
 }
@@ -693,7 +693,7 @@ priv fn emit_settled_private_stat(
     cs: std.sys.CStat,
     cutoff: (i64, i64),
 ) -> Option<blood.drive_core.ProbeStat> needs { std.os.Libc } {
-    if !(std.os.target() is .Linux | .MacOs) { return .None }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return .None }
     if !emit_host_blob_stat_ok(cs) { return .None }
     let st = blood.drive_core.ProbeStat.from_cstat(cs) ?? return .None
     if st.ino == 0 || st.ctime_sec <= 0 { return .None }
@@ -846,7 +846,7 @@ priv fn obj_receipt_check_object_fd(
     let before_ps = blood.drive_core.ProbeStat.from_cstat(st_before) ?? return .Invalid
     let after_ps = blood.drive_core.ProbeStat.from_cstat(st_after) ?? return .Invalid
     let same_full = before_ps == after_ps
-    if !same_full && (std.os.target() is .Linux | .MacOs) {
+    if !same_full && (std.os.target() is .Linux | .MacOs | .FreeBsd) {
         if tier is .Local { return .Invalid }
         if before_ps.dev != after_ps.dev || before_ps.ino != after_ps.ino
             || before_ps.size != after_ps.size || before_ps.mode != after_ps.mode
@@ -961,7 +961,7 @@ priv fn obj_receipt_fence_ok_with(
     if receipts.len() == 0u64 { return true }
     let dir: std.os.DirFd = (try emit_open_real_dir(objs_root)).ok() ?? return false
     defer std.os.DirFd.close_quiet(move dir)
-    let live_boot: Option<blood.drive_core.BootId> = if std.os.target() is .Linux | .MacOs {
+    let live_boot: Option<blood.drive_core.BootId> = if std.os.target() is .Linux | .MacOs | .FreeBsd {
         blood.drive_core.host_boot_id()
     } else {
         .None

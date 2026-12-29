@@ -195,8 +195,12 @@ priv const SIG_TBL_SIGTERM_BYTES: u64 = SIG_TBL_ACT_BYTES
 /// lock.
 priv const SIG_TBL_STDIO_NOSIGPIPE_LOCK: u64 = SIG_TBL_SIGTERM + SIG_TBL_SIGTERM_BYTES
 priv const SIG_TBL_STDIO_NOSIGPIPE_LOCK_BYTES: u64 = 8
+
+/// FreeBSD per-signal saved `sigaction` slots (6 × 32-byte `FreeBsdSigaction` image).
+priv const SIG_TBL_FB_SAVED: u64 = SIG_TBL_STDIO_NOSIGPIPE_LOCK + SIG_TBL_STDIO_NOSIGPIPE_LOCK_BYTES
+priv const SIG_TBL_FB_SAVED_BYTES: u64 = 6u64 * 32u64
 priv const SIG_TBL_BYTES: u64 =
-    SIG_TBL_STDIO_NOSIGPIPE_LOCK + SIG_TBL_STDIO_NOSIGPIPE_LOCK_BYTES
+    SIG_TBL_FB_SAVED + SIG_TBL_FB_SAVED_BYTES
 priv const SIG_TBL_WORDS: u64 = SIG_TBL_BYTES / 8u64;
 priv const SIG_TBL_ALIGN: u64 = 8u64;
 priv const SIG_TBL_LOCK: u64 = 0u64;
@@ -394,6 +398,29 @@ priv fn sig_saved_darwin_set(tbl: u64, idx: u64, act: std.os.DarwinSigaction) {
     std.rt.atomic_store_at<u64>(tbl + SIG_TBL_SAVED_HANDLER + (idx * 8u64), act.handler, std.sync.Ordering.Relaxed);
     std.rt.atomic_store_at<u32>(tbl + SIG_TBL_SAVED_MASK + (idx * 4u64), act.mask, std.sync.Ordering.Relaxed);
     std.rt.atomic_store_at<i32>(tbl + SIG_TBL_SAVED_FLAGS + (idx * 4u64), act.flags, std.sync.Ordering.Relaxed);
+}
+
+priv fn sig_saved_freebsd_get(tbl: u64, idx: u64) -> std.os.FreeBsdSigaction {
+    let base: u64 = tbl + SIG_TBL_FB_SAVED + (idx * 32u64);
+    std.os.FreeBsdSigaction {
+        handler: std.rt.atomic_load_at<u64>(base, std.sync.Ordering.Relaxed),
+        flags: std.rt.atomic_load_at<i32>(base + 8u64, std.sync.Ordering.Relaxed),
+        mask: [
+            std.rt.atomic_load_at<u32>(base + 12u64, std.sync.Ordering.Relaxed),
+            std.rt.atomic_load_at<u32>(base + 16u64, std.sync.Ordering.Relaxed),
+            std.rt.atomic_load_at<u32>(base + 20u64, std.sync.Ordering.Relaxed),
+            std.rt.atomic_load_at<u32>(base + 24u64, std.sync.Ordering.Relaxed),
+        ],
+    }
+}
+
+priv fn sig_saved_freebsd_set(tbl: u64, idx: u64, act: std.os.FreeBsdSigaction) {
+    let base: u64 = tbl + SIG_TBL_FB_SAVED + (idx * 32u64);
+    std.rt.atomic_store_at<u64>(base, act.handler, std.sync.Ordering.Relaxed);
+    std.rt.atomic_store_at<i32>(base + 8u64, act.flags, std.sync.Ordering.Relaxed);
+    for j in 0u64..4u64 {
+        std.rt.atomic_store_at<u32>(base + 12u64 + (j * 4u64), act.mask[j], std.sync.Ordering.Relaxed);
+    }
 }
 
 /// The number the host gives `s`: `SIGINT` 2, `SIGTERM` 15, `SIGHUP` 1, `SIGQUIT` 3, and
@@ -597,7 +624,16 @@ pub fn std.sys.WatchedSpawn.hold() -> std.sys.WatchedSpawn {
             }
         }
     };
-    if (std.os.target() is .MacOs || std.os.linux())
+    if std.os.target() is .FreeBsd {
+        for i in 0..WATCHED_BITS {
+            if sig_count_get(tbl, i) > 0u32
+                && sig_saved_freebsd_get(tbl, i).handler != std.os.SIG_IGN
+            {
+                sigdef = sigdef | (1u64 << (signal_number_at(i) - 1).to_u64())
+            }
+        }
+    };
+    if (std.os.target() is .MacOs || std.os.linux() || std.os.target() is .FreeBsd)
         && sigpipe_count_get(tbl) > 0u32
         && sigpipe_owned_get(tbl)
     {
@@ -636,8 +672,8 @@ pub fn std.sys.SigpipeGuard.owned(g: std.sys.SigpipeGuard) -> bool {
     g.is_owned
 }
 
-/// The machine's signal watcher: `kqueue`'s `EVFILT_SIGNAL` on Darwin, `signalfd` on Linux,
-/// and `ENOSYS` on any other host. `needs { std.sys.Process }` is the capability its
+/// The machine's signal watcher: `kqueue`'s `EVFILT_SIGNAL` on Darwin and FreeBSD, `signalfd` on Linux,
+/// and `ENOSYS` on Windows and Wasm. `needs { std.sys.Process }` is the capability its
 /// process-global signal calls carry while the granular `Cap` set has no `Signals` variant.
 /// See [[std.sys.Signals]].
 pub layer std.sys.Signals.Live: std.sys.Signals needs { std.sys.Process } {
@@ -646,6 +682,8 @@ pub layer std.sys.Signals.Live: std.sys.Signals needs { std.sys.Process } {
             provide { std.os.EpollSys, std.sys.ProcSys } { linux_open(signals)? }
         } else if std.os.target() is .MacOs {
             provide { std.os.KqueueSys, std.sys.ProcSys, std.os.Libc } { darwin_open(signals)? }
+        } else if std.os.target() is .FreeBsd {
+            provide { std.os.KqueueSys, std.sys.ProcSys, std.os.Libc } { freebsd_open(signals)? }
         } else if std.os.target() is .Windows {
             win_signals_open(signals)?
         } else {
@@ -677,6 +715,8 @@ pub layer std.sys.Signals.Live: std.sys.Signals needs { std.sys.Process } {
             provide { std.os.EpollSys } { linux_try_recv(raw)? }
         } else if std.os.target() is .MacOs {
             provide { std.os.KqueueSys } { darwin_try_recv(raw)? }
+        } else if std.os.target() is .FreeBsd {
+            provide { std.os.KqueueSys } { freebsd_try_recv(raw)? }
         } else {
             fail std.sys.io_of(std.os.ENOSYS, "")
         }
@@ -699,6 +739,8 @@ pub layer std.sys.Signals.Live: std.sys.Signals needs { std.sys.Process } {
             provide { std.os.EpollSys, std.os.Libc } { signal_linux_wait(raw, timeout_ns)? }
         } else if std.os.target() is .MacOs {
             provide { std.os.KqueueSys } { signal_darwin_wait(raw, timeout_ns)? }
+        } else if std.os.target() is .FreeBsd {
+            provide { std.os.KqueueSys } { freebsd_signal_wait(raw, timeout_ns)? }
         } else {
             fail std.sys.io_of(std.os.ENOSYS, "")
         }
@@ -720,6 +762,10 @@ pub layer std.sys.Signals.Live: std.sys.Signals needs { std.sys.Process } {
                 } else if std.os.target() is .MacOs {
                     provide { std.os.Libc, std.sys.ProcSys } {
                         darwin_close(move fd, mask)
+                    }
+                } else if std.os.target() is .FreeBsd {
+                    provide { std.os.Libc, std.sys.ProcSys } {
+                        freebsd_close(move fd, mask)
                     }
                 } else if std.os.target() is .Windows {
                     match fd {

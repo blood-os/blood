@@ -280,7 +280,7 @@ priv fn diff_window_props<WinId, Msg>(
     let min_ok = if min_changed { lw.sh.set_min_size(new_min.w, new_min.h) } else { false }
     let min_w_pt = clamp_open_dim(0.0, new_min.w).to_f32()
     let min_h_pt = clamp_open_dim(0.0, new_min.h).to_f32()
-    let on_linux = std.os.target_os() == OS_LINUX
+    let on_linux = linux_shell()
     if lw.spec.screen_share_private != spec.screen_share_private {
         let _ = lw.sh.set_screen_share_private(spec.screen_share_private)
     }
@@ -933,9 +933,9 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
                 let open_h = clamp_open_dim(sz.h, mn.h)
                 let want_vis = kind_visible(decl_spec.kind)
                 let defer_reveal = on_macos && !r.headless && want_vis
-                // Position X11 panels before the first map. Linux needs a visible
+                // Position X11 panels before the first map. The Linux shell needs a visible
                 // surface for the first present, so reveal after initial properties.
-                let position_first = std.os.target_os() == OS_LINUX && !r.headless && want_vis && kind_origin(decl_spec.kind) is .Some(_)
+                let position_first = linux_shell() && !r.headless && want_vis && kind_origin(decl_spec.kind) is .Some(_)
                 let start_hidden = !want_vis || defer_reveal || position_first
                 let mode = if r.headless {
                     decl_spec.kind.headless_mode(r.headless_scale)

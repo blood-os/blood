@@ -369,13 +369,13 @@ test "dev_select_projection and selection_patch preserve apple_objc and round-tr
         for objc in [false, true] {
             let root = std.os.temp_dir(provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp", "blood-dev-objc")?
             defer { std.sys.Fs.remove_tree(root) ?? () }
-            let tool = if std.os.target_os() <= 1u8 {
+            let tool = if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
                 let fake_ld = dx_write_named_tool(root, "ld", [1u8])?
                 dx_write_tool(root, dx_driver_stub_bytes(fake_ld, "objc"))?
             } else {
                 dx_write_tool(root, [1u8])?
             }
-            let cc = if std.os.target_os() <= 1u8 {
+            let cc = if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
                 dev_provider_cc(tool, target)?
             } else {
                 CcIdentity { version: "0", target: target.clone(), flags: [] }
@@ -466,7 +466,7 @@ test "dev_select_projection and selection_patch preserve apple_objc and round-tr
                 assert dev_hot_open(stream.clone()) is .Some
             }
 
-            if std.os.target_os() > 1u8 { continue }
+            if (std.os.target() is .Windows | .Wasm) { continue }
 
             // Edit only `leaf`: provider stays identical, so the hot patch path must still read
             // the persisted snapshot bit and stamp `apple_objc == objc` onto every settled input.
@@ -514,7 +514,7 @@ test "dev_select_projection and selection_patch preserve apple_objc and round-tr
 }
 
 test "dev_select_projection invalidates when direct-provide @objc call flips apple_objc false to true" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host, NoDevProviderProbe } {
         let env_names: Vec<str> = ["BLOOD_CPU"]
         let saved_env = dx_save_env(env_names)
@@ -1187,7 +1187,7 @@ test "dev_hot_create_with and selection_patch_open reject stale provider CcIdent
 }
 
 test "ordinary stream selection_patch_open rejects B -> A -> B clang symlink retarget" {
-    if !blood.dev_x64.supported() || std.os.target_os() > 1u8 { return }
+    if !blood.dev_x64.supported() || (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host, NoDevProviderProbe } {
         let names: Vec<str> = [
             "BLOOD_DEV_STANDALONE", "BLOOD_DEV_STRICT",
@@ -2621,7 +2621,7 @@ test "selection_project_cold reuses matching Layer-1 checked closure and recompu
         blood.drive_core.host_setenv("BLOOD_CPU", "native")
         let probe_cc = "$root/fake-native-cc"
         let probe_mark = "$root/fake-native-cc-ran"
-        if std.os.target_os() <= 1u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             std.sys.Fs.write(probe_cc, std.bytes.of_str("#!/bin/sh\ntouch \"$probe_mark\"\nexit 1\n"))?
             dx_chmod_file(probe_cc, 493u32)?
         }

@@ -130,7 +130,7 @@ priv fn child_check_emfile(path: str, want_bytes: u64) -> i32
     let .Ok(fd) = move opened else { return 2i32 }
     defer std.os.close_quiet(move fd)
     let raw: i32 = fd.borrow().raw_fd()
-    let f_dupfd_cloexec: i32 = if std.os.linux() { 1030i32 } else { 67i32 }
+    let f_dupfd_cloexec: i32 = std.os.F_DUPFD_CLOEXEC
     let spare1: i32 = -1i32
     let spare2: i32 = -1i32
     loop {

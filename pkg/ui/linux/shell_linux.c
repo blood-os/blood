@@ -23,6 +23,11 @@ UI_LINUX_DEP_LIB("xcb-randr");
 #include "../ui_shell_core.h"
 #include <sys/eventfd.h>
 
+#if defined(__FreeBSD__)
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#endif
+
 #ifndef UI_LINUX_SHELL_SEPARATE_TU
 #define UI_LINUX_SHELL_UNITY 1
 #endif
@@ -915,7 +920,62 @@ static bool linux_live_drive_ticks(bool animating, int limit, bool quit_sent, bo
     return animating || (limit > 0 && !quit_sent && !hidden && !dead);
 }
 
+static void parse_cmdline_buf(LinuxShell *s, char *buf, size_t n, size_t eff_cap) {
+    // Walk NUL-separated argv directly without a fixed argument-count cap; skip argv[0].
+    size_t i = 0u;
+    if (i < n) i += strlen(buf + i) + 1u;
+    while (i < n) {
+        const char *tok = buf + i;
+        i += strlen(tok) + 1u;
+        if (strcmp(tok, "--headless-render") == 0 && i < n) {
+            const char *arg = buf + i;
+            i += strlen(arg) + 1u;
+            if (linux_cmdline_arg_complete(buf, n, eff_cap, arg)) {
+                int wn = snprintf(s->png_buf, sizeof(s->png_buf), "%s", arg);
+                if (wn > 0 && (size_t)wn < sizeof(s->png_buf)) {
+                    s->png_path = s->png_buf;
+                }
+            }
+        } else if (strcmp(tok, "--headless-daemon") == 0) {
+            if (linux_cmdline_arg_complete(buf, n, eff_cap, tok)) {
+                s->headless_daemon = true;
+                s->custom_headless = true;
+            }
+        } else if (strcmp(tok, "--frames") == 0 && i < n) {
+            const char *arg = buf + i;
+            i += strlen(arg) + 1u;
+            if (linux_cmdline_arg_complete(buf, n, eff_cap, arg)) {
+                parse_frames_arg(arg, &s->script_len, &s->live_frame_limit);
+            }
+        }
+    }
+}
+
 static void read_cmdline(LinuxShell *s) {
+#if defined(__FreeBSD__)
+    // FreeBSD has no procfs requirement: KERN_PROC_ARGS returns this process's NUL-separated argv.
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ARGS, getpid() };
+    size_t cap = 8192u;
+    if (sysctl(mib, 4, NULL, &cap, NULL, 0) != 0 || cap == 0 || cap > SIZE_MAX / 4u) return;
+    cap += 4096u;
+    char *buf = NULL;
+    size_t n = 0u;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        char *grown = realloc(buf, cap);
+        if (!grown) { free(buf); return; }
+        buf = grown;
+        n = cap;
+        if (sysctl(mib, 4, buf, &n, NULL, 0) == 0) break;
+        if (errno != ENOMEM) { free(buf); return; }
+        n = 0u;
+        if (cap > SIZE_MAX / 2u) { free(buf); return; }
+        cap *= 2u;
+    }
+    if (n == 0 || n >= cap) { free(buf); return; }
+    buf[n] = '\0';
+    parse_cmdline_buf(s, buf, n, n + 1u);
+    free(buf);
+#else
     FILE *f = fopen("/proc/self/cmdline", "rb");
     if (!f) return;
     size_t cap = 4096u;
@@ -949,35 +1009,9 @@ static void read_cmdline(LinuxShell *s) {
     fclose(f);
     buf[n] = '\0';
     size_t eff_cap = truncated ? (n + 1u) : cap;
-    // Walk NUL-separated argv directly without a fixed argument-count cap; skip argv[0].
-    size_t i = 0u;
-    if (i < n) i += strlen(buf + i) + 1u;
-    while (i < n) {
-        const char *tok = buf + i;
-        i += strlen(tok) + 1u;
-        if (strcmp(tok, "--headless-render") == 0 && i < n) {
-            const char *arg = buf + i;
-            i += strlen(arg) + 1u;
-            if (linux_cmdline_arg_complete(buf, n, eff_cap, arg)) {
-                int wn = snprintf(s->png_buf, sizeof(s->png_buf), "%s", arg);
-                if (wn > 0 && (size_t)wn < sizeof(s->png_buf)) {
-                    s->png_path = s->png_buf;
-                }
-            }
-        } else if (strcmp(tok, "--headless-daemon") == 0) {
-            if (linux_cmdline_arg_complete(buf, n, eff_cap, tok)) {
-                s->headless_daemon = true;
-                s->custom_headless = true;
-            }
-        } else if (strcmp(tok, "--frames") == 0 && i < n) {
-            const char *arg = buf + i;
-            i += strlen(arg) + 1u;
-            if (linux_cmdline_arg_complete(buf, n, eff_cap, arg)) {
-                parse_frames_arg(arg, &s->script_len, &s->live_frame_limit);
-            }
-        }
-    }
+    parse_cmdline_buf(s, buf, n, eff_cap);
     free(buf);
+#endif
 }
 
 static void destroy_shell(LinuxShell *s, bool save_png);
@@ -994,8 +1028,8 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
 #if !UI_LINUX_HAS_WGPU
     // Report the missing renderer before a display connection can mask it.
     fputs("ui linux: built without the wgpu-native v29 renderer; rebuild with webgpu/webgpu.h "
-          "and webgpu/wgpu.h on the include path. For a custom prefix use a BLOOD_CC wrapper "
-          "(see pkg/ui/README.md).\n", stderr);
+          "and webgpu/wgpu.h (or wgpu-native/webgpu.h and wgpu-native/wgpu.h) on the include "
+          "path. For a custom prefix use a BLOOD_CC wrapper (see pkg/ui/README.md).\n", stderr);
     errno = ENOSYS;
     return 0;
 #endif
@@ -1043,10 +1077,25 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
     }
     // A window with no title still names itself: the process's own name stands in.
     if (tl == 0) {
+        size_t n = 0;
+#if defined(__FreeBSD__)
+        int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ARGS, getpid() };
+        char argbuf[1024];
+        size_t an = sizeof(argbuf);
+        if (sysctl(mib, 4, argbuf, &an, NULL, 0) == 0 && an > 0) {
+            argbuf[an < sizeof(argbuf) ? an : sizeof(argbuf) - 1] = 0;
+            const char *pn = argbuf;
+            for (const char *p = argbuf; *p; p++) if (*p == '/') pn = p + 1;
+            n = strlen(pn);
+            if (n >= sizeof(s->title)) n = sizeof(s->title) - 1;
+            if (n > 0) memcpy(s->title, pn, n);
+        }
+#else
         FILE *f = fopen("/proc/self/comm", "rb");
-        size_t n = f ? fread(s->title, 1, sizeof(s->title) - 1, f) : 0;
+        n = f ? fread(s->title, 1, sizeof(s->title) - 1, f) : 0;
         if (f) fclose(f);
         while (n > 0 && (s->title[n - 1] == '\n' || s->title[n - 1] == 0)) n--;
+#endif
         s->title[n] = 0;
     }
     read_cmdline(s);

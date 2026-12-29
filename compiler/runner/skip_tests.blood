@@ -317,7 +317,7 @@ test "c3_exit_outcome accepts Skipped only on TEST_SKIP_EXIT_CODE with a Skipped
 }
 
 test "real std.test.skip falls back to assert exit 1 in a forked child and rejects blank reasons" {
-    if std.os.target_os() >= 2 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.test.TrapChild } {
         // A forked child has a different pid from the parent test process, so it must not write
         // the parent's sentinel (this test itself still returns and passes) and instead prints

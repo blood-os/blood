@@ -301,7 +301,7 @@ pub fn same() -> bool {
 }
 
 test "admit_has_head_io_error propagates Denied as OpenFailed instead of MissingHead" {
-    if std.os.target_os() >= 2u8 || blood.drive_core.host_geteuid() == 0u32 { return }
+    if (std.os.target() is .Windows | .Wasm) || blood.drive_core.host_geteuid() == 0u32 { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let root = std.os.temp_dir("/tmp", "admit-head-eacces")?
         std.os.mkdir_all("$root/missing")?
@@ -416,7 +416,7 @@ test "admit_open_store stamps owner_label on publish and frozen open leaves owne
 }
 
 test "qv2_open_writer propagates Denied from the HEAD probe instead of treating it as missing" {
-    if std.os.target_os() >= 2u8 || blood.drive_core.host_geteuid() == 0u32 { return }
+    if (std.os.target() is .Windows | .Wasm) || blood.drive_core.host_geteuid() == 0u32 { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let root = std.os.temp_dir("/tmp", "qv2-writer-eacces")?
         std.os.mkdir_all("$root/k2")?

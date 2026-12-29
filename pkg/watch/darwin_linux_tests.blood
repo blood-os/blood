@@ -289,7 +289,7 @@ priv fn drain_overflow(mut w: Watch, id: u32) needs { std.test.Asserts } {
     assert w.take_overflow(mut reports) == 0
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 test "create, append and unlink report distinct actions on the same path" {
     provide { NativeWatch } { with_watch(5, { mut w, p =>
         assert w.attach(p) is .Some
@@ -700,7 +700,7 @@ test "MemFs refuses Linux native watches with ENOSYS" {
     }
 }
 
-@target(os: "linux")
+@target(os: "linux", os: "freebsd")
 test "inotify starts watching new directories before their next write" {
     provide { NativeWatch } { with_watch(5, { mut w, p =>
         assert w.attach(p) is .Some
@@ -713,7 +713,7 @@ test "inotify starts watching new directories before their next write" {
     })? }
 }
 
-@target(os: "linux")
+@target(os: "linux", os: "freebsd")
 test "recursive attach registers every directory and reports deep edits" {
     provide { NativeWatch } { with_watch(5, { mut w, p =>
         for group in 0..6 {

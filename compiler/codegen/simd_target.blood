@@ -971,8 +971,8 @@ pub fn simd_isa_for(target: LlvmTarget, cc_flags: [str]) -> SimdIsa {
         return simd_isa_arm(cc_flags, ArmBaseline.Apple)
     }
     match target {
-        LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64Windows | LlvmTarget.Aarch64None => simd_isa_arm(cc_flags, ArmBaseline.Generic)
-        LlvmTarget.X86_64Linux | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows | LlvmTarget.X86_64None => simd_isa_x86(cc_flags)
+        LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64Windows | LlvmTarget.Aarch64None | LlvmTarget.Aarch64FreeBsd => simd_isa_arm(cc_flags, ArmBaseline.Generic)
+        LlvmTarget.X86_64FreeBsd | LlvmTarget.X86_64Linux | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows | LlvmTarget.X86_64None => simd_isa_x86(cc_flags)
         LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => simd_isa_wasm(cc_flags)
         _ => SimdIsa.Generic,
     }
@@ -1256,7 +1256,7 @@ pub const TARGET_FEATURE_WORDS: [TargetFeatureWord; 7] = [
 /// `LlvmTarget.X86_64MacOs` returns `0u16` until a Darwin capability probe exists, because XNU
 /// enables AVX-512 lazily and the XCR0 bits 5-7 probe would cache a false negative.
 pub fn x86_cpu_has_mask_allowed(target: LlvmTarget, attrs: TargetCpuAttrs, simd_isa: SimdIsa) -> u16 {
-    if !(target is LlvmTarget.X86_64Linux || target is LlvmTarget.X86_64Windows) { return 0u16 }
+    if !(target is LlvmTarget.X86_64FreeBsd || target is LlvmTarget.X86_64Linux || target is LlvmTarget.X86_64Windows) { return 0u16 }
     if !(simd_isa is SimdIsa.X86Avx2 || simd_isa is SimdIsa.X86Avx512Bw) { return 0u16 }
     let st = eval_x86_crypto_state(
         "znver4",

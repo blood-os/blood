@@ -89,7 +89,7 @@ test "KittyTransferLimits.local_with_tmpdir normalizes, filters, and deduplicate
 }
 
 test "load_kitty_transfer File enforces bounds, symlinks, dirs, blocked prefixes, and preserves file" {
-    if std.os.target_os() >= 2u8 {
+    if std.os.target_os() >= 2u8 && std.os.target_os() != 4u8 {
         return
     }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, KittyTransferSys } {
@@ -140,7 +140,7 @@ test "load_kitty_transfer File enforces bounds, symlinks, dirs, blocked prefixes
 }
 
 test "load_kitty_transfer TempFile validates root, marker, traversal, symlinks, and unlinks safely" {
-    if std.os.target_os() >= 2u8 {
+    if std.os.target_os() >= 2u8 && std.os.target_os() != 4u8 {
         return
     }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, KittyTransferSys } {
@@ -342,7 +342,7 @@ test "load_kitty_transfer SharedMem validates names, reads with offset/size, and
         assert load_kitty_transfer(ktt_req(.SharedMem, "/..", 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
         assert load_kitty_transfer(ktt_req(.SharedMem, ktt_str_with_nul("/ab", "c"), 0u64, 0u64, 64u64), lim) is .Err(.InvalidPath)
 
-        if std.os.target_os() >= 2u8 {
+        if std.os.target_os() >= 2u8 && std.os.target_os() != 4u8 {
             assert load_kitty_transfer(ktt_req(.SharedMem, "/ok", 0u64, 0u64, 64u64), lim) is .Err(.Unsupported)
             return
         }
@@ -371,9 +371,11 @@ test "load_kitty_transfer SharedMem validates names, reads with offset/size, and
         assert whole_ok
         assert load_kitty_transfer(ktt_req(.SharedMem, name_c, 0u64, 0u64, 65_536u64), lim) is .Err(.NotFound)
 
-        // Optional leading slash: a bare shm name is accepted and opened verbatim.
+        // Optional leading slash: a bare shm name is accepted and opened verbatim (as `/name` on
+        // FreeBSD, whose `shm_open` requires the slash).
         let name_d: str = "b2kt-$pid-d"
-        assert ktt_create_shm(name_d, "noslash")
+        let raw_d: str = if std.os.freebsd() { "/$name_d" } else { name_d.clone() }
+        assert ktt_create_shm(raw_d, "noslash")
         assert ktt_ok_eq(load_kitty_transfer(ktt_req(.SharedMem, name_d, 0u64, 7u64, 65_536u64), lim), b"noslash")
         assert load_kitty_transfer(ktt_req(.SharedMem, name_d, 0u64, 7u64, 65_536u64), lim) is .Err(.NotFound)
 
@@ -415,7 +417,7 @@ test "load_kitty_transfer SharedMem validates names, reads with offset/size, and
 }
 
 test "PaneState.feed_local loads t=t before same-buffer a=p and PaneState.feed rejects t=f" {
-    if std.os.target_os() >= 2u8 {
+    if std.os.target_os() >= 2u8 && std.os.target_os() != 4u8 {
         return
     }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, KittyTransferSys } {
@@ -457,7 +459,7 @@ test "PaneState.feed_local loads t=t before same-buffer a=p and PaneState.feed r
 }
 
 test "KittyTransferSys C boundary rejects root-only, dot-segment, relative, and NUL paths" {
-    if std.os.target_os() >= 2u8 { return }
+    if std.os.target_os() >= 2u8 && std.os.target_os() != 4u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, KittyTransferSys } {
         let rel = b"tty-graphics-protocol-missing.rgba"
         let nul_path = ktt_str_with_nul("/tmp/a", "b")

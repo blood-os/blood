@@ -10,7 +10,7 @@ pub extern service TelEnv {
 }
 
 priv extern service TelPosixCwd {
-    @target(os: "linux", os: "macos") fn chdir(dir: str) -> i32 fails { std.os.Errno } = "chdir"
+    @target(os: "linux", os: "macos", os: "freebsd") fn chdir(dir: str) -> i32 fails { std.os.Errno } = "chdir"
 }
 
 priv fn tel_set(name: str, value: str) {

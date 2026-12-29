@@ -5,7 +5,7 @@ namespace std.rt;
 /// `os_sync_wait_on_address_with_timeout` (libSystem, macOS 14.4+ / iOS 17.4+ / tvOS 17.4+ /
 /// visionOS 1.1+ / watchOS 10.4+), and POSIX `nanosleep` for the bounded backoff used when a
 /// native timed wait is absent or fails persistently.
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv shareable extern service WaitSys {
     @target(os: "linux") fn futex_wait(
         nr: i64,
@@ -24,7 +24,8 @@ priv shareable extern service WaitSys {
         clockid: u32,
         timeout_ns: u64,
     ) -> i32 = "os_sync_wait_on_address_with_timeout"
-    @target(os: "linux", os: "macos") fn nanosleep(mut req: std.os.Timespec, mut rem: std.os.Timespec) -> i32 = "nanosleep";
+    @target(os: "freebsd") fn umtx_wait_uint_private(obj: u64, op: i32, val: u64, uaddr: u64, mut uaddr2: std.os.Timespec) -> i32 fails { std.os.Errno } = "_umtx_op";
+    @target(os: "linux", os: "macos", os: "freebsd") fn nanosleep(mut req: std.os.Timespec, mut rem: std.os.Timespec) -> i32 = "nanosleep";
 }
 
 /// Timed futex / Darwin `os_sync_wait_on_address_with_timeout` constants.
@@ -44,6 +45,14 @@ priv const LINUX_EAGAIN: i32 = 11i32;
 priv const LINUX_ETIMEDOUT: i32 = 110i32;
 priv const DARWIN_EINTR: i32 = 4i32;
 priv const DARWIN_ETIMEDOUT: i32 = 60i32;
+priv const FREEBSD_EINTR: i32 = 4i32;
+priv const FREEBSD_EAGAIN: i32 = 35i32;
+priv const FREEBSD_ETIMEDOUT: i32 = 60i32;
+/// FreeBSD `<sys/umtx.h>`: `UMTX_OP_WAIT_UINT_PRIVATE` (process-private `u_int32_t` wait).
+priv const FREEBSD_UMTX_OP_WAIT_UINT_PRIVATE: i32 = 15i32;
+/// `sizeof(struct timespec)` passed as `_umtx_op`'s `uaddr` (integer) to select a plain relative
+/// `struct timespec` timeout at `uaddr2` (FreeBSD `_umtx_op(2)` timeout convention).
+priv const FREEBSD_TIMESPEC_SIZE: u64 = 16u64;
 priv const WIN_ERROR_TIMEOUT: u32 = 1460u32;
 
 /// Bounded exponential backoff bounds (nanoseconds) when native timed wait is unavailable or
@@ -58,7 +67,7 @@ priv const WAIT_STALLED_RETRY_LIMIT: u32 = 64u32;
 /// Normalized outcome of one native timed wait call.
 @derive(std.Eq, Copy)
 pub enum WaitOutcome {
-    /// Kernel reported a wake (or value mismatch before sleeping on Darwin/Windows).
+    /// Kernel reported a wake (or value mismatch before sleeping on Darwin/Windows/FreeBSD).
     Woken,
     /// Transient signal interruption (`EINTR`) or word changed before sleeping (`EAGAIN`).
     Retry,
@@ -157,6 +166,25 @@ pub fn classify_darwin_os_sync_wait(rc: i32, err: i32) -> WaitOutcome {
         .Timeout
     } else {
         .Unsupported
+    }
+}
+
+/// Classifies FreeBSD `_umtx_op(UMTX_OP_WAIT_UINT_PRIVATE, ...)` return `rc` and `errno`.
+/// FreeBSD returns `0` both when woken and when `*obj != val` before sleeping, `-1` with `ETIMEDOUT`
+/// when the slice expires, and `-1` with `EINTR`/`EAGAIN` on transient interruption.
+pub fn classify_freebsd_umtx_wait(rc: i32, err: i32) -> WaitOutcome {
+    if rc == 0 {
+        WaitOutcome.Woken
+    } else if rc == -1 {
+        if err == FREEBSD_EINTR || err == FREEBSD_EAGAIN {
+            WaitOutcome.Retry
+        } else if err == FREEBSD_ETIMEDOUT {
+            WaitOutcome.Timeout
+        } else {
+            WaitOutcome.Unsupported
+        }
+    } else {
+        WaitOutcome.Unsupported
     }
 }
 
@@ -407,6 +435,24 @@ priv fn native_wait_once(addr: u64, expected: u32, chunk_ns: u64) -> WaitOutcome
         };
         let err: i32 = if rc == -1i64 { rt_posix_errno(0i32) } else { 0i32 };
         classify_linux_futex_wait(rc, err)
+    } else if std.os.target_os() == 4u8 {
+        let ts: std.os.Timespec = std.os.Timespec {
+            sec: (chunk_ns / 1_000_000_000u64).to_i64(),
+            nsec: (chunk_ns % 1_000_000_000u64).to_i64(),
+        }
+        // FreeBSD `_umtx_op` arg4 is timeout size as an integer (`16` for `struct timespec`),
+        // arg5 is the `timespec` address; expected `u_int` value goes in arg3 (`val`).
+        let res: Result<i32, std.os.Errno> = try {
+            Result.Ok(provide { WaitSys } {
+                WaitSys.umtx_wait_uint_private(addr, FREEBSD_UMTX_OP_WAIT_UINT_PRIVATE, expected.to_u64(), FREEBSD_TIMESPEC_SIZE, mut ts)?
+            })
+        } catch {
+            std.os.Errno { code } => Result.Err(std.os.Errno { code }),
+        }
+        match res {
+            Result.Ok(rc) => classify_freebsd_umtx_wait(rc, 0),
+            Result.Err(e) => classify_freebsd_umtx_wait(-1, e.code),
+        }
     } else if std.os.target_os() == 1u8 {
         let rc = provide { WaitSys } {
             WaitSys.os_sync_wait_timeout(
@@ -461,7 +507,8 @@ priv fn park_u32_timeout_since(addr: u64, expected: u32, timeout_ns: u64, min_la
 }
 
 /// Parks the calling thread while `*addr == expected` for up to `timeout_ns` nanoseconds with
-/// zero file descriptors (`WaitOnAddress` on Windows, `SYS_futex` on Linux, and
+/// zero file descriptors (`WaitOnAddress` on Windows, `SYS_futex` on Linux,
+/// `_umtx_op(UMTX_OP_WAIT_UINT_PRIVATE)` on FreeBSD, and
 /// `os_sync_wait_on_address_with_timeout` on Darwin, clamped to [[DARWIN_WAIT_MAX_NS]] per call).
 /// Persistent OS errors or an unrecognized Linux architecture drop into
 /// bounded exponential backoff sleeps (`100 us`..`10 ms`) instead of tight-looping. When the

@@ -229,6 +229,10 @@ priv const ROOT_LINUX_PIDFD_STATE: u64 = 260
 pub const ROOT_HOT_TBL_BASE: u64 = 264u64;
 pub const ROOT_HOT_TBL_BUMP: u64 = 272u64;
 pub const ROOT_HOT_TBL_FREE: u64 = 280u64;
+/// FreeBSD descriptor-owned byte-range lock table (`u64`, `0` until first use, `std/os/range_lock.blood`),
+/// placed in the first 8-byte slot of the reserved gap at `240..256` (offset `240` must match
+/// `slab_tests.blood`'s root coverage check).
+pub const ROOT_RANGE_LOCKS: u64 = 240u64;
 /// Monotonic, non-recycling counter of the last `std.hot` thread-lifetime ID minted
 /// (`std/hot/rt.blood`). Advanced only by checked CAS up to `HOT_TID_MAX` (`u64::MAX - 1`),
 /// never via wrapping `fetch_add`, and shared across `--export-rt` hosts and `--dylib`s.
@@ -779,7 +783,7 @@ pub const DET_TLS_TASK_GEN: u64 = 24u64;
 /// Address of the worker's `u32` turn word.
 pub const DET_TLS_TURN_ADDR: u64 = 32u64;
 
-@target(os = "linux", os = "macos", os = "windows")
+@target(os: "linux", os: "macos", os: "freebsd", os: "windows")
 priv shareable extern service DetHookCall { @indirect fn call(fp: u64, op: u64, rt: u64, a0: u64, a1: u64, a2: u64) -> u64; }
 
 /// This thread's [[DetTlsSlot]] address, or `0` when it is not a deterministic worker or under
@@ -903,7 +907,7 @@ priv const ONCE_COMMIT_TRAP_BIT: u64 = 0x100u64;
 @cold
 @overflow(wrap)
 pub fn rt_once_map_record(out_a: u64, off: u64, bytes: u64, rw: bool) -> u64 {
-    let addr: u64 = if std.os.target_os() < 2u8 {
+    let addr: u64 = if std.os.target() is .Linux | .MacOs | .FreeBsd {
         let prot: i32 = if rw { std.rt.PROT_READ | std.rt.PROT_WRITE } else { std.rt.PROT_NONE };
         provide { std.rt.RtSys } {
             std.rt.RtSys.mmap(
@@ -1008,7 +1012,7 @@ pub fn rt_once_commit_u32(
             if u_addr != 0u64 && u_addr != std.rt.MAP_FAILED && u_len != 0u64 {
                 rt_store_u64(out_a, off, 0u64);
                 rt_store_u64(out_a, off + 8u64, 0u64);
-                if std.os.target_os() < 2u8 {
+                if std.os.target() is .Linux | .MacOs | .FreeBsd {
                     let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(u_addr, u_len) };
                 } else if std.os.target_os() == 2u8 {
                     let wp: Option<std.rt.WinPtr> = Option.Some(std.rt.WinPtr { addr: u_addr });

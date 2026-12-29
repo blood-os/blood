@@ -480,7 +480,7 @@ fn non_posix_exit() -> u8 { 0u8 }
 @c_fn("app_rooted_hook")
 pub fn rooted_hook() { let _ = hook_leaf() }
 pub fn main() -> u8 {
-    if std.os.target_os() >= 2u8 { return non_posix_exit() }
+    if (std.os.target() is .Windows | .Wasm) { return non_posix_exit() }
     if false { rooted_hook() }
     0u8
 }

@@ -197,7 +197,7 @@ test "drive test_runner: test_jobs_from_env tracks query_jobs default and BLOOD_
 }
 
 /// POSIX `setenv`/`unsetenv` and Windows `_putenv_s` helpers used by host-env runner tests below.
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 pub extern service TestEnv {
     fn setenv(name: str, value: str, overwrite: i32) -> i32 = "setenv";
     fn unsetenv(name: str) -> i32 = "unsetenv";
@@ -209,7 +209,7 @@ pub extern service TestEnvWin {
 }
 
 priv extern service TrPosixCwd {
-    @target(os: "linux", os: "macos") fn chdir(dir: str) -> i32 fails { std.os.Errno } = "chdir"
+    @target(os: "linux", os: "macos", os: "freebsd") fn chdir(dir: str) -> i32 fails { std.os.Errno } = "chdir"
 }
 
 pub fn tr_env_set(name: str, value: str) {

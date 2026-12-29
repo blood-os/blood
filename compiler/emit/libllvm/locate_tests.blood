@@ -1,7 +1,7 @@
 namespace blood.emit
 
 priv extern service LocateTestFifoSys {
-    @target(os: "linux", os: "macos") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo"
+    @target(os: "linux", os: "macos", os: "freebsd") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo"
 }
 
 test "libllvm_stat_file and libllvm_probe_file skip writerless POSIX FIFOs without blocking" {

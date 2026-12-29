@@ -2,6 +2,11 @@
 // window creation, EWMH atoms & state messages, event pumping, and RandR display metrics.
 #include "shell_linux.h"
 
+#if defined(__FreeBSD__)
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#endif
+
 #if UI_LINUX_HAS_SHELL
 #ifndef UI_LINUX_SHELL_UNITY
 UI_LINUX_DEP_LIB("xcb");
@@ -409,9 +414,15 @@ static void x11_set_identity(LinuxShell *s) {
     }
     char exe_path[PATH_MAX];
     const char *inst = "blood";
+#if defined(__FreeBSD__)
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1 };
+    size_t n_sz = sizeof(exe_path);
+    ssize_t n = sysctl(mib, 4, exe_path, &n_sz, NULL, 0) == 0 && n_sz > 0 ? (ssize_t)n_sz : -1;
+#else
     ssize_t n = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1u);
+#endif
     if (n > 0) {
-        exe_path[n] = '\0';
+        if ((size_t)n < sizeof(exe_path)) exe_path[n] = '\0';
         const char *slash = strrchr(exe_path, '/');
         const char *base = slash ? slash + 1 : exe_path;
         if (base[0] != '\0') inst = base;

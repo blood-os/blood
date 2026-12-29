@@ -59,8 +59,10 @@ pub fn std.rt.monotonic_ns() -> u64 {
 
 priv const CLOCK_PROCESS_CPUTIME_LINUX: i32 = 2
 priv const CLOCK_PROCESS_CPUTIME_DARWIN: i32 = 12
+priv const CLOCK_PROCESS_CPUTIME_FREEBSD: i32 = 15
 priv const CLOCK_THREAD_CPUTIME_LINUX: i32 = 3
 priv const CLOCK_THREAD_CPUTIME_DARWIN: i32 = 16
+priv const CLOCK_THREAD_CPUTIME_FREEBSD: i32 = 14
 
 /// Reads a POSIX CPU-time `clock` via `clock_gettime`, saturating at `u64.MAX` and returning
 /// `.None` when the call fails or yields a negative `Timespec`.
@@ -83,6 +85,8 @@ pub fn std.rt.proc_cpu_ns() -> u64 {
     if std.os.target_os() == 2 || std.os.target_os() == 3 { return 0 }
     let clock = if std.os.linux() {
         CLOCK_PROCESS_CPUTIME_LINUX
+    } else if std.os.target() is .FreeBsd {
+        CLOCK_PROCESS_CPUTIME_FREEBSD
     } else {
         CLOCK_PROCESS_CPUTIME_DARWIN
     }
@@ -90,13 +94,14 @@ pub fn std.rt.proc_cpu_ns() -> u64 {
 }
 
 /// Cumulative user + system CPU time (ns) of the calling thread via `CLOCK_THREAD_CPUTIME_ID`
-/// (`clock_gettime` on Linux, `clock_gettime_nsec_np` on macOS), or `.None` on unsupported targets
-/// (Windows, Wasm, unknown) or when the clock cannot be read. Never falls back to `monotonic_ns`
-/// and performs no heap allocations.
+/// (`clock_gettime` on Linux and FreeBSD, `clock_gettime_nsec_np` on macOS), or `.None` on unsupported
+/// targets (Windows, Wasm, unknown) or when the clock cannot be read. Never falls back to
+/// `monotonic_ns` and performs no heap allocations.
 @overflow(trap)
 pub fn std.rt.thread_cpu_ns() -> Option<u64> {
     match std.os.target_os() {
         0u8 => rt_cputime_ns(CLOCK_THREAD_CPUTIME_LINUX)
+        4u8 => rt_cputime_ns(CLOCK_THREAD_CPUTIME_FREEBSD)
         1u8 => {
             let ns = provide { std.rt.RtSys } { std.rt.RtSys.clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_DARWIN) }
             if ns == 0 { .None } else { .Some(ns) }
@@ -129,7 +134,11 @@ pub const std.rt.MAP_FIXED: i32 = 0x10;
 
 /// `MAP_NORESERVE`: reserve address space without swap backing (Linux `0x4000`, Darwin `0x0040`),
 /// so a large no-access reservation costs no commitment.
-pub const std.rt.MAP_NORESERVE: i32 = if std.os.linux() { 0x4000 } else { 0x0040 };
+pub const std.rt.MAP_NORESERVE: i32 = match std.os.target() {
+    .Linux => 0x4000
+    .FreeBsd => 0 // 0x0040 is reserved, not MAP_NORESERVE.
+    .MacOs | .Windows | .Wasm => 0x0040
+}
 
 /// What `mmap` answers when the host refuses: every address bit set, C's `(void *) -1`.
 pub const std.rt.MAP_FAILED: u64 = 0xFFFFFFFFFFFFFFFF;

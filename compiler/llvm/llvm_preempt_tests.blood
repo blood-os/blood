@@ -69,7 +69,7 @@ test "preempt_llvm: hoisted safepoint passes clang -x ir -O2 -c on 512B TLS and 
         let cc: str = ir_judge_cc()
         if cc.len() > 0u64 {
             ir_judge(cc, "preempt_512", ir_512)?
-            if std.os.target_os() < 2u8 {
+            if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
                 let tls_c: str = rc.sym[1u64..rc.sym.len()]
                 let c_src: str = "#include <stdint.h>\n#include <string.h>\n"
                 c_src.push("_Thread_local _Alignas(16) uint8_t ${tls_c}[512];\n")

@@ -182,18 +182,19 @@ test "a listed block is one of its slab's own, and an address off the slab reads
     slab_chunk_drop(at, 1u64)
 }
 
-/// The advice [[slab_release]] gives the host: Linux's `MADV_DONTNEED` zeroes and reclaims a
-/// slab's pages at once, while Darwin's `4` is a lazy no-op that leaves them counted in the
-/// process's resident size until the kernel wants them, so Darwin takes `MADV_FREE_REUSABLE`.
-test "a release asks Linux for MADV_DONTNEED (4) and Darwin for MADV_FREE_REUSABLE (7)" {
-    if std.os.linux() { assert SLAB_MADV_RELEASE == 4 } else { assert SLAB_MADV_RELEASE == 7 }
+/// The advice [[slab_release]] gives the host: Linux's `MADV_DONTNEED` zeroes and reclaims a slab's
+/// pages at once, FreeBSD's `4` only deactivates them (still dirty) so FreeBSD takes `MADV_FREE`,
+/// and Darwin's `4` is a lazy no-op that leaves them counted in the process's resident size until
+/// the kernel wants them, so Darwin takes `MADV_FREE_REUSABLE`.
+test "a release asks Linux for MADV_DONTNEED (4), FreeBSD for MADV_FREE (5) and Darwin for MADV_FREE_REUSABLE (7)" {
+    if std.os.target() is .Linux { assert SLAB_MADV_RELEASE == 4 } else if std.os.target() is .FreeBsd { assert SLAB_MADV_RELEASE == 5 } else { assert SLAB_MADV_RELEASE == 7 }
 }
 
 /// A chunk every slab of which came back gives its whole 1 MiB back to the host, mapping and all: a
 /// run of threads (a fresh one per `par_map` wave) would otherwise leave one 1 MiB VMA per wave
 /// mapped for good. It stays a slab chunk until its last slab is back.
 test "a chunk every slab of which came back gives its mapping back" {
-    if std.os.linux() { assert SLAB_MADV_RELEASE == 4 } else { assert SLAB_MADV_RELEASE == 7 }
+    if std.os.target() is .Linux { assert SLAB_MADV_RELEASE == 4 } else if std.os.target() is .FreeBsd { assert SLAB_MADV_RELEASE == 5 } else { assert SLAB_MADV_RELEASE == 7 }
     let at = slab_chunk_new()
     assert at != 0u64
     slab_chunk_drop(at, SLAB_CHUNK_SLABS - 1u64)
@@ -612,7 +613,7 @@ test "RtRoot slots are aligned, in bounds, and pairwise disjoint" {
         (ROOT_CSTR_CUR, 8), (ROOT_CSTR_SHIFT, 8), (ROOT_RUN_SIG_PENDING, 4),
         (ROOT_LIBLLVM_STATE_LO, 4),
         (ROOT_HOT_TBL_STATE, 4), (ROOT_LINUX_PIDFD_STATE, 4), (ROOT_HOT_TBL_BASE, 8),
-        (ROOT_HOT_TBL_BUMP, 8), (ROOT_HOT_TBL_FREE, 8), (ROOT_HOT_TID_NEXT, 8),
+        (ROOT_HOT_TBL_BUMP, 8), (ROOT_HOT_TBL_FREE, 8), (ROOT_HOT_TID_NEXT, 8), (ROOT_RANGE_LOCKS, 8),
         (ROOT_HOT_DLADDR_FP, 8), (ROOT_WIN_NT_QUERY_INFO_FILE, 8), (ROOT_WIN_NT_SET_INFO_FILE, 8),
         (ROOT_SLAB_LO, 8), (ROOT_SLAB_HI, 8), (ROOT_SLAB_LIVE, 8), (ROOT_PROF_ALLOCS, 8),
         (ROOT_PROF_BYTES, 8), (ROOT_PROF_COPIES, 8), (ROOT_PROF_INFLIGHT, 8),
@@ -625,7 +626,7 @@ test "RtRoot slots are aligned, in bounds, and pairwise disjoint" {
         (ROOT_WIN_NT_STATUS_FN, 8), (ROOT_TERM_STATE, 8), (ROOT_WIN_FLS_IDX, 8),
         (ROOT_SLAB_L1, SLAB_L1_WORDS * 8),
     ]
-    assert slots.len() == 76
+    assert slots.len() == 77
     let total = std.mem.size_of<RtRoot>()
     let covered: u64 = 0
     for i in 0..slots.len() {
@@ -641,7 +642,7 @@ test "RtRoot slots are aligned, in bounds, and pairwise disjoint" {
             assert off + len <= other_off || other_off + other_len <= off
         }
     }
-    assert covered + 24 == total
+    assert covered + 16 == total
 }
 
 test "RtTls is 512 bytes aligned 16 with distinct 8-byte-aligned slots and reserved tail" {
@@ -1063,7 +1064,7 @@ test "box_free_16_batch frees over 64 blocks plus null sentinels and preserves d
 }
 
 test "slab_take_refill clears SLAB_CUR before slab_next can trap" {
-    if std.os.target_os() >= 2 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     let cap: u64 = 4096
     let scratch = provide { RtSys } {
         RtSys.mmap(0, cap, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0)
@@ -1104,7 +1105,7 @@ test "slab_take_refill clears SLAB_CUR before slab_next can trap" {
 }
 
 test "slab_abandon_all clears kept list and owned count before scrub check traps" {
-    if std.os.target_os() >= 2 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     let cap: u64 = 4096
     let scratch = provide { RtSys } {
         RtSys.mmap(0, cap, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0)

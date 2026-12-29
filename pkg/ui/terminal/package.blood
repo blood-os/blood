@@ -34,5 +34,10 @@ Package {
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
             libs: ["rt", "pthread"]
         }
+        freebsd: Link {
+            c_sources: ["kitty_transfer.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: ["pthread"]
+        }
     }
 }

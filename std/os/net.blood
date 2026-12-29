@@ -10,24 +10,25 @@
 namespace std.os;
 
 priv fn sockaddr_in_of(os: std.os.Os, port: u16, addr: u32) -> std.os.SockAddrIn {
-    let darwin: bool = os is .MacOs
+    let bsd: bool = os is .MacOs | .FreeBsd
     std.os.SockAddrIn {
-        len: if darwin { 16 } else { 2 },
-        family: if darwin { 2 } else { 0 },
+        len: if bsd { 16 } else { 2 },
+        family: if bsd { 2 } else { 0 },
         port,
         addr,
         zero: [0; 120],
     }
 }
 
-/// `struct sockaddr_in` for target OS `os` (`0` Linux, `1` macOS, `2` Windows) with IPv4 `addr`
-/// and `port` already in network byte order. Only Darwin carries a 1-byte `sin_len = 16` + 1-byte
+/// `struct sockaddr_in` for target OS `os` (`0` Linux, `1` macOS, `2` Windows, `4` FreeBSD) with IPv4 `addr`
+/// and `port` already in network byte order. Darwin and FreeBSD carry a 1-byte `sin_len = 16` + 1-byte
 /// `sin_family = 2`; Linux and Windows use a 2-byte little-endian `sin_family = 2` (`(2, 0)`).
 pub fn std.os.sockaddr_in_for(os: u8, port: u16, addr: u32) -> std.os.SockAddrIn {
     let target: std.os.Os = match os {
         0u8 => std.os.Os.Linux,
         1u8 => std.os.Os.MacOs,
         2u8 => std.os.Os.Windows,
+        4u8 => std.os.Os.FreeBsd,
         _ => std.os.Os.Wasm,
     }
     sockaddr_in_of(target, port, addr)
@@ -43,16 +44,17 @@ priv fn os_from_code(os: u8) -> std.os.Os {
         0u8 => std.os.Os.Linux,
         1u8 => std.os.Os.MacOs,
         2u8 => std.os.Os.Windows,
+        4u8 => std.os.Os.FreeBsd,
         _ => std.os.Os.Wasm,
     }
 }
 
 priv fn sockaddr_in6_of(os: std.os.Os, port: u16, addr: [u8; 16], scope_id: u32) -> std.os.SockAddrIn {
-    let darwin: bool = os is .MacOs
+    let bsd: bool = os is .MacOs | .FreeBsd
     let af: i32 = net_consts_for_os(os).af_inet6
     let sa: std.os.SockAddrIn = std.os.SockAddrIn {
-        len: if darwin { std.sys.SOCKADDR_IN6_LEN.to_u8() } else { (af & 0xff).to_u8() },
-        family: if darwin { (af & 0xff).to_u8() } else { ((af >> 8) & 0xff).to_u8() },
+        len: if bsd { std.sys.SOCKADDR_IN6_LEN.to_u8() } else { (af & 0xff).to_u8() },
+        family: if bsd { (af & 0xff).to_u8() } else { ((af >> 8) & 0xff).to_u8() },
         port,
         addr: 0u32,
         zero: [0u8; 120],
@@ -65,10 +67,10 @@ priv fn sockaddr_in6_of(os: std.os.Os, port: u16, addr: [u8; 16], scope_id: u32)
 }
 
 /// `struct sockaddr_in6` packed into the 128-byte [[std.os.SockAddrIn]] storage for target OS
-/// `os` (`0` Linux, `1` macOS, `2` Windows). `port` and `addr` (16 bytes) are in network byte
+/// `os` (`0` Linux, `1` macOS, `2` Windows, `4` FreeBSD). `port` and `addr` (16 bytes) are in network byte
 /// order; `scope_id` is in host byte order (little-endian on all supported targets); `sin6_flowinfo`
-/// is `0`. Darwin stores `sin6_len = 28` and 1-byte `sin6_family = 30`; Linux and Windows store a
-/// 2-byte little-endian `sin6_family` (`10` and `23`).
+/// is `0`. Darwin stores `sin6_len = 28` and `sin6_family = 30`, FreeBSD stores `28` and `28`;
+/// Linux and Windows store a 2-byte little-endian `sin6_family` (`10` and `23`).
 pub fn std.os.sockaddr_in6_for(os: u8, port: u16, addr: [u8; 16], scope_id: u32) -> std.os.SockAddrIn {
     sockaddr_in6_of(os_from_code(os), port, addr, scope_id)
 }
@@ -80,7 +82,7 @@ pub fn std.os.sockaddr_in6(port: u16, addr: [u8; 16], scope_id: u32) -> std.os.S
 }
 
 priv fn sockaddr_family_of(os: std.os.Os, peer: std.os.SockAddrIn) -> i32 {
-    if os is .MacOs {
+    if os is .MacOs | .FreeBsd {
         peer.family.to_i32()
     } else {
         (peer.len.to_u32() | (peer.family.to_u32() << 8u32)).to_i32()
@@ -192,7 +194,7 @@ priv struct NetConsts {
 priv fn net_consts_for_os(os: std.os.Os) -> NetConsts {
     let linux: bool = os is .Linux
     NetConsts {
-        af_inet6: match os { .Windows => 23, .Linux => 10, .MacOs | .Wasm => 30 },
+        af_inet6: match os { .Windows => 23, .Linux => 10, .FreeBsd => 28, .MacOs | .Wasm => 30 },
         sol_socket: if linux { 1 } else { 65535 },
         so_reuseaddr: if linux { 2 } else { 4 },
         so_broadcast: if linux { 6 } else { 32 },
@@ -211,45 +213,48 @@ pub const std.os.AF_INET6: i32 = net_consts_for_os(std.os.target()).af_inet6;
 pub const std.os.SOCK_STREAM: i32 = 1;
 pub const std.os.SOCK_DGRAM: i32 = 2;
 /// Asked of `socket` itself so a fork or exec between the call and a `fcntl` cannot leak the socket.
-/// Only Linux has the flag; XNU knows no `SOCK_CLOEXEC` and refuses any type with an unknown bit
-/// set (`EPROTOTYPE`), so Darwin passes `0` here and `std.os.socket_of` marks the descriptor itself.
-pub const std.os.SOCK_CLOEXEC: i32 = if std.os.linux() { 524288 } else { 0 };
-/// Asked of Linux `accept4` when a server wants a non-blocking peer socket atomically (`0` on Darwin/Windows).
-pub const std.os.SOCK_NONBLOCK: i32 = if std.os.linux() { 2048 } else { 0 };
+/// Linux (`0x80000`) and FreeBSD (`0x10000000`) have the flag; XNU knows no `SOCK_CLOEXEC` and refuses
+/// any type with an unknown bit set (`EPROTOTYPE`), so Darwin passes `0` here and `std.os.socket_of`
+/// marks the descriptor itself.
+pub const std.os.SOCK_CLOEXEC: i32 = match std.os.target() { .Linux => 524288, .FreeBsd => 268435456, .MacOs | .Windows | .Wasm => 0 };
+/// Asked of `accept4`/`socket` when a server wants a non-blocking socket atomically (`0` on Darwin/Windows).
+pub const std.os.SOCK_NONBLOCK: i32 = match std.os.target() { .Linux => 2048, .FreeBsd => 536870912, .MacOs | .Windows | .Wasm => 0 };
 pub const std.os.SOL_SOCKET: i32 = net_consts_for_os(std.os.target()).sol_socket;
 pub const std.os.SO_REUSEADDR: i32 = net_consts_for_os(std.os.target()).so_reuseaddr;
 /// `SOL_SOCKET` option permitting datagrams to broadcast addresses (`6` Linux, `0x0020` Darwin and Windows).
 pub const std.os.SO_BROADCAST: i32 = net_consts_for_os(std.os.target()).so_broadcast;
 /// Windows only (`((int)(~SO_REUSEADDR))` = `-5`): prevents active port hijacking on listeners.
 pub const std.os.SO_EXCLUSIVEADDRUSE: i32 = -5;
-pub const std.os.SO_REUSEPORT: i32 = match std.os.target() { .Linux => 15, .MacOs => 512, .Windows | .Wasm => 0 };
+pub const std.os.SO_REUSEPORT: i32 = match std.os.target() { .Linux => 15, .MacOs | .FreeBsd => 512, .Windows | .Wasm => 0 };
+/// FreeBSD `SO_REUSEPORT_LB` (`0x10000`): spreads connections across the listeners sharing a port.
+priv const FREEBSD_SO_REUSEPORT_LB: i32 = 65536
 /// The `errno` (or Winsock error on Windows) a failed non-blocking `connect` left for `SO_ERROR`.
 pub const std.os.SO_ERROR: i32 = net_consts_for_os(std.os.target()).so_error;
-/// Darwin only: suppresses `SIGPIPE` per socket; Linux passes `std.os.MSG_NOSIGNAL` on `send`.
-pub const std.os.SO_NOSIGPIPE: i32 = 4130;
+/// Suppresses `SIGPIPE` per socket (`0x1022` on Darwin, `0x800` on FreeBSD, `0` elsewhere).
+pub const std.os.SO_NOSIGPIPE: i32 = match std.os.target() { .MacOs => 4130, .FreeBsd => 2048, .Linux | .Windows | .Wasm => 0 };
 /// Linux `SOL_SOCKET` option setting the netfilter/routing packet mark (`36`); `0` elsewhere.
 pub const std.os.SO_MARK: i32 = if std.os.linux() { 36 } else { 0 };
-/// Linux `send(2)` flag that suppresses `SIGPIPE` per call (`0x4000`); `0` on Darwin and Windows.
-pub const std.os.MSG_NOSIGNAL: i32 = if std.os.linux() { 16384 } else { 0 };
+/// `send(2)` flag that suppresses `SIGPIPE` per call (`0x4000` on Linux, `0x20000` on FreeBSD); `0` on Darwin and Windows.
+pub const std.os.MSG_NOSIGNAL: i32 = match std.os.target() { .Linux => 16384, .FreeBsd => 131072, .MacOs | .Windows | .Wasm => 0 };
 /// Linux `send(2)` flag hinting that more data follows immediately so TCP delays pushing a
 /// partial segment (`0x8000`); `0` on Darwin and Windows.
 pub const std.os.MSG_MORE: i32 = if std.os.linux() { 32768 } else { 0 };
 /// Per-call non-blocking flag (`MSG_DONTWAIT`): `0x40` on Linux, `0x80` on Darwin, `0` elsewhere.
-priv const std.NET_MSG_DONTWAIT: i32 = match std.os.target() { .Linux => 64i32, .MacOs => 128i32, .Windows | .Wasm => 0i32 };
+priv const std.NET_MSG_DONTWAIT: i32 = match std.os.target() { .Linux => 64i32, .MacOs | .FreeBsd => 128i32, .Windows | .Wasm => 0i32 };
 /// Darwin's `KERNEL_PRIVATE` `MSG_NBIO` bit; its `send` ignores `MSG_DONTWAIT` and heeds only this flag.
 priv const std.NET_DARWIN_MSG_NBIO: i32 = 0x20000
 /// [[std.NET_MSG_DONTWAIT]] for a send (adds [[std.NET_DARWIN_MSG_NBIO]] on Darwin).
 priv const std.NET_SEND_DONTWAIT: i32 = if std.os.target() is .MacOs { std.NET_MSG_DONTWAIT | std.NET_DARWIN_MSG_NBIO } else { std.NET_MSG_DONTWAIT }
 /// `SO_RCVTIMEO` (`20` Linux, `0x1006` Darwin/Windows, `0` WASM).
-priv const std.NET_SO_RCVTIMEO: i32 = match std.os.target() { .Linux => 20i32, .MacOs | .Windows => 4102i32, .Wasm => 0i32 };
+priv const std.NET_SO_RCVTIMEO: i32 = match std.os.target() { .Linux => 20i32, .MacOs | .FreeBsd | .Windows => 4102i32, .Wasm => 0i32 };
 /// `SO_SNDTIMEO` (`21` Linux, `0x1005` Darwin/Windows, `0` WASM).
-priv const std.NET_SO_SNDTIMEO: i32 = match std.os.target() { .Linux => 21i32, .MacOs | .Windows => 4101i32, .Wasm => 0i32 };
+priv const std.NET_SO_SNDTIMEO: i32 = match std.os.target() { .Linux => 21i32, .MacOs | .FreeBsd | .Windows => 4101i32, .Wasm => 0i32 };
 /// `SO_ACCEPTCONN` (`30` Linux, `0x0002` Windows, `0` Darwin/WASM).
-priv const std.NET_SO_ACCEPTCONN: i32 = match std.os.target() { .Linux => 30i32, .Windows => 2i32, .MacOs | .Wasm => 0i32 };
+priv const std.NET_SO_ACCEPTCONN: i32 = match std.os.target() { .Linux => 30i32, .Windows | .FreeBsd => 2i32, .MacOs | .Wasm => 0i32 };
 /// Darwin `TCPS_LISTEN` state byte from `<netinet/tcp_fsm.h>`.
 priv const NET_DARWIN_TCPS_LISTEN: i32 = 1
 /// `SO_TYPE` (`3` Linux, `0x1008` Darwin/Windows, `0` WASM).
-priv const std.NET_SO_TYPE: i32 = match std.os.target() { .Linux => 3i32, .MacOs | .Windows => 4104i32, .Wasm => 0i32 };
+priv const std.NET_SO_TYPE: i32 = match std.os.target() { .Linux => 3i32, .MacOs | .FreeBsd | .Windows => 4104i32, .Wasm => 0i32 };
 
 /// Reads the socket's timeout option `opt` (`NET_SO_SNDTIMEO` or `NET_SO_RCVTIMEO`) through `getsockopt` and
 /// answers the monotonic instant it expires at, or `Option.None` on Windows or WASM, a negative
@@ -291,7 +296,7 @@ priv fn std.net_sock_timeout_end_ns(raw: i32, opt: i32) -> Option<u64> needs { s
     }
     let sec: u64 = (s_hi.to_u64() << 32u64) | s_lo.to_u64()
     let u_lo: u32 = std.os.SockValue.load_u32_le(value, 8u64)
-    let usec: u64 = if std.os.target() is .Linux {
+    let usec: u64 = if std.os.target() is .Linux | .FreeBsd {
         let u_hi: u32 = std.os.SockValue.load_u32_le(value, 12u64)
         if u_hi >= 0x8000_0000u32 {
             return Option.None
@@ -325,7 +330,7 @@ priv fn net_linux_set_send_timeout(raw: i32, ns: u64) fails { std.os.Errno } {
 /// Private libc seam for Linux `accept4(2)` (via `syscall(2)` so Darwin `-O0` links carry zero
 /// undefined `_accept4` symbol), Linux `setsockopt(2)` with a `struct timeval`, and POSIX `send(2)`
 /// (present on Linux and Darwin).
-@target(os: "linux", os: "macos", os: "wasm")
+@target(os: "linux", os: "macos", os: "freebsd", os: "wasm")
 priv shareable extern service NetSys {
     @target(os: "linux")
     fn accept4_syscall(
@@ -337,12 +342,14 @@ priv shareable extern service NetSys {
     ) -> i64 fails { std.os.Errno } = "syscall";
     @target(os: "linux")
     fn setsockopt_timeval(fd: i32, level: i32, name: i32, value: std.os.SockValue, len: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    @target(os: "freebsd")
+    fn accept4(fd: i32, mut addr: std.os.SockAddrIn, mut len: std.os.SockLen, flags: i32) -> i32 fails { std.os.Errno } = "accept4";
     fn send(fd: i32, buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
-    @target(os: "linux", os: "macos")
+    @target(os: "linux", os: "macos", os: "freebsd")
     fn recv(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
-    @target(os: "linux", os: "macos")
+    @target(os: "linux", os: "macos", os: "freebsd")
     fn sendto(fd: i32, buf: [u8], flags: i32, addr: std.os.SockAddrIn, addrlen: u32) -> i64 fails { std.os.Errno } = "sendto";
-    @target(os: "linux", os: "macos")
+    @target(os: "linux", os: "macos", os: "freebsd")
     fn recvfrom(fd: i32, mut buf: [u8], flags: i32, mut addr: std.os.SockAddrIn, mut addrlen: std.os.SockLen) -> i64 fails { std.os.Errno } = "recvfrom";
 }
 
@@ -467,7 +474,7 @@ priv fn std.net_poll_wait_sliced(raw: i32, events: i16, end_ns: Option<u64>, beg
 /// told from the rest must not wait where no cancel reaches it.
 priv fn std.net_posix_is_listening(raw: i32) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     match std.os.target() {
-        .Linux => get_option_raw(raw, std.os.SOL_SOCKET, std.NET_SO_ACCEPTCONN)? != 0,
+        .Linux | .FreeBsd => get_option_raw(raw, std.os.SOL_SOCKET, std.NET_SO_ACCEPTCONN)? != 0,
         .MacOs => match (try get_option_raw(raw, std.os.IPPROTO_TCP, std.os.TCP_CONNECTION_INFO)) {
             .Ok(info) => (info & 0xff) == NET_DARWIN_TCPS_LISTEN,
             .Err(e) if e.code == std.rt.TH_EOPNOTSUPP => {
@@ -524,10 +531,10 @@ priv struct NetMsgHdr2 {
     pad1: i32,
 }
 
-/// 64-bit Darwin `struct msghdr` layout (48 bytes: `msg_iovlen` is `int`, `msg_controllen` is `socklen_t`).
+/// 64-bit Darwin and FreeBSD `struct msghdr` layout (48 bytes: `msg_iovlen` is `int`, `msg_controllen` is `socklen_t`).
 @derive(Copy)
 @repr(C)
-priv struct NetMsgHdr2Darwin {
+priv struct NetMsgHdr2Bsd {
     name: u64,
     namelen: u32,
     pad0: u32,
@@ -556,21 +563,29 @@ priv shareable extern service NetVecSys {
     fn sendfile_raw(out_fd: i32, in_fd: i32, mut offset: i64, count: u64) -> i64 = "sendfile";
 }
 
-/// Darwin scatter-gather `writev(2)` / `sendmsg(2)` (sockets carry `SO_NOSIGPIPE`) and raw `sendfile(2)` in
-/// Darwin's `(in_fd, out_fd, offset, &len, NULL, 0)` order, whose `len` value-result carries the
-/// bytes sent even when the call fails `EAGAIN`/`EINTR`.
-@target(os: "macos")
-priv shareable extern service NetVecDarwinSys {
-    fn writev(fd: i32, iov: NetIov2, count: i32) -> i64 fails { std.os.Errno } = "writev";
-    fn sendmsg(fd: i32, msg: NetMsgHdr2Darwin, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
-    fn sendfile_raw(in_fd: i32, out_fd: i32, offset: i64, mut len: i64, hdtr: u64, flags: i32) -> i32 = "sendfile";
+/// Darwin and FreeBSD scatter-gather `sendmsg(2)` (FreeBSD sends also pass `MSG_NOSIGNAL`), plus
+/// Darwin `writev(2)` (sockets carry `SO_NOSIGPIPE`) and raw `sendfile(2)` in Darwin's
+/// `(in_fd, out_fd, offset, &len, NULL, 0)` order, whose `len` value-result carries the bytes sent
+/// even when the call fails `EAGAIN`/`EINTR`.
+@target(os: "macos", os: "freebsd")
+priv shareable extern service NetVecBsdSys {
+    @target(os: "macos") fn writev(fd: i32, iov: NetIov2, count: i32) -> i64 fails { std.os.Errno } = "writev";
+    fn sendmsg(fd: i32, msg: NetMsgHdr2Bsd, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
+    @target(os: "macos") fn sendfile_raw(in_fd: i32, out_fd: i32, offset: i64, mut len: i64, hdtr: u64, flags: i32) -> i32 = "sendfile";
+}
+
+/// FreeBSD's 7-argument `sendfile(2)`: `(in_fd, out_fd, offset, count, hdtr, &sbytes, flags)` with
+/// `off_t *sbytes` value-result at byte pointer `sent` (`off_t` is `i64` on 64-bit targets).
+@target(os: "freebsd")
+priv shareable extern service NetVecFreeBsdSendSys {
+    fn sendfile_freebsd(in_fd: i32, out_fd: i32, offset: i64, count: u64, hdtr: u64, mut sent: i64, flags: i32) -> i32 = "sendfile";
 }
 
 /// Thread-local POSIX `errno` pointer, read after a raw `sendfile` returns `-1`.
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv shareable extern service NetErrnoSys {
     @target(os: "linux") fn linux_errno() -> Option<std.ffi.Ptr<i32>> = "__errno_location";
-    @target(os: "macos") fn darwin_errno() -> Option<std.ffi.Ptr<i32>> = "__error";
+    @target(os: "macos", os: "freebsd") fn darwin_errno() -> Option<std.ffi.Ptr<i32>> = "__error";
 }
 
 /// Linux thread-local `SIGPIPE` guard for kernel `sendfile(2)`, which has no `MSG_NOSIGNAL`:
@@ -598,7 +613,7 @@ priv fn net_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8");
 priv fn net_errno_now() -> i32 {
     let ptr_opt: Option<std.ffi.Ptr<i32>> = if std.os.target() is .Linux {
         provide { NetErrnoSys } { NetErrnoSys.linux_errno() }
-    } else if std.os.target() is .MacOs {
+    } else if std.os.target() is .MacOs | .FreeBsd {
         provide { NetErrnoSys } { NetErrnoSys.darwin_errno() }
     } else {
         Option.None
@@ -641,27 +656,27 @@ pub const std.os.IPPROTO_TCP: i32 = 6;
 /// IPv6 socket-option level (`41` on Linux, macOS, and Windows).
 pub const std.os.IPPROTO_IPV6: i32 = 41;
 /// `IPPROTO_IPV6` option restricting an IPv6 listener to IPv6 only (`26` Linux, `27` macOS/Windows).
-pub const std.os.IPV6_V6ONLY: i32 = match std.os.target() { .Linux => 26i32, .MacOs | .Windows => 27i32, .Wasm => 0i32 };
+pub const std.os.IPV6_V6ONLY: i32 = match std.os.target() { .Linux => 26i32, .MacOs | .FreeBsd | .Windows => 27i32, .Wasm => 0i32 };
 /// UDP protocol number for `setsockopt`/`getsockopt` (identical on Linux, Darwin, and Windows).
 pub const std.os.IPPROTO_UDP: i32 = 17;
 pub const std.os.TCP_NODELAY: i32 = 1;
 /// Linux `IPPROTO_TCP` option to hold partial frames until uncorked (`3`); `0` elsewhere.
 pub const std.os.TCP_CORK: i32 = if std.os.linux() { 3 } else { 0 };
 /// Darwin `IPPROTO_TCP` counterpart to `TCP_CORK` (`4`); `0` elsewhere.
-pub const std.os.TCP_NOPUSH: i32 = if std.os.target() is .MacOs { 4 } else { 0 };
+pub const std.os.TCP_NOPUSH: i32 = if std.os.target() is .MacOs | .FreeBsd { 4 } else { 0 };
 /// Linux `IPPROTO_TCP` listener option waking `accept` only once data arrives (`9`); `0` elsewhere.
 pub const std.os.TCP_DEFER_ACCEPT: i32 = if std.os.linux() { 9 } else { 0 };
 /// Linux `IPPROTO_TCP` one-shot option disabling delayed ACK (`12`, non-sticky); `0` elsewhere.
 pub const std.os.TCP_QUICKACK: i32 = if std.os.linux() { 12 } else { 0 };
 /// `IPPROTO_TCP` TCP Fast Open option (`23` Linux, `261` Darwin, `15` Windows).
-pub const std.os.TCP_FASTOPEN: i32 = match std.os.target() { .Linux => 23, .MacOs => 261, .Windows | .Wasm => 15 };
+pub const std.os.TCP_FASTOPEN: i32 = match std.os.target() { .Linux => 23, .MacOs => 261, .FreeBsd => 1025, .Windows | .Wasm => 15 };
 /// Linux `IPPROTO_UDP` generic segmentation offload (GSO) segment size (`103`); `0` elsewhere.
 pub const std.os.UDP_SEGMENT: i32 = if std.os.linux() { 103 } else { 0 };
 /// Linux `IPPROTO_UDP` generic receive offload (GRO) toggle (`104`); `0` elsewhere.
 pub const std.os.UDP_GRO: i32 = if std.os.linux() { 104 } else { 0 };
 pub const std.os.SO_SNDBUF: i32 = net_consts_for_os(std.os.target()).so_sndbuf;
 pub const std.os.SO_RCVBUF: i32 = net_consts_for_os(std.os.target()).so_rcvbuf;
-pub const std.os.TCP_NOTSENT_LOWAT: i32 = if std.os.linux() { 25 } else { 513 };
+pub const std.os.TCP_NOTSENT_LOWAT: i32 = match std.os.target() { .Linux => 25, .MacOs => 513, .FreeBsd | .Windows | .Wasm => 0 };
 /// `getsockopt(IPPROTO_TCP, ..)` names for the connection's own counters: Linux's `struct tcp_info`,
 /// Darwin's `struct tcp_connection_info`.
 pub const std.os.TCP_INFO: i32 = 11;
@@ -695,7 +710,7 @@ priv fn socket_domain_posix(domain: i32, ty: i32) -> i32 needs { std.os.Libc } f
     loop {
         let got: std.os.Attempt<i32> = try {
             let raw: i32 = std.os.Libc.socket(domain, ty | std.os.SOCK_CLOEXEC, 0)?
-            if !(std.os.target() is .Linux) {
+            if std.os.SOCK_CLOEXEC == 0 {
                 if (try std.sys.close_on_exec(raw)) is .Err(err) {
                     std.os.close_quiet(std.os.Fd { raw })
                     fail err
@@ -751,6 +766,11 @@ priv fn tcp_bind_listen_posix_sa(
     }
     if options.reuse_port {
         std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1)?
+        // FreeBSD hands every connection to one of the sharing listeners unless they also join a
+        // load-balancing group (`SO_REUSEPORT_LB`), which Linux `SO_REUSEPORT` always is.
+        if std.os.target() is .FreeBsd {
+            std.os.set_option(fd, std.os.SOL_SOCKET, FREEBSD_SO_REUSEPORT_LB, 1)?
+        }
     }
     let _ = retry_eintr<i32>({ => try std.os.Libc.bind(raw, sin, namelen) })?
     let _ = retry_eintr<i32>({ => try std.os.Libc.listen(raw, options.backlog) })?
@@ -822,7 +842,8 @@ pub fn std.os.tcp_listen(addr: u32, port: u16, backlog: i32) -> std.os.Fd needs 
 }
 
 /// A listening TCP socket on IPv4 `addr:port` with both `SO_REUSEADDR` and `SO_REUSEPORT` enabled
-/// so multiple reactor shards can accept concurrently on independent kernel queues. Fails
+/// (plus `SO_REUSEPORT_LB` on FreeBSD) so multiple reactor shards can accept concurrently on
+/// independent kernel queues. Fails
 /// `ENOPROTOOPT` on Windows where `SO_REUSEPORT` is not supported.
 pub fn std.os.tcp_listen_reuseport(addr: u32, port: u16, backlog: i32) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
     std.os.tcp_listen_with(
@@ -831,13 +852,13 @@ pub fn std.os.tcp_listen_reuseport(addr: u32, port: u16, backlog: i32) -> std.os
     )?
 }
 
-/// A connected TCP socket's write side: `TCP_NODELAY`, and `SO_NOSIGPIPE` on Darwin only.
+/// A connected TCP socket's write side: `TCP_NODELAY`, and `SO_NOSIGPIPE` on Darwin and FreeBSD.
 /// Linux callers suppress `SIGPIPE` per call via `std.os.send` / `std.os.send_all`
-/// (`MSG_NOSIGNAL`) instead of altering the process-wide `SIGPIPE` disposition; Windows has no
-/// `SIGPIPE`.
+/// (`MSG_NOSIGNAL`) instead of altering the process-wide `SIGPIPE` disposition (FreeBSD also passes
+/// `MSG_NOSIGNAL`); Windows has no `SIGPIPE`.
 pub fn std.os.stream_options(fd: std.os.Fd) needs { std.os.Libc } fails { std.os.Errno } {
     std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1)?
-    if std.os.target() is .MacOs {
+    if std.os.target() is .MacOs | .FreeBsd {
         std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1)?
     }
 }
@@ -869,6 +890,10 @@ priv fn accept_once(
                 fail std.os.Errno { code }
             },
         }
+    } else if std.os.target() is .FreeBsd {
+        let flags: i32 = std.os.SOCK_CLOEXEC | (if want_nonblock { std.os.SOCK_NONBLOCK } else { 0 })
+        let fd: i32 = provide { NetSys } { NetSys.accept4(lraw, mut peer, mut peer_len, flags)? }
+        AcceptedFd { raw: fd, cloexec: true, nonblock: want_nonblock }
     } else {
         AcceptedFd { raw: std.os.Libc.accept(lraw, mut peer, mut peer_len)?, cloexec: false, nonblock: false }
     }
@@ -907,8 +932,8 @@ priv fn accept_with(listener: std.os.Fd, want_nonblock: bool) -> std.os.Fd needs
     }
     if tcp {
         std.os.stream_options(client)?
-    } else if std.os.target() is .MacOs {
-        // Darwin inherits SO_NOSIGPIPE from unix_listen. Setting it again after the
+    } else if std.os.target() is .MacOs | .FreeBsd {
+        // Darwin and FreeBSD inherit SO_NOSIGPIPE from unix_listen. Setting it again after the
         // peer closes fails with EINVAL even when there are still bytes to read.
         if std.os.get_option(client, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE)? == 0 {
             std.os.set_option(client, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1)?
@@ -1168,7 +1193,7 @@ priv fn std.send_vectored2_flags(fd: std.os.BorrowedFd, a: [u8], b: [u8], extra_
         }
         if extra_flags != 0i32 && count == 2i32 {
             let got: u64 = loop {
-                let msg: NetMsgHdr2Darwin = NetMsgHdr2Darwin {
+                let msg: NetMsgHdr2Bsd = NetMsgHdr2Bsd {
                     name: 0u64,
                     namelen: 0u32,
                     pad0: 0u32,
@@ -1180,8 +1205,8 @@ priv fn std.send_vectored2_flags(fd: std.os.BorrowedFd, a: [u8], b: [u8], extra_
                     flags: 0i32,
                 }
                 let attempt: std.os.Attempt<u64> = try {
-                    let n: i64 = provide { NetVecDarwinSys } {
-                        NetVecDarwinSys.sendmsg(raw, msg, extra_flags)?
+                    let n: i64 = provide { NetVecBsdSys } {
+                        NetVecBsdSys.sendmsg(raw, msg, extra_flags)?
                     }
                     std.os.Attempt.Done { value: n.to_u64() }
                 } catch {
@@ -1193,8 +1218,42 @@ priv fn std.send_vectored2_flags(fd: std.os.BorrowedFd, a: [u8], b: [u8], extra_
         }
         let got: u64 = loop {
             let attempt: std.os.Attempt<u64> = try {
-                let n: i64 = provide { NetVecDarwinSys } {
-                    NetVecDarwinSys.writev(raw, iov, count)?
+                let n: i64 = provide { NetVecBsdSys } {
+                    NetVecBsdSys.writev(raw, iov, count)?
+                }
+                std.os.Attempt.Done { value: n.to_u64() }
+            } catch {
+                std.os.Errno { code } => std.os.interrupted(code),
+            }
+            if std.os.settle(attempt)? is .Some(value) { break value } else { continue }
+        }
+        return got
+    }
+    if std.os.target() is .FreeBsd {
+        if count == 1i32 {
+            return net_send_borrowed_flags(fd, if a_cap > 0u64 { a_slice } else { b_slice }, std.os.MSG_NOSIGNAL | extra_flags)?
+        }
+        let iov: NetIov2 = NetIov2 {
+            a_base: net_slice_ptr(a_slice),
+            a_len: a_cap,
+            b_base: net_slice_ptr(b_slice),
+            b_len: b_cap,
+        }
+        let got: u64 = loop {
+            let msg: NetMsgHdr2Bsd = NetMsgHdr2Bsd {
+                name: 0u64,
+                namelen: 0u32,
+                pad0: 0u32,
+                iov: net_iov_addr(iov),
+                iovlen: 2i32,
+                pad1: 0i32,
+                control: 0u64,
+                controllen: 0u32,
+                flags: 0i32,
+            }
+            let attempt: std.os.Attempt<u64> = try {
+                let n: i64 = provide { NetVecBsdSys } {
+                    NetVecBsdSys.sendmsg(raw, msg, std.os.MSG_NOSIGNAL | extra_flags)?
                 }
                 std.os.Attempt.Done { value: n.to_u64() }
             } catch {
@@ -1353,10 +1412,10 @@ priv fn net_sigpipe_restore(guard: NetSigGuard, may_have_sigpipe: bool) fails { 
 /// `SIGPIPE` block plus pending-signal drain so a closed peer fails `EPIPE` under `SIG_DFL`
 /// without changing process-wide handlers (skipping the pre-call `sigpending` when `SIGPIPE` was
 /// unblocked, skipping the post-call drain on full/EOF/non-`EPIPE` results, and skipping unblock
-/// when `SIGPIPE` was already blocked). Darwin uses kernel `sendfile(2)` in
-/// `(in_fd, out_fd, offset, &len, NULL, 0)` order with no userspace copy and returns a positive
-/// value-result `len` even when the call reports `EAGAIN`/`EINTR` (retrying only when nothing
-/// was sent). Windows falls back to a bounded userspace `pread` + `send` copy of at most 32 KiB
+/// when `SIGPIPE` was already blocked). Darwin and FreeBSD use kernel `sendfile(2)` with sockets carrying `SO_NOSIGPIPE`
+/// (Darwin passes `NULL` `hdtr` and value-result `&len`; FreeBSD passes value-result `sbytes`),
+/// returning a positive sent count even on `EAGAIN`/`EINTR` (retrying only when nothing was
+/// sent). Windows falls back to a bounded userspace `pread` + `send` copy of at most 32 KiB
 /// per call; WASM fails `ENOSYS`. Offsets past `std.sys.MAX_FILE_LEN` fail `EINVAL`.
 pub fn std.os.sendfile(
     sock: std.os.BorrowedFd,
@@ -1426,8 +1485,8 @@ pub fn std.os.sendfile(
         let want_i64: i64 = want.to_i64()
         let got: u64 = loop {
             let len_val: i64 = want_i64
-            let rc: i32 = provide { NetVecDarwinSys } {
-                NetVecDarwinSys.sendfile_raw(file_raw, sock_raw, off, mut len_val, 0u64, 0i32)
+            let rc: i32 = provide { NetVecBsdSys } {
+                NetVecBsdSys.sendfile_raw(file_raw, sock_raw, off, mut len_val, 0u64, 0i32)
             }
             let sent: u64 = if len_val > 0i64 { len_val.to_u64() } else { 0u64 }
             if rc == 0i32 || sent > 0u64 {
@@ -1440,6 +1499,21 @@ pub fn std.os.sendfile(
             fail std.os.Errno { code }
         }
         return got
+    }
+    if std.os.target() is .FreeBsd {
+        // FreeBSD sockets carry SO_NOSIGPIPE (stream_options / listener inheritance), which
+        // sendfile(2) honors; partial sends return `sent` and EINTR retries when nothing moved.
+        let want: u64 = if len > std.sys.MAX_FILE_LEN - offset { std.sys.MAX_FILE_LEN - offset } else { len }
+        loop {
+            let sent: i64 = 0
+            let rc: i32 = provide { NetVecFreeBsdSendSys } {
+                NetVecFreeBsdSendSys.sendfile_freebsd(file_raw, sock_raw, offset.to_i64(), want, 0u64, mut sent, 0i32)
+            }
+            if rc == 0i32 || sent > 0i64 { return sent.to_u64() }
+            let code: i32 = net_errno_now()
+            if code == std.os.EINTR { continue }
+            fail std.os.Errno { code }
+        }
     }
     fail std.os.Errno { code: std.os.ENOSYS }
 }
@@ -1722,7 +1796,7 @@ pub fn std.os.tcp_connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectSt
     if std.os.target() is .Windows {
         return std.rt.win_net_connect_start(addr)?
     }
-    let already_nonblock: bool = std.os.target() is .Linux && std.os.SOCK_NONBLOCK != 0
+    let already_nonblock: bool = std.os.SOCK_NONBLOCK != 0
     let sock_ty: i32 = if already_nonblock { std.os.SOCK_STREAM | std.os.SOCK_NONBLOCK } else { std.os.SOCK_STREAM }
     let raw: i32 = socket_for_family(addr.family(), sock_ty)?
     let (sin, namelen): (std.os.SockAddrIn, u32) = std.os.sockaddr_encode(addr)
@@ -1790,7 +1864,7 @@ priv fn std.tcp_connect_addr_at(addr: std.sys.SocketAddr, deadline_end_ns: Optio
                 .None => win_net_connect_blocking_sliced(raw, sin, namelen.to_i32())?,
             }
         } else {
-            if !connect_start_nonblocking_sa(raw, sin, namelen, std.os.linux())? {
+            if !connect_start_nonblocking_sa(raw, sin, namelen, std.os.SOCK_NONBLOCK != 0)? {
                 if !std.net_poll_wait_sliced(raw, std.os.POLLOUT, deadline_end_ns, if sliced { .Some(std.rt.monotonic_ns()) } else { .None })? {
                     fail std.os.Errno { code: std.os.ETIMEDOUT }
                 }
@@ -1856,7 +1930,7 @@ priv fn std.connect_fd_at(fd: std.os.Fd, addr: std.sys.SocketAddr, sliced: bool)
                     return win_net_connect_blocking_sliced(raw, sin, namelen.to_i32())?
                 }
             }
-            if std.os.target() is .Linux | .MacOs {
+            if std.os.target() is .Linux | .MacOs | .FreeBsd {
                 if net_posix_is_confirmed_blocking(raw) {
                     let snd_end: Option<u64> = if std.os.target() is .Linux { std.net_sock_timeout_end_ns(raw, std.NET_SO_SNDTIMEO)? } else { .None }
                     std.os.fcntl_nonblocking(raw, true)?

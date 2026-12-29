@@ -49,9 +49,9 @@ pub fn target_live_blocks(f: BirFunction, types: Vec<BirTypeNode>, on: LlvmTarge
     }
     if !has_target_os_op(f) { return Option.None }
     let copy = f.clone()
-    // #2044: without enum metadata here, cap at the seed's `std.os.Os` variant count so
-    // `os_tag >= TARGET_OS_SEED_COUNT` stays unfolded conservatively until `prune_target_blocks`.
-    let (live, _) = prune_fold_core(mut copy, types, on, false, { _ => .Some(TARGET_OS_SEED_COUNT) })
+    // Without enum metadata here, cap at canonical `std.os.Os` (`Linux..FreeBsd`, tags `0..=4`) so
+    // bare tag `5` stays unfolded conservatively until `prune_target_blocks`.
+    let (live, _) = prune_fold_core(mut copy, types, on, false, { _ => .Some(5u64) })
     live
 }
 

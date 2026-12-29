@@ -292,7 +292,7 @@ priv fn linux_affinity_arch() -> Option<std.os.CpuArch> needs { std.os.Libc } {
         return .None
     }
     let uts: std.os.UtsName = std.os.UtsName { bytes: [0; 1536] }
-    let rc: i32 = provide { std.os.UnameSys } { std.os.UnameSys.uname(mut uts) }
+    let rc: i32 = provide { std.os.UnameSys } { std.os.uname(mut uts) }
     if rc != 0 {
         return .None
     }

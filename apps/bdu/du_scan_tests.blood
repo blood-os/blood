@@ -444,7 +444,7 @@ test "P1-3: --exclude-kernfs skips /dev on Linux and macOS without skipping user
     }
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
         let kopts: ScanOpts = ScanOpts.default(); kopts.exclude_kernfs = true
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             let krep: SummaryReport = unwrap_sum(scan_summary_str("/dev", kopts.clone_opts(), ReportOpts.default()))
             assert krep.excluded_count == 1u64 && krep.file_count == 0u64 && krep.error_count == 0u64 && krep.root_dsize == 0u64 && krep.root_asize == 0u64
             let (kt, ksc) = scan_at("/dev", kopts.clone_opts()); ksc.scan_all(mut kt)
@@ -559,7 +559,7 @@ test "Phase 1: cachedir_tag_stat_ok rejects Darwin SF_DATALESS and verify_cached
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.os.FdAtSys, walk.DarwinBulkSys, std.os.Libc } {
         let root: str = fresh_dir("cachedir-sym")?
         defer { let _ = try std.os.remove_all(root) }
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             std.sys.Fs.make_dir_all("$root/target_dir")?
             std.sys.Fs.write("$root/real.tag", std.bytes.of_str("$CACHEDIR_SIG\n# comment\n"))?
             run_ln(["-s", "$root/real.tag", "$root/target_dir/CACHEDIR.TAG"])?
@@ -1029,8 +1029,14 @@ test "process_darwin_bulk_chunk falls back to stat_dirent_raw on missing attrs a
         let e0: RawEntry = unpack_entry(sink.entries[0], sink.extras.view_of())
         let e1: RawEntry = unpack_entry(sink.entries[1], sink.extras.view_of())
         let e2: RawEntry = unpack_entry(sink.entries[2], sink.extras.view_of())
-        assert e0.asize == 4096u64 && e0.dsize >= 4096u64 && e0.ino != 0u64
-        assert e1.asize == 2048u64 && e1.dsize >= 2048u64 && e1.ino != 0u64
+        // Compare `dsize` against real `st_blocks * 512` rather than >= asize: ZFS compression
+        // legitimately stores repeated-byte test files in fewer physical blocks than logical size.
+        let cwd_fd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+        defer { let _ = std.os.DirFd.into_raw(move cwd_fd) }
+        let a_d: u64 = stat_disk_bytes(cwd_fd.fstatat("$root/a.bin", 0)?)
+        let b_d: u64 = stat_disk_bytes(cwd_fd.fstatat("$root/b.bin", 0)?)
+        assert e0.asize == 4096u64 && e0.dsize == a_d && e0.ino != 0u64
+        assert e1.asize == 2048u64 && e1.dsize == b_d && e1.ino != 0u64
         assert e2.asize == 512u64 && e2.mtime != 0i64 && e2.ino != 0u64
     }
 }
@@ -1053,7 +1059,7 @@ test "symlink roots use a symlink section; -L resolves file and directory target
         let so: ScanOpts = ScanOpts.default(); so.deref = true
         let (dt, dsc) = scan_at(link.clone(), so); dsc.scan_all(mut dt)
         assert dt.is_dir(ROOT_ID) && dt.file_count == 1u64
-        assert dt.du_bytes(false) >= 4096u64
+        assert dt.du_bytes(true) >= 4000u64 && dt.du_bytes(false) > 0u64
     }
 }
 

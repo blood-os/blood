@@ -562,9 +562,16 @@ int32_t blood_ui_terminal_kt_shm_take(
         }
     }
 
-    char name[256];
-    memcpy(name, name_ptr, (size_t)name_len);
-    name[name_len] = '\0';
+    char name[257];
+    size_t at = 0u;
+#if defined(__FreeBSD__)
+    /* FreeBSD `shm_open` rejects a name without a leading `/` (`EINVAL`); Linux and macOS take it. */
+    if (start == 0u) {
+        name[at++] = '/';
+    }
+#endif
+    memcpy(name + at, name_ptr, (size_t)name_len);
+    name[at + (size_t)name_len] = '\0';
 
 #if defined(__linux__)
     int open_flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY;

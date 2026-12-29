@@ -136,7 +136,7 @@ pub struct FfiSpec {
     common: LinkSpec = LinkSpec {}
     macos: LinkSpec = LinkSpec {}
     linux: LinkSpec = LinkSpec {}
-    pub freebsd: LinkSpec = LinkSpec {}
+    freebsd: LinkSpec = LinkSpec {}
     windows: LinkSpec = LinkSpec {}
     pub none: LinkSpec = LinkSpec {}
 }

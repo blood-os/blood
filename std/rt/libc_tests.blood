@@ -178,11 +178,11 @@ test "rv_ensure_table and malloc_trim_fp park contenders until initializer wakes
 }
 
 test "rt_dlsym_optional drains dlerror on miss and resolves present symbols" {
-    if std.os.target_os() >= 2 {
+    if (std.os.target() is .Windows | .Wasm) {
         assert rt_dlsym_optional(0, "free") == 0
         return
     }
-    let rtld = if std.os.linux() { LINUX_RTLD_DEFAULT } else { DARWIN_RTLD_DEFAULT }
+    let rtld = if std.os.linux() { LINUX_RTLD_DEFAULT } else { BSD_RTLD_DEFAULT }
     let missing = "__blood_rt_dlsym_optional_absent_symbol"
     provide { std.rt.RtSys } {
         let _ = std.rt.RtSys.dlerror()

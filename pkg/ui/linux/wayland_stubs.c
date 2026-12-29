@@ -1,7 +1,7 @@
 // The optional WaylandHost extension remains callable on other desktop hosts
 // and on Linux builds without the desktop development headers.
 #include <stdint.h>
-#ifdef __linux__
+#if defined(__linux__) || defined(__FreeBSD__)
 #include "ui_linux.h"
 #endif
 

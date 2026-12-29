@@ -2,7 +2,7 @@
 namespace blood.drive_core;
 
 priv extern service HtTestLink {
-    @target(os: "linux", os: "macos") fn symlink(target: str, linkpath: str) -> i32 fails { std.os.Errno } = "symlink";
+    @target(os: "linux", os: "macos", os: "freebsd") fn symlink(target: str, linkpath: str) -> i32 fails { std.os.Errno } = "symlink";
 }
 
 fn ht_write_exec(path: str, executable: bool) needs { std.os.Libc } fails { std.os.Errno } {
@@ -35,6 +35,8 @@ test "host_tool: version parsing, separators, default dirs, and install hints" {
     assert mac_dirs == ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"]
     let lin_dirs = host_tool_default_llvm_dirs(0u8, "", "")
     assert lin_dirs.len() == 5u64 && lin_dirs[0u64] == "/usr/lib/llvm-23/bin" && lin_dirs[4u64] == "/usr/lib/llvm-19/bin"
+    let fbsd_dirs = host_tool_default_llvm_dirs(4u8, "", "")
+    assert fbsd_dirs.len() == 9u64 && fbsd_dirs[0u64] == "/usr/local/llvm23/bin" && fbsd_dirs[8u64] == "/usr/local/bin"
     let win_dirs = host_tool_default_llvm_dirs(2u8, "AMD64", "C:\\Users\\Ada")
     assert win_dirs.len() >= 2u64 && win_dirs[0u64] == "C:\\Users\\Ada\\scoop\\apps\\llvm\\current\\bin"
     assert win_dirs[1u64] == "C:\\Program Files\\LLVM\\bin"
@@ -196,7 +198,7 @@ test "host_tool: precedence for BLOOD_LLVM_BIN, cc sibling, PATH versions, non-e
             }) == Option.Some(keg_pd.clone())
             assert find_host_tool_with("llvm-profdata", ToolKind.Llvm, HostToolProbe {
                 os: 1u8,
-                cc_path: "/usr/bin/clang",
+                cc_path: path_join_sep(path_a, "clang-isolated"),
                 extra_llvm_dirs: Option.Some([keg_d.clone()]),
                 xcrun_mode: XcrunProbe.Fixed { path: xc.clone() },
             }) == Option.Some(keg_pd.clone())

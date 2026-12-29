@@ -117,6 +117,9 @@ pub shareable service std.sys.Net default std.sys.Net.Live {
     /// Windows) even when `into` holds more spare capacity. When `max_bytes == 0`, returns `0`
     /// immediately without reserving or reading (pass `max_bytes > 0` to distinguish a zero cap
     /// from EOF). Otherwise returns how many bytes landed, or `0` once the peer closed.
+    /// Non-socket `fd` (`ENOTSOCK` from `recv`) falls back to `read(2)` on POSIX so pipes and files
+    /// work. FreeBSD `pipe(2)` descriptors are full-duplex `O_RDWR` on both ends with cross-connected
+    /// queues, so reading a pipe fd with an empty receive queue waits for its peer rather than `EBADF`.
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError };
     /// How many bytes `fd` holds that a `recv` would return without waiting.
     fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError };
@@ -267,7 +270,7 @@ priv struct NetIpMreq {
 priv fn net_ip_add_membership_for_os(os: std.os.Os) -> i32 {
     match os {
         .Linux => 35i32,
-        .MacOs | .Windows | .Wasm => 12i32,
+        .MacOs | .FreeBsd | .Windows | .Wasm => 12i32,
     }
 }
 
@@ -293,10 +296,10 @@ priv fn ipv4_from_be_bytes(b: [u8; 4]) -> u32 {
 }
 
 /// Reads `sa_family` from the first two bytes of a `struct sockaddr` for target OS `os`
-/// (Darwin stores `sa_len` at byte 0 and 1-byte `sa_family` at byte 1; Linux and Windows
+/// (Darwin and FreeBSD store `sa_len` at byte 0 and 1-byte `sa_family` at byte 1; Linux and Windows
 /// store a 2-byte little-endian `sa_family` at offset 0).
 priv fn sockaddr_family_for_os(os: std.os.Os, b0: u8, b1: u8) -> i32 {
-    if os is .MacOs {
+    if os is .MacOs | .FreeBsd {
         b1.to_i32()
     } else {
         (b0.to_u32() | (b1.to_u32() << 8u32)).to_i32()
@@ -318,7 +321,7 @@ priv fn sys_net_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8")
 
 /// POSIX `getifaddrs(3)`, `freeifaddrs(3)`, and `setsockopt(2)` for `struct ip_mreq`.
 /// `shareable`: all three are thread-safe on Linux and Darwin.
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv shareable extern service NetHostSys {
     fn getifaddrs(mut ifap: Option<std.ffi.Ptr<u8>>) -> i32 fails { std.os.Errno } = "getifaddrs";
     fn freeifaddrs(ifap: std.ffi.Ptr<u8>) = "freeifaddrs";
@@ -326,7 +329,7 @@ priv shareable extern service NetHostSys {
 }
 
 priv fn posix_local_addrs() -> Vec<u32> fails { std.os.Errno } {
-    if !(std.os.target() is .Linux | .MacOs) {
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
     let head_opt: Option<std.ffi.Ptr<u8>> = loop {
@@ -367,7 +370,7 @@ priv fn posix_local_addrs() -> Vec<u32> fails { std.os.Errno } {
 }
 
 priv fn posix_join_multicast_v4(raw: i32, mreq: NetIpMreq) fails { std.os.Errno } {
-    if !(std.os.target() is .Linux | .MacOs) {
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) {
         fail std.os.Errno { code: std.os.ENOSYS }
     }
     let optname: i32 = net_ip_add_membership_for_os(std.os.target())
@@ -411,7 +414,7 @@ priv fn net_fd_block_state(raw: i32) -> (FdBlockState, i32) {
     if raw < 0i32 || std.os.target() is .Wasm {
         return (FdBlockState.NonBlocking, 0i32)
     }
-    if std.os.target() is .Linux | .MacOs {
+    if std.os.target() is .Linux | .MacOs | .FreeBsd {
         provide { std.os.Libc } {
             try {
                 let fl: i32 = fcntl_retry(raw, std.os.F_GETFL, 0)?
@@ -515,7 +518,8 @@ priv fn net_turn_take(
 }
 
 /// When the receive timeout of listener `raw` ends an `accept` that begins to wait now. The `accept` of
-/// macOS ignores that timeout (XNU sleeps in it without one), so there none applies.
+/// macOS ignores that timeout (XNU sleeps in it without one), so there none applies. FreeBSD's kernel
+/// `accept` also sleeps past `SO_RCVTIMEO`, so FreeBSD keeps the `poll`-sliced deadline (`Some`).
 priv fn net_accept_end_ns(raw: i32, os: std.os.Os) -> Option<u64> needs { std.os.Libc } fails { std.os.Errno } {
     if os is .MacOs { .None } else { net_sock_timeout_end_ns(raw, NET_SO_RCVTIMEO)? }
 }
@@ -671,7 +675,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
                     .V4 => std.rt.win_net_socket_of(ty)?,
                     .V6 => std.rt.win_net_socket_of_v6(ty)?,
                 }),
-                .Linux | .MacOs => std.os.from_raw(provide { std.os.Libc } {
+                .Linux | .FreeBsd | .MacOs => std.os.from_raw(provide { std.os.Libc } {
                     match family {
                         .V4 => std.os.socket_of(ty)?,
                         .V6 => std.os.socket_of_v6(ty)?,
@@ -681,10 +685,10 @@ pub layer std.sys.Net.Live: std.sys.Net {
         } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, ""),
         };
-        // A raw socket has not been through `stream_options`, so on Darwin it must still learn
-        // `SO_NOSIGPIPE`: `send` there is plain `write`, and a closed peer would raise `SIGPIPE`
-        // and end the process instead of failing `EPIPE` as `Net.send` promises.
-        if std.os.target() is .MacOs {
+        // A raw socket has not been through `stream_options`, so on Darwin and FreeBSD it must
+        // still learn `SO_NOSIGPIPE`: a closed peer would otherwise raise `SIGPIPE` on plain writes
+        // instead of failing `EPIPE` as `Net.send` promises.
+        if std.os.target() is .MacOs | .FreeBsd {
             let failed: Option<i32> = try {
                 provide { std.os.Libc } { std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1)? };
                 Option.None
@@ -771,7 +775,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn send(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && bytes.len() > 0 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) && bytes.len() > 0 {
             try {
                 provide { std.os.Libc } {
                     if net_wait_is_watched() {
@@ -827,7 +831,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
             fail std.sys.io(std.sys.IoKind.Invalid, "")
         } else if from == end {
             0
-        } else if std.os.target() is .Linux | .MacOs {
+        } else if std.os.target() is .Linux | .MacOs | .FreeBsd {
             try {
                 provide { std.os.Libc } {
                     let slice = tx.view_of()[from..end];
@@ -864,7 +868,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
     }
     fn send_vectored2(fd: std.os.Fd, a: [u8], b: [u8]) -> u64 fails { std.sys.IoError } {
         let has_data = a.len > 0u64 || b.len > 0u64;
-        if has_data && (std.os.target() is .Linux | .MacOs) {
+        if has_data && (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             if net_wait_is_watched() {
                 try {
                     provide { std.os.Libc } {
@@ -911,14 +915,14 @@ pub layer std.sys.Net.Live: std.sys.Net {
                 Option.Some(std.os.sendfile(fd.borrow(), std.sys.NativeFileFd.as_borrowed(file), offset, len)?)
             }
         } catch {
-            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            std.os.Errno { code } => if code == std.os.ENOSYS { Option.None } else { fail std.sys.io_of(code, "") },
         }
     }
     fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeSocketFd> {
         std.Option.Some { value: std.sys.NativeSocketFd.from_host(fd) }
     }
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && max_bytes > 0u64 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) && max_bytes > 0u64 {
             try {
                 provide { std.os.Libc } {
                     if net_wait_is_watched() {
@@ -1001,7 +1005,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && bytes.len() <= std.os.IO_MAX {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) && bytes.len() <= std.os.IO_MAX {
             try {
                 provide { std.os.Libc } {
                     if net_wait_is_watched() {
@@ -1048,7 +1052,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         }
     }
     fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
-        if (std.os.target() is .Linux | .MacOs) && fd.borrow().raw_fd() >= 0i32 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) && fd.borrow().raw_fd() >= 0i32 {
             try {
                 provide { std.os.Libc } {
                     if net_wait_is_watched() {
@@ -1082,7 +1086,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
             match std.os.target() {
                 .Wasm => fail std.os.Errno { code: std.os.ENOSYS },
                 .Windows => std.rt.win_net_local_addrs()?,
-                .Linux | .MacOs => posix_local_addrs()?,
+                .Linux | .FreeBsd | .MacOs => posix_local_addrs()?,
             }
         } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, ""),
@@ -1107,7 +1111,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
             match std.os.target() {
                 .Wasm => fail std.os.Errno { code: std.os.ENOSYS },
                 .Windows => std.rt.win_net_join_multicast_v4(raw, mreq.multiaddr, mreq.interface)?,
-                .Linux | .MacOs => posix_join_multicast_v4(raw, mreq)?,
+                .Linux | .FreeBsd | .MacOs => posix_join_multicast_v4(raw, mreq)?,
             }
         } catch {
             std.os.Errno { code } => fail std.sys.io_of(code, ""),
@@ -1117,7 +1121,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         try {
             match std.os.target() {
                 .Wasm => fail std.os.Errno { code: std.os.ENOSYS },
-                .MacOs | .Windows => fail std.os.Errno { code: std.os.ENOPROTOOPT },
+                .MacOs | .FreeBsd | .Windows => fail std.os.Errno { code: std.os.ENOPROTOOPT },
                 .Linux => {
                     if fd.borrow().raw_fd() < 0 {
                         fail std.os.Errno { code: std.os.EBADF }
@@ -1135,7 +1139,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         try {
             match std.os.target() {
                 .Wasm => fail std.os.Errno { code: std.os.ENOSYS },
-                .Linux | .MacOs | .Windows => {
+                .Linux | .FreeBsd | .MacOs | .Windows => {
                     if fd.borrow().raw_fd() < 0 {
                         fail std.os.Errno { code: std.os.EBADF }
                     }
@@ -1152,7 +1156,7 @@ pub layer std.sys.Net.Live: std.sys.Net {
         try {
             match std.os.target() {
                 .Wasm => fail std.os.Errno { code: std.os.ENOSYS },
-                .Linux | .MacOs | .Windows => {
+                .Linux | .FreeBsd | .MacOs | .Windows => {
                     if fd.borrow().raw_fd() < 0 {
                         fail std.os.Errno { code: std.os.EBADF }
                     }

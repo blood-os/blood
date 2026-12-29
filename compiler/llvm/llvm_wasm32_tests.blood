@@ -13,6 +13,7 @@ namespace compiler;
 priv fn w32_find_objdump() -> str needs { std.os.Libc } {
     for cand in [
         "/usr/bin/llvm-objdump-23", "/usr/lib/llvm-23/bin/llvm-objdump", "/bin/llvm-objdump-23", "llvm-objdump-23",
+        "/usr/local/llvm23/bin/llvm-objdump", "/usr/local/bin/llvm-objdump23", "llvm-objdump23",
         "/opt/homebrew/opt/llvm@23/bin/llvm-objdump", "llvm-objdump",
     ] {
         if wasm_tool_works(cand, "--version") { return cand.clone() }
@@ -973,9 +974,9 @@ test "a 32-bit slice of a zero-sized element assumes CAP_LIMIT - 1 while a byte 
     assert unit_ir.contains("icmp ule i64 %arg_0_len, ${CAP_LIMIT - 1}")
 }
 
-test "C_RT_SIGS: wasm32-unknown alias, i32 size_t CCall, and 123 pinned C sigs" {
+test "C_RT_SIGS: wasm32-unknown alias, i32 size_t CCall, and 124 pinned C sigs" {
     provide { std.os.Libc } {
-        assert C_RT_SIGS.len() == 123
+        assert C_RT_SIGS.len() == 124
         assert runtime_declaration_for("strlen", PtrWidth.B32) == Option.Some("declare i32 @strlen(ptr nocapture readonly) nounwind readonly")
         assert runtime_declaration_for("memcmp", PtrWidth.B32) == Option.Some("declare i32 @memcmp(ptr nocapture readonly, ptr nocapture readonly, i32) nounwind readonly")
         assert runtime_declaration_for("memchr", PtrWidth.B32) == Option.Some("declare ptr @memchr(ptr readonly, i32, i32) nounwind readonly")

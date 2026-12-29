@@ -67,7 +67,7 @@ priv fn br_find_row(rows: Vec<BenchRssJsonRow>, name: str) -> Option<BenchRssJso
 }
 
 test "bench: peak_rss_bytes is isolated from parent compiler RSS and prior allocating benchmarks" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let repo = br_repo_root()
         if !(std.sys.Fs.exists("${repo}std/perf.blood") ?? false) { return }

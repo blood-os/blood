@@ -203,7 +203,7 @@ test "reply limits, stream bounds, and header wire bytes stay exact" {
 }
 
 test "buffered stream writes and header batching honor exact chunk boundaries and fail closed" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc } {
         let root: str = std.os.temp_dir("/tmp", "blood-dev-pkt")?
         defer { let _ = (try std.os.remove_all(root)).ok() }
@@ -352,7 +352,7 @@ test "deadline_after_ms saturates and send_all_until handles empty, expired, and
     assert deadline_after_ms(std.u64.MAX / 1_000_000u64 + 1u64) == std.u64.MAX
     let d0 = deadline_after_ms(0u64)
     assert d0 <= std.rt.monotonic_ns()
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         let root: str = std.os.temp_dir("/tmp", "blood-dev-dl")?
         defer { let _ = (try std.os.remove_all(root)).ok() }
@@ -429,7 +429,7 @@ test "receive_bytes enforces one monotonic deadline and grows incrementally" {
         }
         assert over
     }
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         let (a, b): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
         let a_raw = std.os.into_raw(move a)
@@ -498,7 +498,7 @@ test "receive_bytes enforces one monotonic deadline and grows incrementally" {
 }
 
 test "expired deadline refuses buffered data and PollOnce never waits" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc } {
         let (a, b): (std.os.Fd, std.os.Fd) = std.os.unix_pair()?
         let a_raw = std.os.into_raw(move a)
@@ -543,7 +543,7 @@ test "receive_body_deadline caps infinite header budgets and preserves poll-once
 }
 
 test "receive_case_heads and receive_case_results share one monotonic deadline across batches and streams" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         let one_case = pkt_cases(1u64)
 

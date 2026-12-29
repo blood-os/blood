@@ -231,7 +231,7 @@ priv fn mkdir_all_leaf(path: [u8]) -> bool needs { std.os.Libc } {
         return kind is std.sys.FileKind.Dir || kind is std.sys.FileKind.Symlink
     }
     // Leave missing parents, racing creators and all errors to the prefix walk.
-    if code != std.os.ENOENT || !(std.os.target() is .Linux | .MacOs) { return false }
+    if code != std.os.ENOENT || !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return false }
     (try std.os.mkdir_bytes(path, 511)).is_ok()
 }
 
@@ -608,7 +608,7 @@ priv fn remove_all_tracking(
         if rerr != 0 && rerr != std.os.ENOENT { fail std.os.Errno { code: rerr } }
     } else if !opened && err == std.os.ENOENT {
         ()
-    } else if !opened && (err == std.os.ENOTDIR || err == std.os.ELOOP) {
+    } else if !opened && rm_not_directory(err) {
         if target.len() < path.len() {
             let st = std.sys.zero_stat()
             let code = std.os.lstat_code(target, mut st)

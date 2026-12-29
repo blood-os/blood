@@ -194,9 +194,11 @@ pub const DEGRADED_FD_WAIT_MS: u64 = 4u64
 /// Maximum events drained per window on one poll turn (prevents one window from starving siblings).
 priv const PER_WINDOW_EVENT_CAP: u64 = 64u64
 
-/// `std.os.target_os()` tags (`compiler/codegen/target_profile.blood`).
-priv const OS_LINUX: u8 = 0u8
+/// `std.os.target_os()` tag of macOS (`compiler/codegen/target_profile.blood`).
 priv const OS_MACOS: u8 = 1u8
+
+/// Whether this target runs the Linux shell C sources (`linux/shell_linux.c`): Linux and FreeBSD.
+priv fn linux_shell() -> bool { std.os.target() is .Linux | .FreeBsd }
 
 @budget(max_heap_allocs: 0)
 priv fn kind_initial_size(k: ui.app.WindowKind) -> ui.Size {

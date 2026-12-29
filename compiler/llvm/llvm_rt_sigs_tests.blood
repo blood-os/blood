@@ -98,6 +98,8 @@ test "attribute set #0 keeps non-leaf frame pointers and writes unwind tables on
     for (t, want_bytes) in [
         (LlvmTarget.Aarch64Linux, 320u64),
         (LlvmTarget.X86_64Linux, 256u64),
+        (LlvmTarget.X86_64FreeBsd, 256u64),
+        (LlvmTarget.Aarch64FreeBsd, 512u64),
         (LlvmTarget.Aarch64Android, 256u64),
         (LlvmTarget.Aarch64MacOs, 256u64),
         (LlvmTarget.X86_64MacOs, 256u64),
@@ -334,7 +336,7 @@ test "unit_stack_probe_attrs covers every LlvmTarget and lowers to real probes i
         LlvmTarget.Aarch64MacCatalyst, LlvmTarget.Aarch64Tvos,
         LlvmTarget.Aarch64TvosSimulator, LlvmTarget.Aarch64Xros,
         LlvmTarget.Aarch64XrosSimulator, LlvmTarget.Aarch64Watchos,
-        LlvmTarget.Aarch64WatchosSimulator, LlvmTarget.Aarch64Android,
+        LlvmTarget.Aarch64WatchosSimulator, LlvmTarget.Aarch64Android, LlvmTarget.X86_64FreeBsd, LlvmTarget.Aarch64FreeBsd,
     ]
     let want_warn = "\"warn-stack-size\"=\"${MAX_STACK_FRAME_BYTES}\""
     assert want_warn == "\"warn-stack-size\"=\"16777216\""
@@ -386,6 +388,7 @@ test "unit_stack_probe_attrs covers every LlvmTarget and lowers to real probes i
         defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
         let cases: Vec<(LlvmTarget, str, str)> = [
             (LlvmTarget.X86_64Linux, "x86_64-unknown-linux-gnu", "lx64"),
+            (LlvmTarget.X86_64FreeBsd, "x86_64-unknown-freebsd14.5", "fx64"),
             (LlvmTarget.Aarch64Linux, "aarch64-unknown-linux-gnu", "la64"),
             (LlvmTarget.Aarch64MacOs, "arm64-apple-macosx15.0", "da64"),
             (LlvmTarget.X86_64MacOs, "x86_64-apple-macosx15.0", "dx64"),
@@ -588,7 +591,7 @@ test "state cells take their type and storage from the RT_SIGS row" {
 }
 
 test "C_RT_SIGS is strictly lexicographically sorted for binary search" {
-    assert C_RT_SIGS.len() == 123
+    assert C_RT_SIGS.len() == 124
     for i in 1..C_RT_SIGS.len() {
         assert std.text.cmp(C_RT_SIGS[i - 1].sym, C_RT_SIGS[i].sym) is Ordering.Less
     }
@@ -596,7 +599,7 @@ test "C_RT_SIGS is strictly lexicographically sorted for binary search" {
 }
 
 test "C_RT_SIGS single table derives unique symbols, exact ASCII first-byte mask, and B64/B32 parity" {
-    assert C_RT_SIGS.len() == 123
+    assert C_RT_SIGS.len() == 124
     let seen: Set<str> = Set.new()
     let firsts: [bool; 256] = [false; 256]
     let all_b64: str = ""
@@ -627,12 +630,12 @@ test "C_RT_SIGS single table derives unique symbols, exact ASCII first-byte mask
         assert runtime_declaration_for(entry.sym, PtrWidth.B32) == .Some(b32_decl.clone())
         all_b32.push(b32_decl); all_b32.push("\n")
     }
-    assert all_proto.len() == 5084
-    assert rt_decl_fingerprint(all_proto) == 3378443874
-    assert all_b64.len() == 6068
-    assert rt_decl_fingerprint(all_b64) == 1107110912
-    assert all_b32.len() == 6068
-    assert rt_decl_fingerprint(all_b32) == 558589031
+    assert all_proto.len() == 5132
+    assert rt_decl_fingerprint(all_proto) == 3507914091
+    assert all_b64.len() == 6124
+    assert rt_decl_fingerprint(all_b64) == 242002166
+    assert all_b32.len() == 6124
+    assert rt_decl_fingerprint(all_b32) == 3988447576
     for b in 0..256 { assert c_rt_first_byte_ok(b.to_u8()) == firsts[b] }
     for miss in [
         "", "!", "A", "WaitOnAddres", "WaitOnAddresse", "_NSGetEnviron0", "__error0",
@@ -649,9 +652,9 @@ test "C_RT_SIGS single table derives unique symbols, exact ASCII first-byte mask
     }
 }
 
-/// Outside judge: emit real LLVM IR modules containing all 123 B64/B32 `runtime_declaration_for`
+/// Outside judge: emit real LLVM IR modules containing all 124 B64/B32 `runtime_declaration_for`
 /// lines and parse-compile them with `clang-23` on x86-64 ELF, arm64 Mach-O, Windows COFF, and wasm32.
-test "clang-23 parses and compiles all 123 C_RT_SIGS runtime_declarations for B64 and B32" {
+test "clang-23 parses and compiles all 124 C_RT_SIGS runtime_declarations for B64 and B32" {
     let ir64: str = ""
     let ir32: str = ""
     for i in 0..C_RT_SIGS.len() {
@@ -1301,8 +1304,8 @@ priv fn has_emit_row_text(rows: Vec<EmitRow>, key: str, want: str) -> bool {
     } else { false }
 }
 
-test "base_unit_c_decls_for matches canonical C_RT_SIGS and DECL_* across all 20 targets" {
-    assert TARGET_PROFILES.len() == 20
+test "base_unit_c_decls_for matches canonical C_RT_SIGS and DECL_* across all 22 targets" {
+    assert TARGET_PROFILES.len() == 22
     let common_c: Vec<str> = ["printf", "fflush", "_exit", "malloc", "free", "memcmp", "strcmp", "strtoll", "strtoull", "strtod"]
     let posix_c: Vec<str> = ["dprintf", "dup2", "posix_memalign"]
     let rebuilt: Vec<EmitRow> = Vec.with_capacity(23u64)

@@ -332,8 +332,8 @@ test "an --export-rt host and its --dylib share current_tid and the root block; 
         let old_lib = tid_unit(RtMode.Shared, "lib_tid", "lib_root", old_tid)
         let dir = std.os.temp_dir("/tmp", "blood-rt-tid")?
         shard_test_write("$dir/host.ll", host_ir)?; shard_test_write("$dir/host_rt.ll", host_rt)?; shard_test_write("$dir/lib.ll", lib_ir)?; shard_test_write("$dir/old.ll", old_lib)?; shard_test_write("$dir/main.c", TID_HOST_C)?
-        let lib_flags: str = if std.os.linux() { "-shared -fPIC" } else { "-dynamiclib -undefined dynamic_lookup" }
-        let host_flags: str = if std.os.linux() { "-rdynamic -ldl" } else { "-Wl,-export_dynamic" }
+        let lib_flags: str = if std.os.target() is .Linux | .FreeBsd { "-shared -fPIC" } else { "-dynamiclib -undefined dynamic_lookup" }
+        let host_flags: str = if std.os.target() is .Linux | .FreeBsd { "-rdynamic -ldl" } else { "-Wl,-export_dynamic" }
         let out = shard_test_command(["-c", "\"$$1\" -Wno-override-module -O2 -fPIC $$3 \"$$2/lib.ll\" -o \"$$2/lib.so\" && \"$$1\" -Wno-override-module -O2 -fPIC $$3 \"$$2/old.ll\" -o \"$$2/old.so\" && \"$$1\" -Wno-override-module -O2 \"$2/host.ll\" \"$2/host_rt.ll\" \"$2/main.c\" $$4 -o \"$$2/host\" && \"$$2/host\" \"$$2/lib.so\" 1 && \"$$2/host\" \"$$2/old.so\" 0 && rm -rf \"$$2\" && echo TID_OK", "sh", cc, dir, lib_flags, host_flags])?
         assert out.contains("TID_OK")
     }
@@ -385,10 +385,10 @@ test "an OS test with no foreign call declares the assertion trap its pruned blo
     }
 }
 
-/// Builds a BIR module with a 4-variant unit-only enum (`Os`: Linux=0, MacOs=1, Windows=2, Wasm=3)
+/// Builds a BIR module with a 5-variant unit-only enum (`Os`: Linux=0, MacOs=1, Windows=2, Wasm=3, FreeBsd=4)
 /// and one function whose body dispatches on `BirOp.TargetOs` (typed as `BirTypeNode.Enum { def: 1 }`)
 /// in one of three shapes:
-/// - `0`: `match std.os.target() { .Linux => ..., .MacOs => ..., .Windows => ..., .Wasm => ... }`
+/// - `0`: `match std.os.target() { .Linux => ..., .MacOs => ..., .Windows => ..., .Wasm => ..., .FreeBsd => ... }`
 /// - `1`: `std.os.target() is .Windows` (join through `BirSlotKind.Temp`, then `Branch`)
 /// - `2`: `std.os.target() == .Windows` (`ExtractEnumTag` + `MakeEnum(2)` + `ExtractEnumTag` + `Binary.Eq`)
 priv fn rtp_os_enum_wire(target: str, shape: u8) -> BirWire {
@@ -403,6 +403,7 @@ priv fn rtp_os_enum_wire(target: str, shape: u8) -> BirWire {
             BirVariantDef { name: "MacOs", fields: [], field_ranges: [] },
             BirVariantDef { name: "Windows", fields: [], field_ranges: [] },
             BirVariantDef { name: "Wasm", fields: [], field_ranges: [] },
+            BirVariantDef { name: "FreeBsd", fields: [], field_ranges: [] },
         ],
         group: [],
     }]
@@ -410,19 +411,21 @@ priv fn rtp_os_enum_wire(target: str, shape: u8) -> BirWire {
     let c_mac = CSignature { symbol: "os_enum_macos_only", kind: FfiKind.Plain, params: [], ret: CRet.Int { scalar: BirScalar.I32 }, errno: false, variadic_from: Option.None, callbacks: [], target_mask: 2u8 }
     let c_win = CSignature { symbol: "os_enum_win_only", kind: FfiKind.Plain, params: [], ret: CRet.Int { scalar: BirScalar.I32 }, errno: false, variadic_from: Option.None, callbacks: [], target_mask: 4u8 }
     let c_wasm = CSignature { symbol: "os_enum_wasm_only", kind: FfiKind.Plain, params: [], ret: CRet.Int { scalar: BirScalar.I32 }, errno: false, variadic_from: Option.None, callbacks: [], target_mask: 8u8 }
-    let c_nonwin = CSignature { symbol: "os_enum_nonwin_only", kind: FfiKind.Plain, params: [], ret: CRet.Int { scalar: BirScalar.I32 }, errno: false, variadic_from: Option.None, callbacks: [], target_mask: 11u8 }
+    let c_freebsd = CSignature { symbol: "os_enum_freebsd_only", kind: FfiKind.Plain, params: [], ret: CRet.Int { scalar: BirScalar.I32 }, errno: false, variadic_from: Option.None, callbacks: [], target_mask: 16u8 }
+    let c_nonwin = CSignature { symbol: "os_enum_nonwin_only", kind: FfiKind.Plain, params: [], ret: CRet.Int { scalar: BirScalar.I32 }, errno: false, variadic_from: Option.None, callbacks: [], target_mask: 27u8 }
     let blocks: Vec<BirBlock> = []
     let slots: Vec<BirSlot> = []
     let reg_types: Vec<u32> = []
     if shape == 0u8 {
-        // r0: Os (TargetOs), r1: U8 (ExtractEnumTag), r2..r5: U64 results, r6: I32 dummy ccall dst
-        reg_types = [4, 2, 1, 1, 1, 1, 1]
+        // r0: Os (TargetOs), r1: U8 (ExtractEnumTag), r2..r5 and r7: U64 results, r6: I32 dummy ccall dst
+        reg_types = [4, 2, 1, 1, 1, 1, 1, 1]
         blocks = [
-            BirBlock { id: 0, label: "", insts: [ir_probe_inst(BirOp.TargetOs { dst: 0 }), ir_probe_inst(BirOp.ExtractEnumTag { dst: 1, enum_hash: 1, src: 0 })], term: BirTerminator.Switch { discr: 1, discr_ty: BirScalar.U8, cases: [BirSwitchCase { case: 0, block: 1 }, BirSwitchCase { case: 1, block: 2 }, BirSwitchCase { case: 2, block: 3 }], default_bb: 4 }, loop_origin: Option.None },
+            BirBlock { id: 0, label: "", insts: [ir_probe_inst(BirOp.TargetOs { dst: 0 }), ir_probe_inst(BirOp.ExtractEnumTag { dst: 1, enum_hash: 1, src: 0 })], term: BirTerminator.Switch { discr: 1, discr_ty: BirScalar.U8, cases: [BirSwitchCase { case: 0, block: 1 }, BirSwitchCase { case: 1, block: 2 }, BirSwitchCase { case: 2, block: 3 }, BirSwitchCase { case: 3, block: 4 }], default_bb: 5 }, loop_origin: Option.None },
             BirBlock { id: 1, label: "", insts: [ir_probe_inst(BirOp.CCall { dst: 6, errno: Option.None, sig: c_lin, args: [] }), ir_probe_const(2, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 10 })], term: BirTerminator.Return { value: 2, origin: Option.None }, loop_origin: Option.None },
             BirBlock { id: 2, label: "", insts: [ir_probe_inst(BirOp.CCall { dst: 6, errno: Option.None, sig: c_mac, args: [] }), ir_probe_const(3, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 20 })], term: BirTerminator.Return { value: 3, origin: Option.None }, loop_origin: Option.None },
             BirBlock { id: 3, label: "", insts: [ir_probe_inst(BirOp.CCall { dst: 6, errno: Option.None, sig: c_win, args: [] }), ir_probe_const(4, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 30 })], term: BirTerminator.Return { value: 4, origin: Option.None }, loop_origin: Option.None },
             BirBlock { id: 4, label: "", insts: [ir_probe_inst(BirOp.CCall { dst: 6, errno: Option.None, sig: c_wasm, args: [] }), ir_probe_const(5, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 40 })], term: BirTerminator.Return { value: 5, origin: Option.None }, loop_origin: Option.None },
+            BirBlock { id: 5, label: "", insts: [ir_probe_inst(BirOp.CCall { dst: 6, errno: Option.None, sig: c_freebsd, args: [] }), ir_probe_const(7, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 50 })], term: BirTerminator.Return { value: 7, origin: Option.None }, loop_origin: Option.None },
         ]
     } else if shape == 1u8 || shape == 3u8 {
         // `std.os.target() is .Windows` joining via BirSlotKind.Temp slot 0:
@@ -471,12 +474,13 @@ priv fn rtp_os_enum_wire(target: str, shape: u8) -> BirWire {
     BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
 }
 
-test "prune_target_blocks folds enum TargetOs for match, is (Temp join), and == across all 4 OSes without leaking dead foreign declares" {
-    let targets: [(str, LlvmTarget, u32, str); 4] = [
+test "prune_target_blocks folds enum TargetOs for match, is (Temp join), and == across all 5 OSes without leaking dead foreign declares" {
+    let targets: [(str, LlvmTarget, u32, str); 5] = [
         ("x86_64-unknown-linux-gnu", LlvmTarget.X86_64Linux, 0u32, "@os_enum_linux_only"),
         ("aarch64-apple-darwin", LlvmTarget.Aarch64MacOs, 1u32, "@os_enum_macos_only"),
         ("x86_64-pc-windows-msvc", LlvmTarget.X86_64Windows, 2u32, "@os_enum_win_only"),
         ("wasm32-unknown-unknown", LlvmTarget.Wasm32Unknown, 3u32, "@os_enum_wasm_only"),
+        ("x86_64-unknown-freebsd14.5", LlvmTarget.X86_64FreeBsd, 4u32, "@os_enum_freebsd_only"),
     ]
     for entry in targets {
         let (triple, tgt, want_tag, want_match_sym) = entry
@@ -535,14 +539,13 @@ test "X86_64None guards 4-variant Os enum, formats none mask, traps host-only li
     f4_cut.target_mask = 1
     prune_bir_target_blocks(mut f4_cut, w4.module.types, w4.module.enums.view_of(), .X86_64None, "x86_64-unknown-none")?
     assert f4_cut.blocks[0].term is .Trap
-    let e5 = w4.module.enums[0].clone()
-    e5.variants.push(BirVariantDef { name: "FreeBsd", fields: [], field_ranges: [] })
-    let enums5: Vec<BirEnumDef> = [e5]
+    // `w4` already carries the 5-variant `Linux..FreeBsd` enum.
+    let enums5: Vec<BirEnumDef> = [w4.module.enums[0].clone()]
     // Bare tag 5 has no variant even in the 5-variant Linux..FreeBsd Os enum.
     let f5_bare = w4.module.functions[0].function.clone()
     assert try { prune_bir_target_blocks(mut f5_bare, w4.module.types, enums5.view_of(), .X86_64None, "x86_64-unknown-none")?; false } catch { BodyGap { reason } => reason.contains("os_tag 5") }
     let c_none = CSignature { symbol: "os_enum_none_only", kind: .Plain, params: [], ret: .Int { scalar: .I32 }, errno: false, variadic_from: .None, callbacks: [], target_mask: 32 }
-    let mut force = w4.module.functions[0].function.clone()
+    let force = w4.module.functions[0].function.clone()
     force.blocks[0].insts = [ir_probe_inst(.CCall { dst: 6, errno: .None, sig: c_none, args: [] }), ir_probe_const(5, .Scalar { scalar: .U64, bits: 50 })]
     force.blocks.push(BirBlock { id: 5, label: "", insts: [], term: .Return { value: 5, origin: .None }, loop_origin: .None })
     // A @target(os: "none") call fails with the formatted "none" mask when forced reachable on Linux.
@@ -731,7 +734,9 @@ test "RtMemcmp guards len > i32::MAX with @llvm.trap before @memcmp on B32 and k
     assert def64.contains("nofree nosync memory(read) willreturn mustprogress")
     provide { std.os.Libc } {
         let cc = ir_judge_cc(); assert cc != ""
-        ir_judge(cc, "rt_memcmp_b32", "target triple = \"wasm32-unknown-unknown\"\n${b32_ir}")?
+        if ir_judge_cc_has_wasm(cc)? {
+            ir_judge(cc, "rt_memcmp_b32", "target triple = \"wasm32-unknown-unknown\"\n${b32_ir}")?
+        }
         ir_judge(cc, "rt_memcmp_b64", b64_ir)?
     }
 }
@@ -825,10 +830,14 @@ test "RtStrFromParts and RtBufFromParts enforce B32 i32::MAX and B64 CAP_LIMIT b
 
     provide { std.os.Libc } {
         let cc = ir_judge_cc(); assert cc != ""
-        ir_judge(cc, "rt_str_from_parts_b32", "target triple = \"wasm32-unknown-unknown\"\n${str32}")?
+        if ir_judge_cc_has_wasm(cc)? {
+            ir_judge(cc, "rt_str_from_parts_b32", "target triple = \"wasm32-unknown-unknown\"\n${str32}")?
+        }
         ir_judge(cc, "rt_str_from_parts_b64", str64)?
-        ir_judge(cc, "rt_buf_from_parts_b32", "target triple = \"wasm32-unknown-unknown\"\n${buf32}")?
-        ir_judge(cc, "rt_buf_from_parts_b32_zst", "target triple = \"wasm32-unknown-unknown\"\n${buf32_zst}")?
+        if ir_judge_cc_has_wasm(cc)? {
+            ir_judge(cc, "rt_buf_from_parts_b32", "target triple = \"wasm32-unknown-unknown\"\n${buf32}")?
+            ir_judge(cc, "rt_buf_from_parts_b32_zst", "target triple = \"wasm32-unknown-unknown\"\n${buf32_zst}")?
+        }
     }
 }
 
@@ -873,8 +882,8 @@ test "target_live_blocks folds TargetOs guards and target_mask without failing o
     assert live_none[0] && live_none[1] && live_none[2] && live_none[3] && live_none[4]
 }
 
-test "runtime primitives: BirOp.Park emits public os_sync APIs on Darwin targets" {
-    for target in ["aarch64-apple-darwin", "arm64-apple-ios17.4"] {
+test "runtime primitives: BirOp.Park uses os_sync on Darwin and private umtx on FreeBSD" {
+    for target in ["aarch64-apple-darwin", "arm64-apple-ios17.4", "x86_64-unknown-freebsd14.5"] {
         let m = empty_module()
         m.refs = [tcallee(0xB91)]
         m.types = [.Unit, ty_scalar(.U64), ty_scalar(.U32)]
@@ -915,6 +924,14 @@ test "runtime primitives: BirOp.Park emits public os_sync APIs on Darwin targets
             unchecked_bounds: false, module: m, library: .None,
         }
         let ir = emit_fn_unit(ir_probe_unit(w, [])?)?
+        if target == "x86_64-unknown-freebsd14.5" {
+            assert ir.contains("call i32 @_umtx_op(ptr %pkp_")
+            assert ir.contains("i32 15, i64 %pke_")
+            assert ir.contains("i32 16, i64 1, ptr null")
+            assert ir.contains("i32 16, i64 2147483647, ptr null")
+            assert !ir.contains("@syscall(")
+            continue
+        }
         assert ir.contains("declare i32 @os_sync_wait_on_address(ptr, i64, i64, i32) nounwind")
         assert ir.contains("declare i32 @os_sync_wake_by_address_any(ptr, i64, i32) nounwind")
         assert ir.contains("declare i32 @os_sync_wake_by_address_all(ptr, i64, i32) nounwind")

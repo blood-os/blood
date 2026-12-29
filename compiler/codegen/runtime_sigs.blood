@@ -55,7 +55,7 @@ priv fn rt_c_attr(sym: str, ret: RtCTy, move params: Vec<RtCTy>, attrs: RtCAttrs
 /// A symbol `std.os.Libc` binds in two forms (a `str` and a `std.ffi.CStr` path) needs its row
 /// here: the forms lower to different `extern_declaration`s, and one shard cannot declare a symbol
 /// twice.
-priv const C_RT_SIG_SPECS: [RtCSigSpec; 123] = [
+priv const C_RT_SIG_SPECS: [RtCSigSpec; 124] = [
     rt_c("CloseHandle", .I32, [.I64]),
     rt_c("CreateFileW", .I64, [.Ptr, .I32, .I32, .Ptr, .I32, .I32, .I64]),
     rt_c("FreeLibrary", .I32, [.Ptr]),
@@ -99,6 +99,7 @@ priv const C_RT_SIG_SPECS: [RtCSigSpec; 123] = [
     rt_c_attr("_setjmp", RtCTy.I32, [RtCTy.Ptr], .ReturnsTwice),
     rt_c_attr("_setjmpex", RtCTy.I32, [RtCTy.Ptr, RtCTy.Ptr], .ReturnsTwice),
     rt_c("_setmode", RtCTy.I32, [RtCTy.I32, RtCTy.I32]),
+    rt_c("_umtx_op", .I32, [.Ptr, .I32, .I64, .Ptr, .Ptr]),
     rt_c("atexit", RtCTy.I32, [RtCTy.Ptr]),
     rt_c("blood_restore_abnormal_exit", RtCTy.Void, []),
     rt_c("calloc", RtCTy.AddrPtr, [RtCTy.Size, RtCTy.Size]),

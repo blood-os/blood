@@ -1,4 +1,4 @@
-/* POSIX PTY helper for `pkg/pty` (Linux and macOS).
+/* POSIX PTY helper for `pkg/pty` (Linux, FreeBSD, and macOS).
  * Keeps post-fork child setup strictly async-signal-safe (zero heap allocation,
  * direct `execve` PATH walk, CLOEXEC error pipe) and reads platform `TIOCSWINSZ`
  * / `TIOCSCTTY` / `struct winsize` definitions straight from system headers. */
@@ -28,6 +28,12 @@
 #include <limits.h>
 #include <sys/proc.h>
 #include <sys/proc_info.h>
+#elif defined(__FreeBSD__)
+#include <limits.h>
+#include <sys/proc.h>
+#include <sys/sysctl.h>
+#include <sys/user.h>
+extern char **environ;
 #else
 #include <dirent.h>
 #include <sys/vfs.h>
@@ -460,6 +466,47 @@ static size_t signal_session_others_once(
     free(pids);
     return added;
 }
+#elif defined(__FreeBSD__)
+static size_t signal_session_others_once(
+    pid_t sid, pid_t self_pid, pid_t self_pgid, pid_t self_sid, int sig,
+    pgrp_set *seen
+) {
+    (void)self_sid;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0 };
+    struct kinfo_proc *procs = NULL;
+    size_t have = 0;
+    /* Process churn between size query and read can return ENOMEM; retry a few times. */
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        size_t len = 0;
+        if (sysctl(mib, 4, NULL, &len, NULL, 0) < 0 || len == 0) return 0u;
+        size_t cap = len + 64u * sizeof(struct kinfo_proc);
+        if (cap < len || cap > (size_t)INT_MAX) return 0u;
+        struct kinfo_proc *buf = (struct kinfo_proc *)calloc(1, cap);
+        if (buf == NULL) return 0u;
+        have = cap;
+        if (sysctl(mib, 4, buf, &have, NULL, 0) == 0 && have <= cap) {
+            procs = buf;
+            break;
+        }
+        free(buf);
+        if (errno != ENOMEM) return 0u;
+    }
+    if (procs == NULL) return 0u;
+    size_t count = have / sizeof(struct kinfo_proc);
+    size_t added = 0u;
+    for (size_t i = 0; i < count; ++i) {
+        pid_t p = procs[i].ki_pid;
+        pid_t pg = procs[i].ki_pgid;
+        if (p <= 1 || p == sid || p == self_pid) continue;
+        if (pg <= 1 || pg == sid || pg == self_pgid) continue;
+        if (procs[i].ki_stat == SZOMB || procs[i].ki_sid != sid) continue;
+        /* Revalidate session membership against PID reuse before signaling the group. */
+        if (getsid(p) != sid) continue;
+        added += signal_session_pgrp(sid, self_pgid, pg, sig, seen);
+    }
+    free(procs);
+    return added;
+}
 #else
 static int parse_stat_long(const char **cur, long *out) {
     const char *s = *cur;
@@ -765,7 +812,7 @@ int32_t blood_pty_spawn(
         goto fail;
     }
     struct winsize ws = unpack_winsize(size_cells, size_pixels);
-#if defined(__linux__)
+#if defined(__linux__) || defined(__FreeBSD__)
     if (pipe2(err_pipe, O_CLOEXEC) < 0) {
         err = errno ? errno : EIO;
         goto fail;

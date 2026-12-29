@@ -477,12 +477,12 @@ pub fn profile_apply_symbolized_callers(sym_map: Map<u64, Vec<ProfSymLoc>>, glue
 }
 
 /// Symbolizes raw in-image caller PCs captured under `BLOOD_PROFILE_ALLOC_SITES=1` in one batched
-/// call to `prof_symbolize_addrs` (`atos` on macOS, `llvm-symbolizer`/`addr2line` on Linux).
-/// On Linux, checks the ELF header directly: `ps.load_base` comes from `dladdr().dli_fbase`,
+/// call to `prof_symbolize_addrs` (`atos` on macOS, `llvm-symbolizer`/`addr2line` on Linux and FreeBSD).
+/// On ELF hosts (Linux, FreeBSD), checks the ELF header directly: `ps.load_base` comes from `dladdr().dli_fbase`,
 /// which is already the load bias for zero-based PIE (`ET_DYN`), whereas non-PIE (`ET_EXEC`) uses
 /// absolute virtual addresses and needs bias `0`. (Do not pass `dli_fbase` through
 /// `psamp_file_elf_pie_load_addr`, which expects a perf `PF_X` mmap base and subtracts `p_vaddr - p_offset`.)
-priv fn prof_alloc_linux_load_bias(bin_path: str, dli_fbase: u64) -> u64 needs { std.sys.Fs } {
+priv fn prof_alloc_elf_load_bias(bin_path: str, dli_fbase: u64) -> u64 needs { std.sys.Fs } {
     if bin_path == "" || dli_fbase == 0u64 { return 0u64 }
     let fd = try { std.sys.Fs.open(bin_path, std.sys.OpenHow.ReadNonBlock)? } catch { std.sys.IoError { .. } => return 0u64 }
     defer std.sys.Fs.close_quiet(move fd)
@@ -492,7 +492,7 @@ priv fn prof_alloc_linux_load_bias(bin_path: str, dli_fbase: u64) -> u64 needs {
 }
 
 /// Symbolizes raw in-image caller PCs captured under `BLOOD_PROFILE_ALLOC_SITES=1` in one batched
-/// call to `prof_symbolize_addrs` (`atos` on macOS, `llvm-symbolizer`/`addr2line` on Linux).
+/// call to `prof_symbolize_addrs` (`atos` on macOS, `llvm-symbolizer`/`addr2line` on Linux and FreeBSD).
 /// Returns any symbolizer warning.
 pub fn profile_symbolize_alloc_callers(bin_path: str, cc_path: str, glue_labels: Map<str, ProfGlueLabel>, sym_mode: ProfSymPathMode, mut ps: ProfParsedStats) -> Option<str> needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     if ps.incomplete || ps.site_pcs.len() != ps.sites.len() { return Option.None }
@@ -501,8 +501,8 @@ pub fn profile_symbolize_alloc_callers(bin_path: str, cc_path: str, glue_labels:
         for pc in pcs { addrs.push(pc) }
     }
     if addrs.len() == 0u64 { return Option.None }
-    let load_addr: u64 = if std.os.target_os() == 0u8 {
-        prof_alloc_linux_load_bias(bin_path, ps.load_base)
+    let load_addr: u64 = if std.os.target() is .Linux | .FreeBsd {
+        prof_alloc_elf_load_bias(bin_path, ps.load_base)
     } else {
         ps.load_base
     }
@@ -560,7 +560,7 @@ priv fn prof_env_with_stats(base_env: Vec<str>, fd: i32, sites: bool, live: bool
 }
 
 priv fn prof_read_stats_file(path: str) -> Option<str> needs { std.os.Libc } {
-    if std.os.target_os() >= 2u8 { return Option<str>.None }
+    if std.os.target() is .Windows | .Wasm { return Option<str>.None }
     let pre = try {
         provide { std.sys.SystemFs } { std.sys.Fs.lstat(path)? }
     } catch { std.sys.IoError { .. } => return Option<str>.None }

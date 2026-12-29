@@ -370,7 +370,7 @@ test "packet framing round-trips and enforces MAX_PACKET_BYTES before allocating
             }
             assert send_over
         }
-        if std.os.target_os() >= 2u8 { return }
+        if (std.os.target() is .Windows | .Wasm) { return }
         let root: str = std.os.temp_dir("/tmp", "blood-dev-pkt")?
         defer { let _ = (try std.os.remove_all(root)).ok() }
         let path: str = std.path.join(root, "sock")
@@ -463,7 +463,7 @@ test "packet framing round-trips and enforces MAX_PACKET_BYTES before allocating
     }
 }
 test "ensure_private_dir rejects symlinks, non-0700 modes and regular files" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs } {
         let root = std.os.temp_dir("/tmp", "blood-dev-dir")?
         defer { let _ = (try std.os.remove_all(root)).ok() }
@@ -1301,7 +1301,7 @@ priv fn spawn_pass_fds_reason(pass_fds: Vec<(i32, i32)>, close_from_fd: i32) -> 
 }
 
 test "spawn_isolated_worker rejects invalid and overlapping pass_fds" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.ProcSys } {
         assert spawn_pass_fds_reason([(4i32, 2i32)], 6i32).contains("invalid pass_fds")
         assert spawn_pass_fds_reason([(-1i32, 4i32)], 6i32).contains("invalid pass_fds")
@@ -1319,7 +1319,7 @@ test "spawn_isolated_worker rejects invalid and overlapping pass_fds" {
 }
 
 test "drain_case_pipe_limited reports invalid and closed descriptors as Error" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.ProcSys } {
         let scratch = std.bytes.Bytes.zeroed(std.sys.READ_CHUNK)
         let out1: Vec<u8> = []
@@ -1410,7 +1410,7 @@ priv fn private_dir_opens(path: str) -> bool needs { std.os.Libc } {
 }
 
 test "open_private_dir and tighten_staged_regular enforce POSIX mode and nofollow" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs } {
         assert strip_trailing_slashes("/a/b") == "/a/b"
         assert strip_trailing_slashes("/a/b///") == "/a/b"

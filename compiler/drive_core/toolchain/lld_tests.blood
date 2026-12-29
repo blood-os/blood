@@ -175,6 +175,11 @@ test "lld: version, leaf, bin-dir, and file-key helpers" {
     assert link_parse_dotted_major("0") == .Some(0) && link_parse_dotted_major("21.1.3") == .Some(21)
     assert link_parse_dotted_major("21.") is .None && elf_parse_major("0") is .None
     assert clang_driver_version("clang-21") == .Some((21, "21"))
+    assert clang_driver_version("clang23") == .Some((23, "23"))
+    assert clang_driver_version("clang++23") == .Some((23, "23"))
+    assert clang_driver_version("clang-cl23") is .None
+    assert elf_lld_leaf_version("ld.lld23") == .Some((23, "23"))
+    assert elf_lld_leaf_version("ld.lld-23") == .Some((23, "23"))
     assert clang_driver_version("CLANG++-23.1.EXE") == .Some((23, "23.1"))
     assert clang_driver_version("x86_64-linux-gnu-clang++-20.1") == .Some((20, "20.1"))
     for bad in ["clang", "clang-0", "clang-21.", "clang-21..0", "clang-cl-23", "clang-format-21.1"] {

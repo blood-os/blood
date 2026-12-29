@@ -90,7 +90,7 @@ pub layer std.sys.Unix.Live: std.sys.Unix {
     fn accept(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
         try {
             provide { std.os.Libc } {
-                if std.os.target() is .Linux | .MacOs {
+                if std.os.target() is .Linux | .MacOs | .FreeBsd {
                     net_wait_then_accept(listener) { try std.os.unix_accept(listener) }?
                 } else {
                     std.os.unix_accept(listener)?

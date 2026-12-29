@@ -8,6 +8,7 @@ pub const HOST_LLVM_MAX_MAJOR: u64 = 23u64
 
 /// Descending LLVM major versions probed in standard Linux directories.
 const HOST_LINUX_LLVM_VERSIONS: [u64; 5] = [23u64, 22u64, 21u64, 20u64, 19u64]
+priv const HOST_FREEBSD_LLVM_VERSIONS: [u64; 8] = [23u64, 22u64, 21u64, 20u64, 19u64, 18u64, 17u64, 16u64]
 
 /// How `find_host_tool` searches for an external tool.
 @derive(std.Eq, std.Show, Copy)
@@ -117,6 +118,14 @@ pub fn host_tool_default_llvm_dirs(target_os: u8, proc_arch: str, userprofile: s
     }
     if target_os == 2u8 {
         return windows_llvm_dirs_with(proc_arch, userprofile)
+    }
+    if target_os == 4u8 {
+        // FreeBSD ports install LLVM under `/usr/local/llvmNN/bin` (unversioned tool names)
+        // and versioned wrapper links in `/usr/local/bin`.
+        let out: Vec<str> = []
+        for ver in HOST_FREEBSD_LLVM_VERSIONS { out.push("/usr/local/llvm$ver/bin") }
+        out.push("/usr/local/bin")
+        return out
     }
     []
 }
@@ -506,7 +515,7 @@ pub fn find_host_tool_with(base: str, kind: ToolKind, probe: HostToolProbe) -> O
         if link_first_in_dirs_style(extra, base, style) is .Some(value) {
             return .Some(value)
         }
-        if os == 0u8 && probe.linux_usr_bin != "" {
+        if (os == 0u8 || os == 4u8) && probe.linux_usr_bin != "" {
             for ver in HOST_LINUX_LLVM_VERSIONS {
                 if host_exec_in_dir(probe.linux_usr_bin, "$base-$ver", style) is .Some(value) {
                     return .Some(value)
@@ -597,6 +606,14 @@ pub fn host_tool_install_hint_for(target_os: u8, base: str) -> str {
         }
         if base == "samply" { return "install with `cargo install samply`" }
         return "install `$base` and ensure it is on PATH"
+    }
+    if target_os == 4u8 {
+        if base.starts_with("llvm-") {
+            return "install with `pkg install llvm23` or set BLOOD_LLVM_BIN=/usr/local/llvm23/bin"
+        }
+        if base == "perf" { return "`perf` is Linux-only; FreeBSD hardware counters use pmc(3) instead" }
+        if base == "samply" { return "install with `cargo install samply`" }
+        return "install `$base` via `pkg` and ensure it is on PATH"
     }
     "tool `$base` is unavailable on this host target"
 }

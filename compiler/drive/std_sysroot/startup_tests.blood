@@ -475,7 +475,7 @@ test "QueryStd.overlay accepts disjoint profile targets and declines mounted one
         for entry in ["", ".", "std", "STD", "r#std", "std/", "std/empty", "std.helper", "./std"] {
             declined.push(ProfileRequest { entry: entry.clone(), cdylib: true, mode: .Static })
         }
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             std.os.symlink("$ws/std", "$ws/link_std")?
             declined.push(ProfileRequest { entry: "link_std", mode: .Prove { targets: ["link_std"] } })
             declined.push(ProfileRequest { entry: "link_std/", mode: .Prove { targets: ["link_std/"] } })

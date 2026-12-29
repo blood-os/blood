@@ -592,7 +592,7 @@ test "guard ring: cap one recycles and evicts with live bounded" {
 }
 
 test "guard ring: eviction spills to freelist before bumping RING_PUB or releasing FULL" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     let page = guard_page_bytes()
     assert GUARD_CTL_BYTES <= 512
     let prot = std.rt.PROT_READ | std.rt.PROT_WRITE
@@ -1098,8 +1098,23 @@ test "guard: warn_once latches each bit once and writes its line" {
     assert report.1 == "guard warn exhausted\nguard warn commit\n"
 }
 
+@target(os: "linux", os: "macos", os: "freebsd")
+priv shareable extern service GuardMinCoreSys {
+    fn mincore(addr: u64, len: u64, @ptr mut vec: [u8]) -> i32 = "mincore";
+}
+
+/// Whether `[addr, addr + bytes)` is unmapped: Linux and macOS `mprotect` fail `ENOMEM` on a hole.
+/// FreeBSD `mprotect` returns `0` on holes without mapping them, so FreeBSD asks `mincore`, which
+/// fails `ENOMEM` there (macOS `mincore` zero-fills holes instead of failing).
+priv fn guard_range_unmapped_for_test(addr: u64, bytes: u64) -> bool {
+    if std.os.target() is .Linux | .MacOs { return !guard_protect_posix(addr, bytes, std.rt.PROT_READ | std.rt.PROT_WRITE) }
+    if !(std.os.target() is .FreeBsd) { return false }
+    let vec: [u8; 8] = [0u8; 8]
+    provide { GuardMinCoreSys } { GuardMinCoreSys.mincore(addr, bytes, mut vec) != 0 }
+}
+
 test "rt_once_commit_u32 handles commit, sweep, stale trap code, rollback, and uncounted unmap" {
-    if std.os.target_os() >= 2u8 { return () }
+    if (std.os.target() is .Windows | .Wasm) { return () }
     let shm: u64 = provide { std.rt.RtSys } {
         std.rt.RtSys.mmap(
             0u64, 4096u64, std.rt.PROT_READ | std.rt.PROT_WRITE,
@@ -1147,7 +1162,7 @@ test "rt_once_commit_u32 handles commit, sweep, stale trap code, rollback, and u
             assert rc1 == (ONCE_COMMIT_TRAP_BIT | TRAP_STEP_BUDGET_EXCEEDED.to_u64())
             assert std.rt.atomic_load_at<u32>(shm, std.sync.Ordering.Acquire) == GUARD_STATE_UNSET
             assert rt_load_u64(cout_a, 16u64) == 0u64 && rt_load_u64(cout_a, 24u64) == 0u64
-            assert !guard_protect_posix(m, pg_sz, std.rt.PROT_READ | std.rt.PROT_WRITE)
+            assert guard_range_unmapped_for_test(m, pg_sz)
             assert tls_get(TLS_JOB_TRAP_CODE) == 0u64
             let _ = std.u64.black_box(cout_a)
         })?
@@ -1214,7 +1229,7 @@ test "rt_once_commit_u32 handles commit, sweep, stale trap code, rollback, and u
             let _ = std.u64.black_box(off_hook.1)
             assert std.rt.atomic_load_at<u32>(shm, std.sync.Ordering.Acquire) == GUARD_STATE_OFF
             assert rt_load_u64(cout_a, 16u64) == 0u64 && rt_load_u64(cout_a, 24u64) == 0u64
-            assert !guard_protect_posix(m2, pg_sz, std.rt.PROT_READ | std.rt.PROT_WRITE)
+            assert guard_range_unmapped_for_test(m2, pg_sz)
             assert std.rt.atomic_load_at<u64>(root + ROOT_GUARD_CTL, std.sync.Ordering.Relaxed) == 0u64
             assert std.rt.atomic_load_at<u64>(root + ROOT_GUARD_BASE, std.sync.Ordering.Relaxed) == 0u64
             assert std.rt.atomic_load_at<u64>(root + ROOT_GUARD_PAGES, std.sync.Ordering.Relaxed) == 0u64

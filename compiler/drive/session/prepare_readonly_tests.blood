@@ -208,7 +208,7 @@ test "K2 lint --fix previews, applies and leaves a frozen tree byte-identical" {
         b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
         b2b_put(root, "lib.blood", src)
         b2b_put(root, "span.blood", span_src)
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             k2f_chmod("$root/lib.blood", 384u32)?
             k2f_chmod("$root/span.blood", 488u32)?
             assert k2f_perm("$root/lib.blood")? == 384u16 && k2f_perm("$root/span.blood")? == 488u16
@@ -218,7 +218,7 @@ test "K2 lint --fix previews, applies and leaves a frozen tree byte-identical" {
         let preview = b2b_lint(root, dry.clone(), id.clone())
         assert preview.text.contains("dry run")
         assert b2b_read(root, "lib.blood") == src && b2b_read(root, "span.blood") == span_src
-        if std.os.target_os() < 2u8 { assert k2f_perm("$root/lib.blood")? == 384u16 && k2f_perm("$root/span.blood")? == 488u16 }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { assert k2f_perm("$root/lib.blood")? == 384u16 && k2f_perm("$root/span.blood")? == 488u16 }
         assert b2b_check(root, dry.db, id.clone()).code == 0u8
         // `--frozen` turns even a committing fix into a preview: nothing is written.
         let apply = b2b_inv("$dir/db", Command.Lint { targets: [], fix: Option.Some(Apply.Commit) })
@@ -226,12 +226,12 @@ test "K2 lint --fix previews, applies and leaves a frozen tree byte-identical" {
         frozen.frozen = true
         let held = b2b_lint(root, frozen, id.clone())
         assert b2b_read(root, "lib.blood") == src && b2b_read(root, "span.blood") == span_src
-        if std.os.target_os() < 2u8 { assert k2f_perm("$root/lib.blood")? == 384u16 && k2f_perm("$root/span.blood")? == 488u16 }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { assert k2f_perm("$root/lib.blood")? == 384u16 && k2f_perm("$root/span.blood")? == 488u16 }
         assert held.text.contains("dry run") && !held.text.contains("committed")
         let wrote = b2b_lint(root, apply.clone(), id)
         assert wrote.text.contains("committed")
         assert b2b_read(root, "lib.blood") == want && b2b_read(root, "span.blood") == span_want
-        if std.os.target_os() < 2u8 { assert k2f_perm("$root/lib.blood")? == 384u16 && k2f_perm("$root/span.blood")? == 488u16 }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { assert k2f_perm("$root/lib.blood")? == 384u16 && k2f_perm("$root/span.blood")? == 488u16 }
         let head = b2b_head(apply.db)
         assert head.starts_with("bytes:")
         let id2 = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 11 }, "")?
@@ -244,7 +244,7 @@ test "K2 lint --fix previews, applies and leaves a frozen tree byte-identical" {
         let still = b2b_lint(root, apply, id2)
         assert still.code == 0u8 && still.text == again.text
         assert b2b_head("$dir/db") == synced
-        if std.os.target_os() < 2u8 { assert k2f_perm("$root/lib.blood")? == 384u16 && k2f_perm("$root/span.blood")? == 488u16 }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { assert k2f_perm("$root/lib.blood")? == 384u16 && k2f_perm("$root/span.blood")? == 488u16 }
     }
 }
 
@@ -1574,8 +1574,8 @@ test "K2 profile refuses malformed UTF-8 in --sums with sums_malformed instead o
 }
 
 priv extern service B2bPosixLink {
-    @target(os = "linux", os = "macos") fn symlink(target: str, linkpath: str) -> i32 fails { std.os.Errno } = "symlink";
-    @target(os = "linux", os = "macos") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+    @target(os = "linux", os = "macos", os = "freebsd") fn symlink(target: str, linkpath: str) -> i32 fails { std.os.Errno } = "symlink";
+    @target(os = "linux", os = "macos", os = "freebsd") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
 }
 
 priv fn commit_expect_abort(
@@ -1606,7 +1606,7 @@ test "K2 lint --fix refuses symlinks and FIFOs before reading and preserves abor
         let fixed_b = "namespace app;\n@derive(Copy)\nstruct B { x: u64 }\n"
         b2b_put(root, "a.blood", base_a)
         b2b_put(root, "b.blood", base_b)
-        if std.os.target_os() < 2 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             k2f_chmod("$root/a.blood", 384)?
             assert k2f_perm("$root/a.blood")? == 384
         }
@@ -1625,27 +1625,27 @@ test "K2 lint --fix refuses symlinks and FIFOs before reading and preserves abor
         ReplaceFaultGate.arm_before("$root/a.blood", [.Remove { path: "$root/b.blood" }])
         let r_naf = commit_expect_abort(mut disk, root, pair.view_of())
         assert r_naf.code == 1 && r_naf.text.contains("\"not_a_file\"") && b2b_read(root, "a.blood") == base_a
-        if std.os.target_os() < 2 { assert k2f_perm("$root/a.blood")? == 384 }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { assert k2f_perm("$root/a.blood")? == 384 }
 
         b2b_put(root, "a.blood", base_a)
         b2b_put(root, "b.blood", base_b)
-        if std.os.target_os() < 2 { k2f_chmod("$root/a.blood", 488)? }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { k2f_chmod("$root/a.blood", 488)? }
         ReplaceFaultGate.arm("", .Pass, .Pass, .None)
         let r_stale = commit_expect_abort(mut disk, root, [
             FileEditPlan { path: "a.blood", base: base_a.clone(), next: fixed_a.clone() },
             FileEditPlan { path: "b.blood", base: "namespace app;\nstruct Old {}\n", next: fixed_b.clone() },
         ])
         assert r_stale.code == 1 && r_stale.text.contains("\"stale\"") && b2b_read(root, "a.blood") == base_a
-        if std.os.target_os() < 2 { assert k2f_perm("$root/a.blood")? == 488 }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { assert k2f_perm("$root/a.blood")? == 488 }
 
         b2b_put(root, "a.blood", base_a)
-        if std.os.target_os() < 2 { k2f_chmod("$root/a.blood", 384)? }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { k2f_chmod("$root/a.blood", 384)? }
         ReplaceFaultGate.arm("$root/b.blood", .FailBefore, .Pass, .None)
         let r_wf = commit_expect_abort(mut disk, root, pair.view_of())
         assert r_wf.code == 1 && r_wf.text.contains("\"write_failed\"") && b2b_read(root, "a.blood") == base_a
-        if std.os.target_os() < 2 { assert k2f_perm("$root/a.blood")? == 384 }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { assert k2f_perm("$root/a.blood")? == 384 }
 
-        if std.os.target_os() < 2 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             // Multi-file commit: `a.blood` (0600) and `b.blood` (0750) are rewritten first
             // (`DefName` order: `pick_a` < `pick_b` < `pick_c`), then `c.blood` (0444) is refused and rollback
             // restores both earlier files' original bytes and exact modes.
@@ -1709,7 +1709,7 @@ priv fn lint_fix_seed_abc(root: str, src_a: str, src_b: str, src_c: str) needs {
     b2b_put(root, "a.blood", src_a)
     b2b_put(root, "b.blood", src_b)
     b2b_put(root, "c.blood", src_c)
-    if std.os.target_os() < 2 {
+    if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
         k2f_chmod("$root/a.blood", 384)?
         k2f_chmod("$root/b.blood", 488)?
         k2f_chmod("$root/c.blood", 416)?
@@ -1781,7 +1781,7 @@ test "K2 lint --fix accounts for post-rename publish failure and writes past 16 
         assert out1.code == 1u8 && calls1 == 2u64
         assert out1.text.contains("\"write_failed\"") && out1.text.contains("cannot write c.blood; nothing was changed")
         assert b2b_read(r1, "a.blood") == src_a && b2b_read(r1, "b.blood") == src_b && b2b_read(r1, "c.blood") == src_c
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             assert k2f_perm("$r1/a.blood")? == 384u16 && k2f_perm("$r1/b.blood")? == 488u16 && k2f_perm("$r1/c.blood")? == 416u16
         }
 
@@ -1797,7 +1797,7 @@ test "K2 lint --fix accounts for post-rename publish failure and writes past 16 
         assert out2.text.contains("cannot write c.blood, and could not restore c.blood; those files may hold the fixed text")
         assert !out2.text.contains("a.blood") && !out2.text.contains("b.blood")
         assert b2b_read(r2, "a.blood") == src_a && b2b_read(r2, "b.blood") == src_b && b2b_read(r2, "c.blood") == want_c
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             assert k2f_perm("$r2/a.blood")? == 384u16 && k2f_perm("$r2/b.blood")? == 488u16 && k2f_perm("$r2/c.blood")? == 416u16
         }
 
@@ -1818,7 +1818,7 @@ test "K2 lint --fix accounts for post-rename publish failure and writes past 16 
         let r4 = "$dir/app-single-persist"
         b2b_put(r4, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
         b2b_put(r4, "lib.blood", src_a)
-        if std.os.target_os() < 2u8 { k2f_chmod("$r4/lib.blood", 488u32)? }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { k2f_chmod("$r4/lib.blood", 488u32)? }
         let (out4, calls4) = lint_fix_fault_run(
             r4, "$dir/db-single-persist", id, "$r4/lib.blood", .FailAfter, .FailBefore, .None,
         )
@@ -1826,19 +1826,19 @@ test "K2 lint --fix accounts for post-rename publish failure and writes past 16 
         assert out4.text.contains("\"write_failed\"") && !out4.text.contains("nothing was changed")
         assert out4.text.contains("cannot write lib.blood, and could not restore lib.blood; those files may hold the fixed text")
         assert b2b_read(r4, "lib.blood") == want_a
-        if std.os.target_os() < 2u8 { assert k2f_perm("$r4/lib.blood")? == 488u16 }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { assert k2f_perm("$r4/lib.blood")? == 488u16 }
 
         let r5 = "$dir/app-single-transient"
         b2b_put(r5, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
         b2b_put(r5, "lib.blood", src_a)
-        if std.os.target_os() < 2u8 { k2f_chmod("$r5/lib.blood", 488u32)? }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { k2f_chmod("$r5/lib.blood", 488u32)? }
         let (out5, calls5) = lint_fix_fault_run(
             r5, "$dir/db-single-transient", id, "$r5/lib.blood", .FailAfter, .Pass, .None,
         )
         assert out5.code == 1u8 && calls5 == 2u64
         assert out5.text.contains("\"write_failed\"") && out5.text.contains("cannot write lib.blood; nothing was changed")
         assert b2b_read(r5, "lib.blood") == src_a
-        if std.os.target_os() < 2u8 { assert k2f_perm("$r5/lib.blood")? == 488u16 }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { assert k2f_perm("$r5/lib.blood")? == 488u16 }
 
         // 5. `commit_file_edits_hooked`, `read_checkout_snapshot`, and `k2_replace_regular_file`
         //    all handle files past 16 MiB and preserve POSIX mode bits.
@@ -1848,7 +1848,7 @@ test "K2 lint --fix accounts for post-rename publish failure and writes past 16 
         let want_len = exact_16m.len() + 1
         let disk = blood.drive_core.system_disk()
         b2b_put(dir, "big.blood", "keep\n")
-        if std.os.target_os() < 2 { k2f_chmod("$dir/big.blood", 488)? }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { k2f_chmod("$dir/big.blood", 488)? }
         let .Ready { snap: big_snap0 } = read_checkout_snapshot(mut disk, dir, "big.blood") else {
             assert false
             return
@@ -1866,12 +1866,12 @@ test "K2 lint --fix accounts for post-rename publish failure and writes past 16 
         assert big_out is .Applied { committed } && committed.len() == 1
         assert read_checkout_snapshot(mut disk, dir, "big.blood") is .Ready { snap: big_snap1 }
             && big_snap1.text.len() == want_len
-        if std.os.target_os() < 2 { assert k2f_perm("$dir/big.blood")? == 488 }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { assert k2f_perm("$dir/big.blood")? == 488 }
         b2b_put(dir, "big-fallback.blood", "keep\n")
-        if std.os.target_os() < 2 { k2f_chmod("$dir/big-fallback.blood", 488)? }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { k2f_chmod("$dir/big-fallback.blood", 488)? }
         assert k2_replace_regular_file("$dir/big-fallback.blood", over_16m)
         assert std.sys.Fs.stat("$dir/big-fallback.blood")?.len == want_len
-        if std.os.target_os() < 2 { assert k2f_perm("$dir/big-fallback.blood")? == 488 }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { assert k2f_perm("$dir/big-fallback.blood")? == 488 }
     }
 }
 
@@ -1895,7 +1895,7 @@ test "lint --fix rollback reports post-rename publish failure as unrestored" {
         //    because durability is unconfirmed, even though reads match `base_a`.
         b2b_put(root, "a.blood", base_a)
         b2b_put(root, "b.blood", base_b)
-        if std.os.target_os() < 2 { k2f_chmod("$root/a.blood", 384)? }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { k2f_chmod("$root/a.blood", 384)? }
         ReplaceFaultGate.arm("$root/a.blood", .Pass, .FailAfter, .None)
         ReplaceFaultGate.arm_before("$root/a.blood", [.Remove { path: "$root/b.blood" }])
         let r_after = commit_expect_abort(mut disk, root, pair.view_of())
@@ -1905,7 +1905,7 @@ test "lint --fix rollback reports post-rename publish failure as unrestored" {
         assert r_after.text.contains("b.blood is not a regular file, and could not restore a.blood")
         assert !r_after.text.contains("nothing was changed")
         assert b2b_read(root, "a.blood") == base_a
-        if std.os.target_os() < 2 { assert k2f_perm("$root/a.blood")? == 384 }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { assert k2f_perm("$root/a.blood")? == 384 }
 
         // 2. Rollback fails before writing (still `fixed_a`) or after an external overwrite
         //    (`ext_a`): reports `a.blood` unrestored and leaves the disk bytes alone.
@@ -1933,7 +1933,7 @@ test "lint --fix rollback reports post-rename publish failure as unrestored" {
         let src_lib = "namespace app;\n\npub fn pick_a(v: u64) -> u64 { v.clone() }\n"
         b2b_put(r_e2e, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
         b2b_put(r_e2e, "lib.blood", src_lib)
-        if std.os.target_os() < 2 { k2f_chmod("$r_e2e/lib.blood", 488)? }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { k2f_chmod("$r_e2e/lib.blood", 488)? }
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 4, b: 5, c: 6, d: 49 }, "")?
         let (out_e2e, calls_e2e) = lint_fix_fault_run(
             r_e2e, "$dir/db-e2e", id, "$r_e2e/lib.blood", .FailAfter, .FailAfter, .None,
@@ -1943,11 +1943,11 @@ test "lint --fix rollback reports post-rename publish failure as unrestored" {
         assert !out_e2e.text.contains("nothing was changed")
         assert out_e2e.text.contains("cannot write lib.blood, and could not restore lib.blood; those files may hold the fixed text")
         assert b2b_read(r_e2e, "lib.blood") == src_lib
-        if std.os.target_os() < 2 { assert k2f_perm("$r_e2e/lib.blood")? == 488 }
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) { assert k2f_perm("$r_e2e/lib.blood")? == 488 }
 
         // 4. End-to-end: an atomic same-byte inode swap between planning and commit is caught via
         //    the `std.sys.FileId` captured in the planning snapshot and rolls back earlier files.
-        if std.os.target_os() < 2 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             let r_swap = "$dir/app-inode-swap"
             let src_sb = "namespace app;\n\npub fn pick_b(v: u64) -> u64 { v.clone() }\n"
             b2b_put(r_swap, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")

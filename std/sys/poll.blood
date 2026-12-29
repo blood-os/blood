@@ -213,6 +213,9 @@ pub struct std.sys.Poller {
     priv regs: std.Vec<std.sys.PollReg>,
     /// kqueue EV_ADD replaces an existing filter, unlike EPOLL_CTL_ADD.
     priv darwin_regs: Map<i32, std.sys.PollReg> = Map.new<i32, std.sys.PollReg>(),
+    /// FreeBSD: readiness pulled by a non-rearming `flags = 0` `kevent` probe on a duplicate
+    /// `register`, delivered before the next kernel wait so pending edges are not lost.
+    priv freebsd_sentinels: i32 = -1,
     /// Mock: how many waits this handle has served, and the timeout the last one was asked for.
     priv waits: u64,
     priv last_timeout: std.Option<u64>,
@@ -533,7 +536,7 @@ namespace std.rt;
 /// Uncounted POSIX `close(2)` reusing [[TermExitSigSys]] for [[wake_close_and_release]].
 @inline
 priv fn wake_close_posix_fd(fd: i32) {
-    if std.os.target() is .Linux | .MacOs {
+    if std.os.target() is .Linux | .MacOs | .FreeBsd {
         if fd >= 0 { let _ = provide { TermExitSigSys } { TermExitSigSys.close(fd) } }
     }
 }
@@ -547,11 +550,11 @@ priv fn std.rt.wake_close_and_release(cell: u64, mode: std.rt.WakeCloseMode) {
     if cell == 0u64 { return () }
     std.rt.wake_close_barrier(cell)
     let kind = std.rt.wake_cell_kind(cell)
-    if std.os.target() is .Linux | .MacOs {
+    if std.os.target() is .Linux | .MacOs | .FreeBsd {
         let close_fd = match mode {
             .PollerOwned => kind == WAKE_KIND_EVENTFD && std.os.linux(),
             .Standalone => (kind == WAKE_KIND_EVENTFD && std.os.linux())
-                || (kind == WAKE_KIND_KQUEUE && std.os.target() is .MacOs),
+                || (kind == WAKE_KIND_KQUEUE && std.os.target() is .MacOs | .FreeBsd),
             .SkipReadHandle => false,
         }
         if close_fd { std.rt.wake_close_posix_fd(std.rt.wake_cell_fd(cell)) }
@@ -703,7 +706,7 @@ priv fn wake_attach(mut p: std.sys.Poller, token: std.sys.Token) -> u64 fails { 
     } else if std.os.linux() {
         let efd: i32 = linux_open_eventfd(p.fd, p.shape, std.sys.WAKE_CHANNEL_TOKEN)?;
         wake_cell_new(WAKE_KIND_EVENTFD, efd, token.raw)
-    } else if std.os.target() is .MacOs {
+    } else if std.os.target() is .MacOs | .FreeBsd {
         darwin_register_wake(p.fd, token)?;
         wake_cell_new(WAKE_KIND_KQUEUE, p.fd, token.raw)
     } else if std.os.target() is .Windows {
@@ -825,7 +828,7 @@ priv fn std.rt.wake_trigger(cell: u64, kind: u32) -> bool {
     if kind == WAKE_KIND_EVENTFD && std.os.linux() {
         return std.rt.linux_trigger_eventfd(std.rt.wake_cell_fd(cell))
     }
-    if kind == WAKE_KIND_KQUEUE && std.os.target() is .MacOs {
+    if kind == WAKE_KIND_KQUEUE && std.os.target() is .MacOs | .FreeBsd {
         let tok = std.sys.Token { raw: std.rt.wake_cell_token(cell) }
         return std.rt.darwin_trigger_wake(std.rt.wake_cell_fd(cell), tok)
     }
@@ -954,6 +957,10 @@ pub layer std.sys.Poll.Live: std.sys.Poll {
                 wake_close_and_release(cell);
             } else {
                 p.darwin_regs.clear()
+                if p.freebsd_sentinels >= 0 {
+                    provide { std.os.Libc } { std.os.close_quiet(move std.os.from_raw(p.freebsd_sentinels)) }
+                    p.freebsd_sentinels = -1
+                }
                 p.epoll_batch = .None
                 wake_close_and_release(cell);
                 system_close(raw)?

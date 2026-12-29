@@ -23,7 +23,7 @@ priv fn expect_cache_dir_invalid(move res: PrivateCacheDir) needs { std.os.Libc 
     }
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 test "private_cache: normalize_private_cache_root trims, validates, and remaps per OS" {
     assert normalize_private_cache_root("/opt/cache") == .Some("/opt/cache")
     assert normalize_private_cache_root("/opt/cache/") == .Some("/opt/cache")
@@ -47,7 +47,7 @@ test "private_cache: normalize_private_cache_root trims, validates, and remaps p
     assert normalize_private_cache_root("/var2/x") == .Some("/var2/x")
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 test "private_cache: open_private_cache_dir checks ancestors, modes, and symlinks" {
     provide { std.os.Libc } {
         let .Some(euid) = std.os.current_euid() else { assert false; return }
@@ -143,7 +143,7 @@ test "private_cache: open_private_cache_dir checks ancestors, modes, and symlink
     }
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 test "private_cache: read_private_memo_at checks leaf, kind, size, owner, links, and mode" {
     provide { std.os.Libc } {
         let base = std.os.temp_dir("/tmp", "blood-host-memo")?

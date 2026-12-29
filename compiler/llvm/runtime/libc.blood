@@ -61,7 +61,13 @@ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
 /// On Windows this traps only Darwin-only and Linux-only symbols, never POSIX symbols that a
 /// Win32 compatibility shim or MSVC CRT may supply. // kaizen:allow-compat
 pub fn target_lacks_c_symbol(t: LlvmTarget, symbol: str) -> bool {
-    if target_is_darwin(t) {
+    if target_profile(t).os is .FreeBsd {
+        // FreeBSD exports BSD interfaces and a subset of Linux's descriptor APIs.
+        if symbol == "issetugid" || symbol == "kqueue" || symbol == "pthread_main_np"
+            || symbol == "pipe2" || symbol == "eventfd" || symbol == "sched_getaffinity"
+            || symbol == "timerfd_create" || symbol == "timerfd_settime" { return false }
+        is_darwin_only(symbol) || is_linux_only(symbol)
+    } else if target_is_darwin(t) {
         is_linux_only(symbol)
     } else if target_is_windows(t) || target_is_wasm(t) || target_is_bare(t) {
         is_darwin_only(symbol) || is_linux_only(symbol)
@@ -70,8 +76,7 @@ pub fn target_lacks_c_symbol(t: LlvmTarget, symbol: str) -> bool {
     }
 }
 
-/// Darwin's own entry points (XNU/libSystem and Objective-C runtime). The emitter stubs each of
-/// these on non-Darwin targets so a declaration reached only behind a Darwin target guard links.
+/// Darwin entry points absent on Linux. [[target_lacks_c_symbol]] handles FreeBSD overlap.
 pub fn is_darwin_only(symbol: str) -> bool {
     symbol == "kqueue" || symbol == "kevent64" || symbol == "__getdirentries64" || symbol == "_NSGetExecutablePath" || symbol == "_NSGetEnviron" || symbol == "clock_gettime_nsec_np" || symbol == "mach_msg" || symbol == "pthread_main_np" || symbol == "issetugid"
         || symbol == "objc_msgSend" || symbol == "objc_msgSendSuper2" || symbol == "objc_autoreleasePoolPush" || symbol == "objc_autoreleasePoolPop" || symbol == "objc_getClass" || symbol == "objc_retain" || symbol == "objc_release"

@@ -1014,7 +1014,7 @@ priv fn k2_table_open_stat(dir: std.os.DirFd, leaf: str, limit: u64) -> Option<(
 priv const NS_PER_SEC: i64 = 1000000000i64
 
 priv fn k2_table_stat_reusable(st: blood.drive_core.ProbeStat, now_sec: i64) -> bool {
-    (std.os.target() is .Linux | .MacOs) && st.ino != 0u64 && st.mode != 0u16
+    (std.os.target() is .Linux | .MacOs | .FreeBsd) && st.ino != 0u64 && st.mode != 0u16
         && (st.mode & K2_TABLES_WRITABLE_BITS) == 0u16 && st.ctime_sec > 0i64
         && now_sec > std.i64.MIN + 1i64 && st.ctime_sec < now_sec - 1i64
 }

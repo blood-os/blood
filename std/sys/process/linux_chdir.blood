@@ -140,7 +140,7 @@ pub fn std.sys.actions_dir(mut actions: std.sys.SpawnActions, path: str) -> i32 
         if fp == 0u64 { return std.os.ENOSYS }
         return provide { LinuxChdirSys } { LinuxChdirSys.addchdir(fp, mut actions, path) }
     }
-    if std.os.target() is .MacOs {
+    if std.os.target() is .MacOs | .FreeBsd {
         return try { std.sys.ProcSys.actions_dir(mut actions, path)? } catch { std.os.Errno { code } => code }
     }
     std.os.ENOSYS

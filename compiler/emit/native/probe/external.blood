@@ -318,9 +318,79 @@ priv fn skip_local_asm_section(bytes: [u8], mut i: u64, kind: LocalAsmStrKind, m
     }
 }
 
+/// Whether the template literal at `i` begins with `.symver` (FreeBSD `<sys/cdefs.h>` `__asm__` labels).
+priv fn local_asm_starts_symver(bytes: [u8], i: u64) -> bool {
+    if i + 8u64 > bytes.len() || bytes[i] != '"' { return false }
+    std.bytes.eq(bytes[i..(i + 8u64)], b"\".symver")
+}
+
+/// One byte of a `.symver impl, sym[@]@verid` logical template. Only identifier bytes, `.` in the
+/// version, literal spaces after the comma, the single separator comma, and `@` separators pass:
+/// no quotes, backslashes, escapes, newlines, `;`, `#`, `/`, or other directives can ever appear.
+priv fn local_asm_symver_feed(b: u8, mut stage: u64, mut pos: u64) -> bool {
+    if stage == 0u64 {
+        let pref: [u8] = b".symver "
+        if pos >= pref.len() || b != pref[pos] { return false }
+        pos += 1u64
+        if pos == pref.len() { stage = 1u64; pos = 0u64 }
+        return true
+    }
+    if stage == 1u64 {
+        if pos == 0u64 {
+            if !np_is_c_ident_start(b) { return false }
+            pos = 1u64
+            return true
+        }
+        if np_is_c_ident_cont(b) { pos += 1u64; return true }
+        if b == ',' { stage = 2u64; pos = 0u64; return true }
+        return false
+    }
+    if stage == 2u64 {
+        if b == ' ' { return true }
+        if !np_is_c_ident_start(b) { return false }
+        stage = 3u64; pos = 1u64
+        return true
+    }
+    if stage == 3u64 {
+        if np_is_c_ident_cont(b) { pos += 1u64; return true }
+        if b == '@' { stage = 4u64; pos = 0u64; return true }
+        return false
+    }
+    if stage == 4u64 {
+        if b == '@' { return true }
+        if !(np_is_c_ident_cont(b) || b == '.') { return false }
+        stage = 5u64; pos = 1u64
+        return true
+    }
+    if !(np_is_c_ident_cont(b) || b == '.') { return false }
+    pos += 1u64
+    true
+}
+
+/// Consume concatenated string literals of one symbol-only `.symver impl, sym@verid` (or `@@@`)
+/// directive across `clang -E` literal splitting, leaving `i` just past its closing `)`.
+/// Returns `false` on any deviation, accepting no byte sequence that can read another file.
+priv fn skip_local_asm_symver(bytes: [u8], mut i: u64) -> bool {
+    let n = bytes.len()
+    let stage: u64 = 0u64
+    let pos: u64 = 0u64
+    while i < n && bytes[i] == '"' {
+        i += 1u64
+        while i < n && bytes[i] != '"' {
+            if !local_asm_symver_feed(bytes[i], mut stage, mut pos) { return false }
+            i += 1u64
+        }
+        if i >= n { return false }
+        i += 1u64
+        if !skip_local_asm_ws(bytes, mut i) { return false }
+    }
+    stage == 5u64 && pos > 0u64
+}
+
 /// Skip a local-source GNU inline assembly statement that cannot read another file, starting just
 /// after `asm` / `__asm` / `__asm__` (`after_kw`), and answer the index just past its closing `)`.
-/// Accepts optional `volatile`/`inline` qualifiers (not `goto`), single- or multi-line
+/// Accepts a single symbol-only FreeBSD `.symver` directive (no operands), or optional
+/// `volatile`/`inline` qualifiers (not `goto`) with single- or multi-line
 /// concatenated plain string literals that pass [[skip_local_asm_template]], `# <digit>`
 /// linemarkers between tokens, and up to three `: outputs : inputs : clobbers` sections.
 /// Applies the constraint policy returned by [[skip_local_asm_template]] and sets `saw_mem` when
@@ -344,6 +414,10 @@ priv fn skip_safe_local_asm(bytes: [u8], after_kw: u64, mut saw_mem: bool) -> Op
     if i >= n || bytes[i] != '(' { return .None }
     i += 1
     if !skip_local_asm_ws(bytes, mut i) { return .None }
+    if local_asm_starts_symver(bytes, i) {
+        if skip_local_asm_symver(bytes, mut i) && i < n && bytes[i] == ')' { return .Some(i + 1) }
+        return .None
+    }
     let .Some(ckind) = skip_local_asm_template(bytes, mut i) else { return .None }
     let sections: [LocalAsmStrKind; 3] = [ckind, ckind, .Clobber]
     for kind in sections {

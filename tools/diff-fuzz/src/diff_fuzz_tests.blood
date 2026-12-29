@@ -1775,6 +1775,7 @@ test "incremental v1/ws ablation, symlink confinement, routing checks, and in-pl
 test "incremental workspace edits stay no-follow and match materialized snapshots" {
     assert incremental_host_supported(.Linux)
     assert incremental_host_supported(.MacOs)
+    assert incremental_host_supported(.FreeBsd)
     assert !incremental_host_supported(.Windows)
     assert !incremental_host_supported(.Wasm)
 

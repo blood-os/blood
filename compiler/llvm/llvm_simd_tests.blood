@@ -1992,6 +1992,7 @@ priv fn simd_find_wasm_ld() -> str needs { std.os.Libc } {
     if named != "" && simd_exe_ok(named) { return named }
     for cand in [
         "/usr/bin/wasm-ld-23", "/usr/lib/llvm-23/bin/wasm-ld", "/bin/wasm-ld-23", "wasm-ld-23",
+        "/usr/local/llvm23/bin/wasm-ld", "/usr/local/bin/wasm-ld23", "wasm-ld23",
         "/opt/homebrew/opt/lld@23/bin/wasm-ld", "/opt/homebrew/opt/llvm@23/bin/wasm-ld", "wasm-ld",
     ] {
         if simd_exe_ok(cand) { return cand.clone() }
@@ -3016,7 +3017,7 @@ test "wasm32 zero-compare predicate movemask uses zext and single w32 reduction 
         assert primary != ""
         let judges: Vec<(str, str)> = Vec.new()
         let major_groups: Vec<Vec<(str, str)>> = [
-            [("/usr/lib/llvm-23/bin/clang", "/usr/lib/llvm-23/bin/wasm-ld"), ("clang-23", "wasm-ld-23")],
+            [("/usr/lib/llvm-23/bin/clang", "/usr/lib/llvm-23/bin/wasm-ld"), ("clang-23", "wasm-ld-23"), ("/usr/local/llvm23/bin/clang", "/usr/local/llvm23/bin/wasm-ld"), ("clang23", "wasm-ld23")],
             [("/usr/lib/llvm-22/bin/clang", "/usr/lib/llvm-22/bin/wasm-ld"), ("clang-22", "wasm-ld-22")],
             [("/usr/lib/llvm-21/bin/clang", "/usr/lib/llvm-21/bin/wasm-ld"), ("clang-21", "wasm-ld-21")],
         ]

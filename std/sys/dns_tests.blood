@@ -277,11 +277,15 @@ test "o_nofollow and o_directory match Darwin, Linux x86-64, and Linux arm64 con
     assert std.os.o_directory_for(false, std.os.CpuArch.X86_64) == 1048576
     assert std.os.o_directory_for(true, std.os.CpuArch.X86_64) == 65536
     assert std.os.o_directory_for(true, std.os.CpuArch.Aarch64) == 16384
-    assert std.os.o_directory() == std.os.o_directory_for(std.os.linux(), std.os.host_cpu())
+    if std.os.target() is .FreeBsd {
+        assert std.os.o_directory() == 131072
+    } else {
+        assert std.os.o_directory() == std.os.o_directory_for(std.os.linux(), std.os.host_cpu())
+    }
 }
 
 test "std.os.o_nofollow opens a regular file and rejects a symlink with ELOOP" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir: str = std.os.temp_dir("/tmp", "b2_dns_nofollow")?
         defer { let _ = remove_dir_best_effort(dir) }

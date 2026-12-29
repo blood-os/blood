@@ -3518,16 +3518,20 @@ test "read_from_fd_upto, borrowed reads, read_at, and recv_from_fd bound reads a
                 assert pv2.to_str()? == "[5678"
                 assert pb.read_from_borrowed_fd(rbfd, 32)? == 7
                 assert pb.to_str()? == "<<012349abcdef"
-                let pe1: i32 = try {
-                    let _ = pb.read_from_borrowed_fd_upto(wfd.borrow(), 8)?
-                    0
-                } catch { std.os.Errno { code } => code }
-                let pe2: i32 = try {
-                    let _ = pv2.read_from_borrowed_fd(wfd.borrow(), 8)?
-                    0
-                } catch { std.os.Errno { code } => code }
-                assert pe1 == std.os.EBADF
-                assert pe2 == std.os.EBADF
+                // FreeBSD pipes are bidirectional `O_RDWR` descriptors, so reading the write end
+                // blocks on its own empty queue instead of failing EBADF.
+                if !(std.os.target() is .FreeBsd) {
+                    let pe1: i32 = try {
+                        let _ = pb.read_from_borrowed_fd_upto(wfd.borrow(), 8)?
+                        0
+                    } catch { std.os.Errno { code } => code }
+                    let pe2: i32 = try {
+                        let _ = pv2.read_from_borrowed_fd(wfd.borrow(), 8)?
+                        0
+                    } catch { std.os.Errno { code } => code }
+                    assert pe1 == std.os.EBADF
+                    assert pe2 == std.os.EBADF
+                }
                 assert pb.len() == 14
                 assert pv2.len() == 5
             }

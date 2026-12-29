@@ -342,7 +342,7 @@ test "empty fs has only its roots and refuses every tree mutation" {
     }
 }
 
-@target(os = "linux", os = "macos")
+@target(os = "linux", os = "macos", os = "freebsd")
 priv extern service SparseSeekSys {
     fn ftruncate(fd: i32, length: i64) -> i32 fails { std.os.Errno } = "ftruncate";
     fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek";

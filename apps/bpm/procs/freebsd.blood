@@ -1,0 +1,215 @@
+/// FreeBSD amd64 process snapshots from `sysctl` (`KERN_PROC_PROC`, `KERN_PROC_ARGS`,
+/// `KERN_PROC_FILEDESC`, `hw.*`, `vm.loadavg`) — no procfs mount needed. Decoders are plain
+/// byte arithmetic over `<sys/user.h>` amd64 records so tests feed synthetic bytes on any host.
+namespace bpm.procs
+
+/// FreeBSD `sysctl(2)` seam for process, argument, file-descriptor and hardware MIBs.
+@target(os: "freebsd")
+pub shareable extern service FreeBsdProcSys {
+    priv fn query(@ptr mut mib: [i32], n: u32, @ptr mut out: [u8], mut len: u64, newp: u64, newlen: u64) -> i32 fails { std.os.Errno } = "sysctl"
+}
+
+/// `sizeof(struct kinfo_proc)` (`ki_structsize` at 0, 1088 on amd64).
+priv const KINFO_PROC_BYTES: u64 = 1088
+priv const FKI_PID: u64 = 72
+priv const FKI_PPID: u64 = 76
+priv const FKI_UID: u64 = 168
+priv const FKI_RUID: u64 = 172
+priv const FKI_RSS_PAGES: u64 = 264
+priv const FKI_RUNTIME_USEC: u64 = 328
+priv const FKI_START: u64 = 336
+priv const FKI_FLAG: u64 = 368
+priv const FKI_STAT: u64 = 388
+priv const FKI_COMM: u64 = 447
+priv const FKI_COMM_LEN: u64 = 20
+priv const FKI_THREADS: u64 = 596
+priv const FKI_TDFLAGS: u64 = 1080
+/// `P_KPROC` in `ki_flag`, and `TDF_SINTR` (interruptible sleep) in `ki_tdflags`.
+priv const P_KPROC: u32 = 4
+priv const TDF_SINTR: u32 = 8
+
+/// `struct kinfo_file` (`<sys/user.h>` amd64, 1392-byte records) field byte offsets.
+priv const KF_TYPE: u64 = 4
+priv const KF_FD: u64 = 8
+priv const KF_VNODE_KIND: u64 = 32
+priv const KF_DOMAIN: u64 = 36
+priv const KF_PROTOCOL: u64 = 44
+priv const KF_LOCAL: u64 = 48
+priv const KF_PEER: u64 = 176
+priv const KF_PATH: u64 = 368
+priv const KF_TYPE_VNODE: u32 = 1
+priv const KF_TYPE_SOCKET: u32 = 2
+priv const KF_VTYPE_VREG: u32 = 1
+/// `kf_fd` values below zero name pseudo-descriptors (`KF_FD_TYPE_CWD` -1, `KF_FD_TYPE_TEXT` -5).
+priv const KF_FD_CWD: u32 = 0xffff_ffff
+priv const KF_FD_TEXT: u32 = 0xffff_fffb
+
+priv const FREEBSD_AF_INET: u32 = 2
+priv const FREEBSD_AF_INET6: u32 = 28
+priv const FREEBSD_IPPROTO_TCP: u32 = 6
+priv const FREEBSD_IPPROTO_UDP: u32 = 17
+
+priv const KERN_PROC_PROC: i32 = 8
+priv const KERN_PROC_ARGS: i32 = 7
+priv const KERN_PROC_FILEDESC: i32 = 33
+priv const HW_PHYSMEM: i32 = 5
+priv const HW_PAGESIZE: i32 = 7
+
+/// Reads a whole variable-length `sysctl` answer, doubling capacity while the kernel answers
+/// `ENOMEM`. Caps growth at 64 MiB.
+priv fn freebsd_sysctl_bytes(mut mib: [i32], first_cap: u64) -> std.bytes.Bytes needs { FreeBsdProcSys } fails { std.os.Errno } {
+    if !(std.os.target() is .FreeBsd) { fail std.os.Errno { code: std.os.ENOSYS } }
+    loop (cap: u64 = first_cap) {
+        let buf = std.bytes.Bytes.zeroed(cap)
+        let len = cap
+        let n = mib.len().to_u32()
+        let data = buf.slice_mut(0, cap)
+        let rc: i32 = try { let _ = FreeBsdProcSys.query(mut mib, n, mut data, mut len, 0, 0)?; 0 } catch {
+            std.os.Errno { code } => code,
+        }
+        if rc == 0 { buf.truncate(len); return buf }
+        if rc != std.os.ENOMEM || cap >= 67_108_864 { fail std.os.Errno { code: rc } }
+        continue(cap * 2)
+    }
+}
+
+priv fn freebsd_scalar(a: i32, b: i32) -> u64 needs { FreeBsdProcSys } fails { std.os.Errno } {
+    let mib: [i32; 2] = [a, b]
+    let buf = freebsd_sysctl_bytes(mut mib, 64)?
+    // `hw.pagesize` and `hw.ncpu` are 4-byte `int`s; `hw.physmem` is 8-byte `u_long`.
+    if buf.len() >= 8 { le_u64(buf.view_of(), 0) } else if buf.len() >= 4 { le_u32(buf.view_of(), 0).to_u64() } else { 0u64 }
+}
+
+/// `ki_stat` (`SIDL`..`SLOCK`) with `TDF_SINTR` split into interruptible sleep vs disk sleep.
+priv fn freebsd_state(stat: u8, tdflags: u32) -> State {
+    match stat {
+        1 | 6 => .Idle,
+        2 => .Running,
+        3 => if (tdflags & TDF_SINTR) == 0 { .DiskSleep } else { .Sleeping },
+        4 => .Stopped,
+        5 => .Zombie,
+        7 => .DiskSleep,
+        _ => .Unknown,
+    }
+}
+
+/// Decodes one `kinfo_proc` record without arguments. Kernel `idle` holds each core's unused
+/// time, so its CPU reads `0`.
+priv fn freebsd_kinfo(rec: [u8], page_size: u64) -> Option<Proc> {
+    if rec.len() < KINFO_PROC_BYTES || le_u32(rec, 0).to_u64() != KINFO_PROC_BYTES { return .None }
+    let name_trim: str = darwin_cstr(rec, FKI_COMM, FKI_COMM_LEN) ?? ""
+    let kernel: bool = (le_u32(rec, FKI_FLAG) & P_KPROC) != 0
+    let usec: u32 = le_u32(rec, FKI_START + 8)
+    let state: State = freebsd_state(rec[FKI_STAT], le_u32(rec, FKI_TDFLAGS))
+    .Some(Proc {
+        pid: le_u32(rec, FKI_PID), ppid: le_u32(rec, FKI_PPID), uid: le_u32(rec, FKI_UID), ruid: le_u32(rec, FKI_RUID),
+        kind: if kernel { .Kernel } else { .User },
+        state: if kernel && state is .DiskSleep { .Sleeping } else { state },
+        threads: le_u32(rec, FKI_THREADS),
+        cpu_ns: if kernel && name_trim == "idle" { 0 } else { std.u64.saturating_mul(le_u64(rec, FKI_RUNTIME_USEC), 1000) },
+        rss_bytes: std.u64.saturating_mul(le_u64(rec, FKI_RSS_PAGES), page_size),
+        start_unix: le_u64(rec, FKI_START).to_i64(),
+        start_usec: if usec < 1_000_000 { usec } else { 0 },
+        name: name_trim, args: [],
+    })
+}
+
+priv fn freebsd_processes() -> std.bytes.Bytes needs { FreeBsdProcSys } fails { std.os.Errno } {
+    // KERN_PROC_PROC gives one record per process, not per thread.
+    let mib: [i32; 3] = [CTL_KERN, KERN_PROC, KERN_PROC_PROC]
+    freebsd_sysctl_bytes(mut mib, 256 * KINFO_PROC_BYTES)?
+}
+
+priv fn freebsd_reading(taken_ns: u64, now_unix: i64) -> Reading needs { FreeBsdProcSys } fails { std.os.Errno } {
+    let page: u64 = freebsd_scalar(CTL_HW, HW_PAGESIZE)?
+    let table = freebsd_processes()?
+    let b: [u8] = table.view_of()
+    let procs: Vec<Proc> = Vec.with_capacity(b.len() / KINFO_PROC_BYTES)
+    let at: u64 = 0
+    while at + KINFO_PROC_BYTES <= b.len() {
+        let .Some(p) = freebsd_kinfo(b[at..at + KINFO_PROC_BYTES], page) else { break }
+        at += KINFO_PROC_BYTES
+        if p.kind is .User && !(p.state is .Zombie) {
+            let argm: [i32; 4] = [CTL_KERN, KERN_PROC, KERN_PROC_ARGS, p.pid.to_i32()]
+            p.args = try {
+                let args = freebsd_sysctl_bytes(mut argm, ARGS_CAP)?
+                parse_cmdline(args.view_of())
+            } catch { std.os.Errno { .. } => [] }
+        }
+        procs.push(p)
+    }
+    let load_mib: [i32; 2] = [CTL_VM, VM_LOADAVG]
+    let load = freebsd_sysctl_bytes(mut load_mib, 64)?
+    let boot_mib: [i32; 2] = [CTL_KERN, KERN_BOOTTIME]
+    let boot = freebsd_sysctl_bytes(mut boot_mib, 64)?
+    Reading {
+        procs, taken_ns, now_unix, ncpu: freebsd_scalar(CTL_HW, HW_NCPU)?.to_u32(),
+        mem_total: freebsd_scalar(CTL_HW, HW_PHYSMEM)?, mem_available: .None,
+        load: if load.len() >= 24 { darwin_loadavg(load.view_of()) } else { .None },
+        boot_unix: if boot.len() >= 8 { le_u64(boot.view_of(), 0).to_i64() } else { 0 },
+    }
+}
+
+priv fn freebsd_start(pid: u32) -> Option<StartTime> needs { FreeBsdProcSys } {
+    let mib: [i32; 4] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid.to_i32()]
+    let buf = try { freebsd_sysctl_bytes(mut mib, KINFO_PROC_BYTES)? } catch { std.os.Errno { .. } => return .None }
+    if buf.len() < KINFO_PROC_BYTES { return .None }
+    .Some((freebsd_kinfo(buf.view_of(), 0)?).start())
+}
+
+/// A listening TCP or bound UDP socket from one `kinfo_file`. The record has no TCP state, so a
+/// TCP socket with a local port and an all-zero peer port counts as listening.
+priv fn freebsd_socket(rec: [u8]) -> Option<Socket> {
+    let domain: u32 = le_u32(rec, KF_DOMAIN)
+    let protocol: u32 = le_u32(rec, KF_PROTOCOL)
+    let v4: bool = domain == FREEBSD_AF_INET
+    if !v4 && domain != FREEBSD_AF_INET6 { return .None }
+    let tcp: bool = protocol == FREEBSD_IPPROTO_TCP
+    if !tcp && protocol != FREEBSD_IPPROTO_UDP { return .None }
+    if tcp && (rec[KF_PEER + 2] != 0 || rec[KF_PEER + 3] != 0) { return .None }
+    let port: u64 = (rec[KF_LOCAL + 2].to_u64() << 8) | rec[KF_LOCAL + 3].to_u64()
+    if port == 0 { return .None }
+    let addr: str = if v4 {
+        format_ip_port(rec[KF_LOCAL + 4..KF_LOCAL + 8], port)?
+    } else {
+        format_ip_port(rec[KF_LOCAL + 8..KF_LOCAL + 24], port)?
+    }
+    let proto: Proto = if tcp { if v4 { .Tcp } else { .Tcp6 } } else if v4 { .Udp } else { .Udp6 }
+    .Some(Socket { proto, addr, inode: 0 })
+}
+
+/// Decodes a `KERN_PROC_FILEDESC` answer into the detail pane's cwd, executable, regular files,
+/// listening sockets and descriptor count. Records are packed at `kf_structsize` bytes.
+priv fn freebsd_files(b: [u8]) -> Detail {
+    let d: Detail = Detail {}
+    let fds: u64 = 0
+    let at: u64 = 0
+    while at + KF_PATH < b.len() {
+        let size: u64 = le_u32(b, at).to_u64()
+        if size <= KF_PATH || size > b.len() - at { break }
+        let rec: [u8] = b[at..at + size]
+        at += size
+        let fd: u32 = le_u32(rec, KF_FD)
+        if fd == KF_FD_CWD { d.cwd = darwin_cstr(rec, KF_PATH, size - KF_PATH) }
+        if fd == KF_FD_TEXT { d.exe = darwin_cstr(rec, KF_PATH, size - KF_PATH) }
+        if fd > std.i32.MAX.to_u32() { continue }
+        fds += 1
+        let kind: u32 = le_u32(rec, KF_TYPE)
+        if kind == KF_TYPE_VNODE && le_u32(rec, KF_VNODE_KIND) == KF_VTYPE_VREG && d.files.len() < DETAIL_FILES {
+            if darwin_cstr(rec, KF_PATH, size - KF_PATH) is .Some(path) {
+                let seen: bool = for f in d.files { if f == path { break true } } else { false }
+                if !seen { d.files.push(path) }
+            }
+        } else if kind == KF_TYPE_SOCKET {
+            if freebsd_socket(rec) is .Some(sock) { d.listening.push(sock) }
+        }
+    }
+    d.fds = .Some(fds)
+    d
+}
+
+priv fn freebsd_detail(pid: u32) -> Detail needs { FreeBsdProcSys } {
+    let mib: [i32; 4] = [CTL_KERN, KERN_PROC, KERN_PROC_FILEDESC, pid.to_i32()]
+    let buf = try { freebsd_sysctl_bytes(mut mib, 262_144)? } catch { std.os.Errno { .. } => return Detail {} }
+    freebsd_files(buf.view_of())
+}

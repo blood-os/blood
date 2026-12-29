@@ -1833,7 +1833,7 @@ priv fn host_skip_reason(tools: HostTools, requirement: HostRequirement) -> Opti
             if incremental_host_supported(std.os.target()) {
                 .None
             } else {
-                .Some("requires Linux or macOS host")
+                .Some("requires Linux, macOS, or FreeBSD host")
             }
         }
         .CCompiler => {

@@ -280,8 +280,10 @@ priv fn drain_fdatsys_subslice(raw_dir: i32, total_cap: u64, sub_len: u64, senti
             let sub: [u8] = backing.slice_u8_mut(0, sub_len)
             if std.os.linux() {
                 std.os.getdents64(raw_dir, mut sub)?
-            } else if std.os.target_os() == 1u8 {
+            } else if std.os.target() is .MacOs {
                 std.os.FdAtSys.getdirentries(raw_dir, mut sub, mut base)?
+            } else if std.os.target() is .FreeBsd {
+                std.os.FdAtSys.freebsd_direntries(raw_dir, mut sub, mut base)?
             } else {
                 fail std.os.Errno { code: std.os.ENOSYS }
             }
@@ -976,7 +978,7 @@ test "DirFd.open_path_bytes handles intermediate and trailing symlinks identical
     }
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv extern service FdTestPipeSys {
     fn pipe(mut fds: std.sys.PipePair) -> i32 fails { std.os.Errno } = "pipe";
 }
@@ -1512,7 +1514,7 @@ test "BorrowedDirFd borrows DirFd without dismantling linearity and matches *at 
             bd1.link_at_bytes(b"alpha.txt", bmk, b"alpha_link.txt", 0)?
             let st_link: std.sys.CStat = bmk.fstatat("alpha_link.txt", 0)?
             assert std.sys.stat_ino(st_link) == std.sys.stat_ino(st_owned)
-            if std.os.target_os() < 2u8 {
+            if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
                 bmk.rename_at_bytes(b"alpha_link.txt", bd1, b"alpha_moved.txt")?
                 let st_moved: std.sys.CStat = bd1.fstatat("alpha_moved.txt", 0)?
                 assert std.sys.stat_ino(st_moved) == std.sys.stat_ino(st_owned)
@@ -1524,7 +1526,7 @@ test "BorrowedDirFd borrows DirFd without dismantling linearity and matches *at 
             }
         }
 
-        if std.os.target_os() < 2u8 {
+        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
             // symlinkat / readlinkat / O_NOFOLLOW refusal / utimensat.
             bd1.symlinkat("sub", "sub_link")?
             provide { Arena } {
@@ -2056,7 +2058,7 @@ test "write_step preserves progress across EINTR, errors and zero writes and cap
 }
 
 test "write_stderr writes empty and non-empty slices and breaks cleanly on closed fd 2" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.r#test.TrapChild } {
         let (status, out): (i32, str) = std.r#test.child_report(|| {
             provide { std.os.Libc } {
@@ -2160,12 +2162,17 @@ test "std.os.preallocate reserves and extends files without moving cursor or shr
         let fd: std.os.Fd = std.os.open(path, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 420u32)?
         defer std.os.close_quiet(move fd)
 
-        if std.os.target_os() >= 2u8 {
+        if (std.os.target() is .Windows | .Wasm) {
             assert preallocate_code(fd, 4096u64) == std.os.ENOSYS
             return
         }
         std.os.preallocate(fd, 0u64)?
         assert std.sys.stat_size(fd.fstat()?) == 0i64
+        if std.os.freebsd() && preallocate_code(fd, 4096u64) == std.os.ENOTSUP {
+            // ZFS without posix_fallocate(2) support reports ENOTSUP on non-zero reservations.
+            assert preallocate_code(fd, 16384u64) == std.os.ENOTSUP
+            return
+        }
         std.os.write_all(fd, b"ABCD")?
         assert fd.lseek(0i64, std.os.SEEK_CUR)? == 4u64
 
@@ -2209,7 +2216,7 @@ test "std.os.preallocate reserves and extends files without moving cursor or shr
 }
 
 test "std.os.preallocate on sparse file preserves size and macOS blocks without overshoot" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc } {
         let dir: str = std.os.temp_dir("/tmp", "b2_prealloc_sparse")?
         defer { let _ = try std.os.remove_all(dir); }
@@ -2225,6 +2232,10 @@ test "std.os.preallocate on sparse file preserves size and macOS blocks without 
 
         // Non-extending requests (len < cur and len == cur) keep size and cursor unchanged,
         // and on macOS do not allocate ephemeral blocks past EOF.
+        if preallocate_code(fd, 65536u64) == std.os.ENOTSUP {
+            assert std.os.freebsd()
+            return
+        }
         std.os.preallocate(fd, 65536u64)?
         assert std.sys.stat_size(fd.fstat()?) == 131072i64
         std.os.preallocate(fd, 131072u64)?
@@ -2260,7 +2271,7 @@ test "std.os symlinkat, readlinkat, futimens, and utimensat round-trip with UTIM
         let target_path: str = std.path.join(dir_path, "target.txt")
         std.os.replace_file(target_path.clone(), b"payload", std.os.Durability.RenameOnly)?
 
-        if std.os.target_os() >= 2u8 {
+        if std.os.target() is .Windows | .Wasm {
             let dummy: [u8; 16] = [0u8; 16]
             let rc: i32 = try { let _ = std.os.readlinkat(dir, "x", mut dummy)?; 0 } catch { std.os.Errno { code } => code }
             assert rc == std.os.ENOSYS
@@ -2426,7 +2437,7 @@ priv fn check_cpath_boundary(root: str) -> str needs { std.os.Libc } {
 }
 
 test "byte-path APIs match across stack/heap boundary (254/255/256/512), embedded NUL, and empty path" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc } {
         let root: str = std.os.temp_dir("/tmp", "b2_cpath_bnd")?
         let err: str = check_cpath_boundary(root)
@@ -2542,7 +2553,7 @@ test "mmap zero-length flag checks reject O_EXEC, O_PATH, and non-readable Windo
 namespace std.rt;
 
 test "wfd_pop_or_bump installs L2 page before advancing bump and reuses freed slots" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     let shm_bytes: u64 = 4096u64
     let root: u64 = provide { std.rt.RtSys } {
         std.rt.RtSys.mmap(

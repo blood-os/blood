@@ -709,7 +709,7 @@ test "Net.Live.set_nonblocking toggles POSIX O_NONBLOCK" {
 }
 
 test "unwatched std.os.recv handles sockets, errors, and pipe ENOTSOCK fallback" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     assert std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), .Acquire) == 0u64
     assert std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_NONE
     provide { std.os.Libc, std.sys.ProcSys } {
@@ -745,14 +745,15 @@ test "unwatched std.os.recv handles sockets, errors, and pipe ENOTSOCK fallback"
             std.os.write_all(pw, b"pipe!")?
             assert std.os.recv(pr, mut buf)? == 5u64
             assert buf[0..5].eq(b"pipe!")
-            assert errno_of(try std.os.recv(pw, mut buf)) == std.os.EBADF
+            // FreeBSD pipe ends are both O_RDWR, so reading pw would block.
+            if !std.os.freebsd() { assert errno_of(try std.os.recv(pw, mut buf)) == std.os.EBADF }
         }
         assert std.os.recv(pr, mut buf)? == 0u64
     }
 }
 
 test "unwatched Net.Live recv_upto, send, send_from, and UDP preserve POSIX parity" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     assert std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_POOL_PAGE), .Acquire) == 0u64
     assert std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_NONE
     provide { std.os.Libc, std.sys.Net.Live, std.sys.ProcSys } {
@@ -776,8 +777,10 @@ test "unwatched Net.Live recv_upto, send, send_from, and UDP preserve POSIX pari
             assert std.sys.Net.recv_upto(pr, mut rx, 16u64)? == 2u64
             assert rx.view_of().eq(b"pre:hello")
 
-            let pw_err = io_other_code(try std.sys.Net.recv_upto(pw, mut rx, 8))
-            assert pw_err == std.os.EBADF && rx.view_of().eq(b"pre:hello")
+            if !std.os.freebsd() {
+                let pw_err = io_other_code(try std.sys.Net.recv_upto(pw, mut rx, 8))
+                assert pw_err == std.os.EBADF && rx.view_of().eq(b"pre:hello")
+            }
         }
         assert std.sys.Net.recv_upto(pr, mut rx, 8u64)? == 0u64
 
@@ -1135,7 +1138,7 @@ test "sockaddr_encode and sockaddr_decode_for round-trip and reject short or cro
 }
 
 test "peer_addr rejects non-IPv4 sockets while recv_from_slice decodes IPv6" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc } {
         let (ua, ub) = std.os.unix_pair()?
         defer std.os.close_quiet(move ua)

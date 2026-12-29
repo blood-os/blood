@@ -1,6 +1,6 @@
 /// Kernel-backed POSIX child-exit waiter for budgeted reaps and `IoChild.wait_within`.
 ///
-/// Uses Darwin `kqueue` (`EVFILT_PROC` + `NOTE_EXIT` with `EV_ONESHOT`) and Linux
+/// Uses Darwin and FreeBSD `kqueue` (`EVFILT_PROC` + `NOTE_EXIT` with `EV_ONESHOT`) and Linux
 /// `pidfd_open(2)` + `poll(2)` so waiting for a child with a timeout wakes as soon as the child
 /// exits instead of sleeping fixed `10 ms` poll intervals. On Android Bionic, raw `syscall(434)`
 /// is gated behind `libc.so`'s own `pidfd_open` export so releases whose app seccomp filter omits
@@ -86,9 +86,9 @@ priv fn linux_pidfd_allowed() -> bool {
     tag == LINUX_PIDFD_ALLOWED
 }
 
-/// Opens a close-on-exec Darwin `kqueue` watching `pid` for `EVFILT_PROC` / `NOTE_EXIT`.
+/// Opens a close-on-exec Darwin or FreeBSD `kqueue` watching `pid` for `EVFILT_PROC` / `NOTE_EXIT`.
 priv fn proc_exit_open_darwin(pid: i32) -> ProcExitOpen needs { std.os.KqueueSys, std.os.Libc } {
-    if !(std.os.target() is .MacOs) {
+    if !(std.os.target() is .MacOs | .FreeBsd) {
         return proc_exit_fallback_open()
     }
     let raw_kq: i32 = loop {
@@ -193,7 +193,7 @@ priv fn proc_exit_waiter_open(pid: i32) -> ProcExitOpen needs { std.os.Libc } {
     if pid <= 0 {
         return proc_exit_fallback_open()
     }
-    if std.os.target() is .MacOs {
+    if std.os.target() is .MacOs | .FreeBsd {
         return provide { std.os.KqueueSys } { proc_exit_open_darwin(pid) }
     }
     if std.os.target() is .Linux {
@@ -202,9 +202,9 @@ priv fn proc_exit_waiter_open(pid: i32) -> ProcExitOpen needs { std.os.Libc } {
     proc_exit_fallback_open()
 }
 
-/// Waits up to `wait_ns` on Darwin `kqueue` `kq`, slicing by `pool_host_wait_slice_ns`.
+/// Waits up to `wait_ns` on Darwin or FreeBSD `kqueue` `kq`, slicing by `pool_host_wait_slice_ns`.
 priv fn proc_exit_wait_darwin(kq: i32, wait_ns: u64) -> ProcExitStep needs { std.os.KqueueSys } {
-    if !(std.os.target() is .MacOs) {
+    if !(std.os.target() is .MacOs | .FreeBsd) {
         return .Failed
     }
     let pool_slice: u64 = std.rt.pool_host_wait_slice_ns()
@@ -214,16 +214,25 @@ priv fn proc_exit_wait_darwin(kq: i32, wait_ns: u64) -> ProcExitStep needs { std
     defer std.rt.exit_blocking(tok)
     let ev = std.os.Kevent64.zero()
     let step: ProcExitStep = try {
-        let rc: i32 = std.os.KqueueSys.kevent64_one(
-            kq,
-            std.os.Kevent64.zero(),
-            0,
-            mut ev,
-            1,
-            0,
-            std.sys.poll_timespec(.Some(step_ns)),
-        )?
-        if rc > 0 { .Ready } else { .Timeout }
+        if std.os.target() is .FreeBsd {
+            // FreeBSD's kevent has four ext words (64 bytes total) and no KEVENT_FLAG_IMMEDIATE.
+            let zero_fb = std.os.FreeBsdEvent { event: std.os.Kevent64.zero(), tail: [0u64; 2] }
+            let native: [std.os.FreeBsdEvent; 1] = [zero_fb]
+            let out_fb: [std.os.FreeBsdEvent; 1] = [zero_fb]
+            let rc: i32 = std.os.KqueueSys.kevent(kq, native, 0, mut out_fb, 1, std.sys.poll_timespec(.Some(step_ns)))?
+            if rc > 0 { .Ready } else { .Timeout }
+        } else {
+            let rc: i32 = std.os.KqueueSys.kevent64_one(
+                kq,
+                std.os.Kevent64.zero(),
+                0,
+                mut ev,
+                1,
+                0,
+                std.sys.poll_timespec(.Some(step_ns)),
+            )?
+            if rc > 0 { .Ready } else { .Timeout }
+        }
     } catch {
         std.os.Errno { code } => if code == std.os.EINTR { .Interrupted } else { .Failed },
     }

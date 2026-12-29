@@ -51,7 +51,7 @@ priv const WIN_WAKE_KEY: std.hot.BoxKey<WinWakeSlot> = std.hot.box_key()
 /// conjure `TermWakeSys`). Every op is `priv` so callers outside this package route through
 /// [[Waker.wake]] (keeping `blood_term_wake` rooted and blocking raw-`u64` calls).
 pub shareable extern service TermWakeSys {
-    @target(os: "linux", os: "macos")
+    @target(os: "linux", os: "macos", os: "freebsd")
     priv fn wake(gen: u64) -> i32 = "blood_term_wake";
     @target(os: "windows")
     priv fn win_set_event(handle: u64) -> i32 = "SetEvent";
@@ -62,7 +62,7 @@ pub shareable extern service TermWakeSys {
 /// UI-thread owner capability token for the user-wake channel (POSIX wait/open/close live in
 /// `std.os.term_*`; Windows binds the `kernel32` event and console-wait primitives here).
 pub extern service TermWakeCtlSys {
-    @target(os: "linux", os: "macos")
+    @target(os: "linux", os: "macos", os: "freebsd")
     priv fn _marker(gen: u64) -> i32 = "blood_term_wake";
     @target(os: "windows")
     priv fn win_get_std_handle(std_handle: i32) -> Option<TermWinHandle> = "GetStdHandle";
@@ -648,7 +648,7 @@ pub fn WakeChannel.close(move ch: WakeChannel) needs { TermWakeCtlSys, std.os.Li
         if win_lock != 0u64 {
             let _ = TermWakeCtlSys.win_close_handle(win_lock)
         }
-    } else if std.os.target() is .Linux | .MacOs {
+    } else if std.os.target() is .Linux | .MacOs | .FreeBsd {
         if std.os.TermWakeHandle.is_valid(handle) {
             let _ = std.os.term_wake_close()
         }

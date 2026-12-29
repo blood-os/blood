@@ -161,7 +161,7 @@ test "cache switches follow command-line order" {
 }
 
 test "an opted-in walk saves mapped file and directory hits and rejects stale ones" {
-    if std.os.target_os() >= 2 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     provide {
         std.sys.SystemFs, std.os.Libc, std.sys.Clock.Live,
         std.sys.Env.Test, std.sys.Stdio.Null,

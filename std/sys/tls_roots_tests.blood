@@ -49,17 +49,19 @@ test "posix tls roots probes standard Linux and FreeBSD bundles in order" {
 }
 
 test "posix tls roots skips empty bundle files" {
+    let last_dir: str = if std.os.target() is .FreeBsd { "/usr/share/certs/trusted" } else { "/system/etc/security/cacerts" }
     // Only empty bundles yields NotFound on the last candidate directory.
     provide { std.sys.MemFs } {
         tls_test_put("/etc/ssl/certs", "/etc/ssl/certs/ca-certificates.crt", "")?
         tls_test_put("/etc/ssl", "/etc/ssl/cert.pem", "")?
-        assert tls_test_read_err() == .Some(std.sys.io(.NotFound, "/system/etc/security/cacerts"))
+        assert tls_test_read_err() == .Some(std.sys.io(.NotFound, last_dir))
     }
 
     // Empty earlier bundle falls through to a candidate dir, or to a later non-empty bundle.
     provide { std.sys.MemFs } {
         tls_test_put("/etc/ssl/certs", "/etc/ssl/certs/ca-certificates.crt", "")?
-        tls_test_put("/system/etc/security/cacerts", "/system/etc/security/cacerts/0.0", "dir-ca")?
+        let leaf: str = "$last_dir/0.0"
+        tls_test_put(last_dir, leaf, "dir-ca")?
         assert tls_test_read_text()? == "dir-ca"
 
         tls_test_put("/etc/ssl", "/etc/ssl/ca-bundle.pem", "suse")?
@@ -96,19 +98,21 @@ priv fn tls_test_dir_err(
 }
 
 test "posix tls roots fails with NotFound when all bundles and dirs are absent" {
+    let last_dir: str = if std.os.target() is .FreeBsd { "/usr/share/certs/trusted" } else { "/system/etc/security/cacerts" }
     provide { std.sys.Fs.Empty } {
         assert tls_test_read_err() == Option.Some {
-            value: std.sys.io(std.sys.IoKind.NotFound, "/system/etc/security/cacerts"),
+            value: std.sys.io(std.sys.IoKind.NotFound, last_dir),
         }
     }
 
     provide { std.sys.MemFs } {
         assert tls_test_read_err() == Option.Some {
-            value: std.sys.io(std.sys.IoKind.NotFound, "/system/etc/security/cacerts"),
+            value: std.sys.io(std.sys.IoKind.NotFound, last_dir),
         }
     }
 }
 
+@target(os: "linux", os: "macos")
 test "posix tls roots falls back to Android cacerts dir in sorted order" {
     provide { std.sys.MemFs } {
         let dir: str = "/system/etc/security/cacerts"
@@ -119,6 +123,31 @@ test "posix tls roots falls back to Android cacerts dir in sorted order" {
     }
 }
 
+@target(os: "freebsd")
+test "freebsd tls roots prefers certctl hashed dir over base trusted dir" {
+    provide { std.sys.MemFs } {
+        tls_test_put("/usr/share/certs/trusted", "/usr/share/certs/trusted/CA.pem", "base-ca")?
+        assert tls_test_read_text()? == "base-ca"
+
+        tls_test_put("/etc/ssl/certs", "/etc/ssl/certs/002c0b4f.0", "certctl-a")?
+        tls_test_put("/etc/ssl/certs", "/etc/ssl/certs/10abcdef.0", "certctl-b\n")?
+        assert tls_test_read_text()? == "certctl-a\ncertctl-b\n"
+
+        // A failing earlier bundle is remembered while readable certctl dirs still satisfy the read.
+        std.sys.Fs.make_dir_all("/etc/ssl/cert.pem")?
+        assert tls_test_read_text()? == "certctl-a\ncertctl-b\n"
+
+        // With no readable dir, that remembered bundle error surfaces instead of NotFound.
+        std.sys.Fs.remove("/etc/ssl/certs/002c0b4f.0")?
+        std.sys.Fs.remove("/etc/ssl/certs/10abcdef.0")?
+        std.sys.Fs.remove("/usr/share/certs/trusted/CA.pem")?
+        assert tls_test_read_err() == Option.Some {
+            value: std.sys.io(std.sys.IoKind.IsDir, "/etc/ssl/cert.pem"),
+        }
+    }
+}
+
+@target(os: "linux", os: "macos")
 test "posix tls roots prefers Android APEX cacerts over legacy dir and falls through when empty" {
     provide { std.sys.MemFs } {
         let apex: str = "/apex/com.android.conscrypt/cacerts"
@@ -151,41 +180,43 @@ test "posix tls roots prefers Android APEX cacerts over legacy dir and falls thr
 }
 
 test "posix tls roots skips subdirs, empty files, dir symlinks, and dangling symlinks" {
+    let d0: str = if std.os.target() is .FreeBsd { "/etc/ssl/certs" } else { "/apex/com.android.conscrypt/cacerts" }
+    let dir: str = if std.os.target() is .FreeBsd { "/usr/share/certs/trusted" } else { "/system/etc/security/cacerts" }
     provide { std.sys.MemFs } {
-        let dir: str = "/system/etc/security/cacerts"
         std.sys.Fs.make_dir_all(dir)?
-        std.sys.Fs.make_dir_all("/system/etc/security/cacerts/subdir")?
-        tls_test_put("/system/etc/security/cacerts/subdir", "/system/etc/security/cacerts/subdir/ignored.0", "nope")?
-        tls_test_put(dir, "/system/etc/security/cacerts/00-empty.0", "")?
+        std.sys.Fs.make_dir_all("$dir/subdir")?
+        tls_test_put("$dir/subdir", "$dir/subdir/ignored.0", "nope")?
+        tls_test_put(dir, "$dir/00-empty.0", "")?
         tls_test_put("/data/certs", "/data/certs/linked.0", "linked-ca")?
         std.sys.Fs.make_dir_all("/data/certs/target_dir")?
-        std.sys.Fs.symlink("/data/certs/linked.0", "/system/etc/security/cacerts/01-link.0")?
-        std.sys.Fs.symlink("/data/certs/target_dir", "/system/etc/security/cacerts/02-dirlink.0")?
-        std.sys.Fs.symlink("/data/certs/missing.0", "/system/etc/security/cacerts/03-dangling.0")?
-        tls_test_put(dir, "/system/etc/security/cacerts/04-real.0", "real-ca")?
+        std.sys.Fs.symlink("/data/certs/linked.0", "$dir/01-link.0")?
+        std.sys.Fs.symlink("/data/certs/target_dir", "$dir/02-dirlink.0")?
+        std.sys.Fs.symlink("/data/certs/missing.0", "$dir/03-dangling.0")?
+        tls_test_put(dir, "$dir/04-real.0", "real-ca")?
         assert tls_test_read_text()? == "linked-ca\nreal-ca"
     }
 
     // Both dirs present but containing only empty files/subdirs yields NotFound on the last dir.
     provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("/apex/com.android.conscrypt/cacerts/sub")?
-        tls_test_put("/system/etc/security/cacerts", "/system/etc/security/cacerts/empty.0", "")?
+        std.sys.Fs.make_dir_all("$d0/sub")?
+        tls_test_put(dir, "$dir/empty.0", "")?
         assert tls_test_read_err() == Option.Some {
-            value: std.sys.io(std.sys.IoKind.NotFound, "/system/etc/security/cacerts"),
+            value: std.sys.io(std.sys.IoKind.NotFound, dir),
         }
     }
 }
 
-test "posix tls roots preserves earlier bundle error until an Android dir succeeds" {
+test "posix tls roots preserves earlier bundle error until a candidate dir succeeds" {
+    let last_dir: str = if std.os.target() is .FreeBsd { "/usr/share/certs/trusted" } else { "/system/etc/security/cacerts" }
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/etc/ssl/ca-bundle.pem")?
-        std.sys.Fs.make_dir_all("/system/etc/security/cacerts")?
+        std.sys.Fs.make_dir_all(last_dir)?
         assert tls_test_read_err() == Option.Some {
             value: std.sys.io(std.sys.IoKind.IsDir, "/etc/ssl/ca-bundle.pem"),
         }
 
-        tls_test_put("/system/etc/security/cacerts", "/system/etc/security/cacerts/ok.0", "android-ok")?
-        assert tls_test_read_text()? == "android-ok"
+        tls_test_put(last_dir, "$last_dir/ok.0", "dir-ok")?
+        assert tls_test_read_text()? == "dir-ok"
     }
 }
 
@@ -273,6 +304,7 @@ test "posix tls roots surfaces first non absence error when no bundle is readabl
     }
 }
 
+@target(os: "linux", os: "macos")
 test "posix tls roots fails closed on apex non absence error instead of downgrading to system" {
     provide { std.sys.MemFs } {
         let apex: str = "/apex/com.android.conscrypt/cacerts"

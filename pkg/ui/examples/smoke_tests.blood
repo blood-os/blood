@@ -51,7 +51,7 @@ test "ui.smoke submits frames with both empty and bound external slots" {
     assert bound.core.gpu.complete(fence)
 }
 
-test "ui.smoke skips initial offscreen readback only on Linux windows without an offscreen target" {
+test "ui.smoke skips initial offscreen readback only on Linux-shell windows without an offscreen target" {
     let empty = ui.PixelSize { w: 0u32, h: 0u32 }
     let empty_w = ui.PixelSize { w: 0u32, h: 800u32 }
     let empty_h = ui.PixelSize { w: 1280u32, h: 0u32 }
@@ -60,6 +60,7 @@ test "ui.smoke skips initial offscreen readback only on Linux windows without an
     assert !should_verify_offscreen(0u8, empty_w)
     assert !should_verify_offscreen(0u8, empty_h)
     assert should_verify_offscreen(0u8, sized)
+    assert !should_verify_offscreen(4u8, empty) && should_verify_offscreen(4u8, sized)
     assert should_verify_offscreen(1u8, empty) && should_verify_offscreen(1u8, sized)
     assert should_verify_offscreen(2u8, empty) && should_verify_offscreen(2u8, sized)
     assert should_verify_offscreen(3u8, empty) && should_verify_offscreen(3u8, sized)

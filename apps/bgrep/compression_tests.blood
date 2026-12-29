@@ -922,7 +922,7 @@ priv const ZL_F_DUPFD: i32 = 0
 /// took the free slot first).
 priv fn large_archive_decode_on_stdin(kind: Compression, archive: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target_os() == 2u8 { return "required" }
-    let saved: i32 = try { std.os.Libc.fcntl(0, F_DUPFD_CLOEXEC, 3)? } catch { std.os.Errno { .. } => -1 }
+    let saved: i32 = try { std.os.Libc.fcntl(0, std.os.F_DUPFD_CLOEXEC, 3)? } catch { std.os.Errno { .. } => -1 }
     let fd = std.os.open(archive, 0, 0)?
     defer std.os.close_quiet(move fd)
     if saved >= 0 { std.sys.close_raw(0) }

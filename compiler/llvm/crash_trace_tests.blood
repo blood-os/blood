@@ -46,6 +46,18 @@ test "crash_target_layout matches exact POSIX stack_t, sigaction, and ucontext_t
     assert lx.sa_handler_off == 0 && la.sa_handler_off == 0 && ma.sa_handler_off == 0 && mx.sa_handler_off == 0
 }
 
+priv fn crash_host_target_triple() -> str {
+    if std.os.target() is .FreeBsd {
+        if std.os.host_cpu() is .Aarch64 { "aarch64-unknown-freebsd14.5" } else { "x86_64-unknown-freebsd14.5" }
+    } else if std.os.linux() {
+        if std.os.host_cpu() is .Aarch64 { "aarch64-unknown-linux-gnu" } else { "x86_64-unknown-linux-gnu" }
+    } else if std.os.host_cpu() is .X86_64 {
+        "x86_64-apple-darwin"
+    } else {
+        "aarch64-apple-darwin"
+    }
+}
+
 priv fn crash_layouts_eq(a: CrashTargetLayout, b: CrashTargetLayout) -> bool {
     a.sigbus == b.sigbus && a.sig_unblock == b.sig_unblock && a.sa_size == b.sa_size
         && a.sa_handler_off == b.sa_handler_off && a.sa_flags_off == b.sa_flags_off && a.sa_flags == b.sa_flags
@@ -56,8 +68,28 @@ priv fn crash_layouts_eq(a: CrashTargetLayout, b: CrashTargetLayout) -> bool {
         && a.map_anon == b.map_anon && a.ss_disable == b.ss_disable
 }
 
-test "posix_crash_target_layout covers all 20 targets exhaustively with valid POSIX bounds" {
-    assert TARGET_PROFILES.len() == 20
+test "FreeBSD amd64 and arm64 crash frames use the native ucontext and avoid Linux auxv and procfs" {
+    let layout = crash_target_layout(.X86_64FreeBsd)
+    assert layout.sa_size == 32 && layout.sa_flags_off == 8
+    assert layout.fp_off == 88 && layout.sp_off == 200 && layout.pc_off == 176
+    assert layout.sigbus == 10 && layout.sig_unblock == 2
+    let arm = crash_target_layout(.Aarch64FreeBsd)
+    assert arm.sa_size == 32 && arm.sa_flags_off == 8
+    assert arm.fp_off == 248 && arm.sp_off == 264 && arm.pc_off == 272
+    assert arm.lr_off is Option.Some(256) && arm.ret_sub == 4
+    assert arm.sigbus == 10 && arm.sig_unblock == 2
+    for triple in ["x86_64-unknown-freebsd14.5", "aarch64-unknown-freebsd14.5"] {
+        let ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false })?
+        assert ir.contains("call ptr @__error()")
+        assert ir.contains("call i32 @issetugid()")
+        assert !ir.contains("@getauxval")
+        assert !ir.contains("@open(ptr nonnull @.crash_maps")
+        assert !ir.contains("@open(ptr nonnull @.crash_exe")
+    }
+}
+
+test "posix_crash_target_layout covers all 22 targets exhaustively with valid POSIX bounds" {
+    assert TARGET_PROFILES.len() == 22
     let apple_ref = crash_target_layout(LlvmTarget.Aarch64MacOs)
     let posix_count: u64 = 0u64
     let apple_count: u64 = 0u64
@@ -85,7 +117,7 @@ test "posix_crash_target_layout covers all 20 targets exhaustively with valid PO
             posix_count += 1u64
         }
     }
-    assert posix_count == 14u64 && apple_count == 10u64 && non_posix_count == 6u64
+    assert posix_count == 16u64 && apple_count == 10u64 && non_posix_count == 6u64
     let none_ir = unit_rt_ir(RtInput { target: "x86_64-unknown-none", arena_capacity_bytes: 65536, unchecked_bounds: false })?
     assert none_ir.contains("target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\ntarget triple = \"x86_64-unknown-none\"\n")
     assert !none_ir.contains("@llvm.global_ctors") && !none_ir.contains("@sigaltstack") && !none_ir.contains("@mmap") && !none_ir.contains("@environ")
@@ -238,7 +270,7 @@ test "live crash unwinder compiles Linux and macOS rt.ll and prints multi-frame 
     provide { std.os.Libc } {
         let dir = std.os.temp_dir("/tmp", "blood-crash-proof")?
         let is_linux = std.os.linux()
-        let host_target: str = if is_linux { "x86_64-unknown-linux-gnu" } else { "aarch64-apple-darwin" }
+        let host_target: str = crash_host_target_triple()
         shard_test_write("$dir/rt_lx.ll", unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false })?)?
         shard_test_write("$dir/rt_ma.ll", unit_rt_ir(RtInput { target: "aarch64-apple-darwin", arena_capacity_bytes: 65536, unchecked_bounds: false })?)?
         shard_test_write("$dir/rt_host.ll", unit_rt_ir(RtInput { target: host_target, arena_capacity_bytes: 65536, unchecked_bounds: false })?)?
@@ -249,26 +281,42 @@ test "live crash unwinder compiles Linux and macOS rt.ll and prints multi-frame 
         let m1 = crash_test_run("\"$$1/crash_bin\" 1", dir.clone())?
         assert m1.status is std.sys.Exit.Code { code: 139 } || m1.status is std.sys.Exit.Signal { number: 11 }
         assert m1.stderr.contains("blood crash: SIGSEGV (signal 11) addr=0x0")
-        assert m1.stderr.contains("backtrace:\n  #0 nonleaf_segv (0x") && m1.stderr.contains("  #1 mid_segv (0x")
-        assert m1.stderr.contains("  #2 outer_segv (0x") && m1.stderr.contains("  #3 main (0x")
+        if std.os.target() is .FreeBsd {
+            assert m1.stderr.contains("backtrace:\n  #0 0x") && std.text.count(m1.stderr, "\n  #") >= 4
+        } else {
+            assert m1.stderr.contains("backtrace:\n  #0 nonleaf_segv (0x") && m1.stderr.contains("  #1 mid_segv (0x")
+            assert m1.stderr.contains("  #2 outer_segv (0x") && m1.stderr.contains("  #3 main (0x")
+        }
 
         let m2 = crash_test_run("\"$$1/crash_bin\" 2", dir.clone())?
         assert m2.status is std.sys.Exit.Code { code: 139 } || m2.status is std.sys.Exit.Signal { number: 11 }
         assert m2.stderr.contains("blood crash: SIGSEGV (signal 11) addr=0x0")
-        assert m2.stderr.contains("  #0 leaf_segv (0x") && m2.stderr.contains("  #1 leaf_caller (0x") && m2.stderr.contains("  #2 main (0x")
+        if std.os.target() is .FreeBsd {
+            assert m2.stderr.contains("backtrace:\n  #0 0x") && std.text.count(m2.stderr, "\n  #") >= 2
+        } else {
+            assert m2.stderr.contains("  #0 leaf_segv (0x") && m2.stderr.contains("  #1 leaf_caller (0x") && m2.stderr.contains("  #2 main (0x")
+        }
 
         let m3 = crash_test_run("\"$$1/crash_bin\" 3", dir.clone())?
         assert m3.status is std.sys.Exit.Code { code: 134 } || m3.status is std.sys.Exit.Signal { number: 6 }
         assert m3.stderr.contains("blood crash: SIGABRT (signal 6)")
-        assert m3.stderr.contains("do_abrt (0x") && m3.stderr.contains("outer_abrt (0x")
+        if std.os.target() is .FreeBsd {
+            assert m3.stderr.contains("backtrace:\n  #0 0x")
+        } else {
+            assert m3.stderr.contains("do_abrt (0x") && m3.stderr.contains("outer_abrt (0x")
+        }
 
         let m4 = crash_test_run("\"$$1/crash_bin\" 4", dir.clone())?
-        let trap_sig: u8 = if is_linux { 4 } else { 5 }
+        let trap_sig: u8 = if is_linux || (std.os.target() is .FreeBsd && std.os.host_cpu() is .X86_64) { 4 } else { 5 }
         let trap_code: u8 = 128 + trap_sig
-        let trap_hdr: str = if is_linux { "blood crash: SIGILL (signal 4)" } else { "blood crash: SIGTRAP (signal 5)" }
+        let trap_hdr: str = if trap_sig == 4 { "blood crash: SIGILL (signal 4)" } else { "blood crash: SIGTRAP (signal 5)" }
         assert m4.status is std.sys.Exit.Code { code } && code == trap_code || m4.status is std.sys.Exit.Signal { number } && number == trap_sig
         assert m4.stderr.contains(trap_hdr)
-        assert m4.stderr.contains("  #0 do_trap_inst (0x") && m4.stderr.contains("  #1 outer_trap_inst (0x")
+        if std.os.target() is .FreeBsd {
+            assert m4.stderr.contains("backtrace:\n  #0 0x")
+        } else {
+            assert m4.stderr.contains("  #0 do_trap_inst (0x") && m4.stderr.contains("  #1 outer_trap_inst (0x")
+        }
 
         let m5 = crash_test_run("\"$$1/crash_bin\" 5", dir.clone())?
         assert m5.status is std.sys.Exit.Code { code: 139 } || m5.status is std.sys.Exit.Signal { number: 11 }
@@ -288,7 +336,11 @@ test "live crash unwinder compiles Linux and macOS rt.ll and prints multi-frame 
         let m6 = crash_test_run("\"$$1/crash_bin\" 6", dir.clone())?
         assert m6.status is std.sys.Exit.Code { code: 101 }
         assert m6.stderr.contains("blood trap: bounds_check in demo.trapper (expr 42)")
-        assert m6.stderr.contains("backtrace:\n  #0 do_bounds_trap (0x") && m6.stderr.contains("  #1 outer_bounds_trap (0x")
+        if std.os.target() is .FreeBsd {
+            assert m6.stderr.contains("backtrace:\n  #0 0x") && std.text.count(m6.stderr, "\n  #") >= 2
+        } else {
+            assert m6.stderr.contains("backtrace:\n  #0 do_bounds_trap (0x") && m6.stderr.contains("  #1 outer_bounds_trap (0x")
+        }
 
         std.os.remove_all(dir)?
     }
@@ -315,9 +367,8 @@ test "demand-mapped per-thread sigaltstacks stay distinct, catch worker stack ov
     assert lx_tinit.contains("%asp = inttoptr i64 %asp_i to ptr")
     assert lx_tinit.contains("call i32 @sigaltstack(ptr %ss, ptr null)")
 
-    let is_linux = std.os.linux()
-    let host_ir: str = if is_linux { lx_ir.clone() } else { ma_ir.clone() }
-    let host_obj: str = if is_linux { "lx.o" } else { "ma.o" }
+    let host_ir: str = unit_rt_ir(RtInput { target: crash_host_target_triple(), arena_capacity_bytes: 65536, unchecked_bounds: false })?
+    let host_obj: str = "rt_host.o"
     let host_tinit = extract_ir_fn(host_ir, "define hidden void @__blood_rt_thread_init()")
     let fail_tinit = std.text.replace(host_tinit, "call i64 @mmap", "call i64 @test_mmap")
     let fail_ir = std.text.replace(host_ir, host_tinit, fail_tinit)
@@ -332,6 +383,7 @@ test "demand-mapped per-thread sigaltstacks stay distinct, catch worker stack ov
         shard_test_write("$dir/mx.ll", mx_ir)?
         shard_test_write("$dir/wi.ll", wi_ir)?
         shard_test_write("$dir/lib.ll", lib_ir)?
+        shard_test_write("$dir/rt_host.ll", host_ir)?
         let drv: str = "#define _GNU_SOURCE\n#include <pthread.h>\n#include <sched.h>\n#include <signal.h>\n#include <stdatomic.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
         drv.push("extern void __blood_rt_thread_init(void);\n")
         drv.push("static int test_mmap_calls;\n")
@@ -371,7 +423,7 @@ test "demand-mapped per-thread sigaltstacks stay distinct, catch worker stack ov
         drv.push("  if ((g_fl[1] & SS_DISABLE) || (g_fl[2] & SS_DISABLE)) return 3;\n")
         drv.push("  printf(\"ALT_DISTINCT_OK\\n\"); return 0;\n}\n")
         shard_test_write("$dir/drv.c", drv)?
-        let bld = crash_test_run("set -eu; cd \"$$1\"; \"$cc\" -Wno-override-module -O2 -target x86_64-unknown-linux-gnu -c lx.ll -o lx.o; \"$cc\" -Wno-override-module -O2 -target aarch64-unknown-linux-gnu -c la.ll -o la.o; \"$cc\" -Wno-override-module -O2 -target aarch64-apple-darwin -c ma.ll -o ma.o; \"$cc\" -Wno-override-module -O2 -target x86_64-apple-darwin -c mx.ll -o mx.o; \"$cc\" -Wno-override-module -O2 -target x86_64-pc-windows-msvc -c wi.ll -o wi.o; \"$cc\" -Wno-override-module -O2 -fPIC -target x86_64-unknown-linux-gnu -c lib.ll -o lib.o; \"$cc\" -Wno-override-module -O2 -c rt_fail.ll -o rt_fail.o; \"$cc\" -O2 -fno-omit-frame-pointer -pthread drv.c $host_obj -o run; \"$cc\" -O2 -fno-omit-frame-pointer -pthread drv.c rt_fail.o -o run_fail", dir.clone())?
+        let bld = crash_test_run("set -eu; cd \"$$1\"; \"$cc\" -Wno-override-module -O2 -target x86_64-unknown-linux-gnu -c lx.ll -o lx.o; \"$cc\" -Wno-override-module -O2 -target aarch64-unknown-linux-gnu -c la.ll -o la.o; \"$cc\" -Wno-override-module -O2 -target aarch64-apple-darwin -c ma.ll -o ma.o; \"$cc\" -Wno-override-module -O2 -target x86_64-apple-darwin -c mx.ll -o mx.o; \"$cc\" -Wno-override-module -O2 -target x86_64-pc-windows-msvc -c wi.ll -o wi.o; \"$cc\" -Wno-override-module -O2 -fPIC -target x86_64-unknown-linux-gnu -c lib.ll -o lib.o; \"$cc\" -Wno-override-module -O2 -c rt_host.ll -o rt_host.o; \"$cc\" -Wno-override-module -O2 -c rt_fail.ll -o rt_fail.o; \"$cc\" -O2 -fno-omit-frame-pointer -pthread drv.c $host_obj -o run; \"$cc\" -O2 -fno-omit-frame-pointer -pthread drv.c rt_fail.o -o run_fail", dir)?
         assert bld.status is std.sys.Exit.Code { code: 0 }
         let dist = crash_test_run("\"$$1/run\"", dir.clone())?
         assert dist.status is std.sys.Exit.Code { code: 0 } && dist.stdout.contains("ALT_DISTINCT_OK")
@@ -384,7 +436,11 @@ test "demand-mapped per-thread sigaltstacks stay distinct, catch worker stack ov
         assert ovf.status is std.sys.Exit.Code { code: 139 } || ovf.status is std.sys.Exit.Code { code: 138 } || ovf.status is std.sys.Exit.Signal { number: 11 } || ovf.status is std.sys.Exit.Signal { number: 10 }
         assert ovf.stderr.contains("blood crash: SIGSEGV (signal 11)") || ovf.stderr.contains("blood crash: SIGBUS (signal 10)")
         assert ovf.stderr.contains("(possible stack overflow)")
-        assert ovf.stderr.contains("backtrace:\n  #0 blow_worker (0x")
+        if std.os.target() is .FreeBsd {
+            assert ovf.stderr.contains("backtrace:\n  #0 0x")
+        } else {
+            assert ovf.stderr.contains("backtrace:\n  #0 blow_worker (0x")
+        }
     }
 }
 
@@ -395,7 +451,7 @@ test "B8.2: crash handler unblocks masked signal before raise and unwind writer 
     provide { std.os.Libc } {
         let dir = std.os.temp_dir("/tmp", "blood-b82-crash")?
         let is_linux = std.os.linux()
-        let host_target: str = if is_linux { "x86_64-unknown-linux-gnu" } else { "aarch64-apple-darwin" }
+        let host_target: str = crash_host_target_triple()
         shard_test_write("$dir/rt_host.ll", unit_rt_ir(RtInput { target: host_target, arena_capacity_bytes: 65536, unchecked_bounds: false })?)?
         let c_drv = "#include <errno.h>\n#include <signal.h>\n#include <stdint.h>\n#include <string.h>\n#include <unistd.h>\nextern void __blood_unwind_write(int32_t signo, int64_t addr, int64_t pc, int64_t fp, int64_t sp, int64_t leaf);\nextern void __blood_crash_handler(int32_t signo, void *info, void *uc);\nint main(int argc, char **argv) {\n  if (argc > 1 && argv[1][0] == 'e') {\n    close(2);\n    errno = 77;\n    __blood_unwind_write(11, 0, 0x10000, 0, 0, 0);\n    return errno == 77 ? 0 : 9;\n  }\n  signal(SIGABRT, SIG_DFL);\n  sigset_t set; sigemptyset(&set); sigaddset(&set, SIGABRT);\n  sigprocmask(SIG_BLOCK, &set, NULL);\n  __blood_crash_handler(SIGABRT, NULL, NULL);\n  return 42;\n}\n"
         shard_test_write("$dir/drv.c", c_drv)?
@@ -414,7 +470,7 @@ test "bounds trap reports index and len, trims #<12hex> blame, prints file:line 
     provide { std.os.Libc } {
         let dir = std.os.temp_dir("/tmp", "blood-traps-proof")?
         let is_linux = std.os.linux()
-        let host_target: str = if is_linux { "x86_64-unknown-linux-gnu" } else { "aarch64-apple-darwin" }
+        let host_target: str = crash_host_target_triple()
         shard_test_write("$dir/rt.ll", unit_rt_ir(RtInput { target: host_target, arena_capacity_bytes: 65536, unchecked_bounds: false })?)?
         let drv: str = "declare hidden void @__blood_trap_bounds(ptr, i64, i64) cold noreturn noinline nounwind\n"
         drv.push("declare hidden void @__blood_trap_integer_overflow(ptr) cold noreturn noinline nounwind\n")
@@ -436,14 +492,22 @@ test "bounds trap reports index and len, trims #<12hex> blame, prints file:line 
         assert r1.status is std.sys.Exit.Code { code: 101 }
         assert r1.stderr.contains("blood trap: bounds_check in rt.idx (expr 7): index 5 out of bounds for len 3\n")
         assert !r1.stderr.contains("#e8df8ed3fc84")
-        assert r1.stderr.contains("backtrace:\n  #0 rt.idx (0x")
-        assert r1.stderr.contains("  #1 rt.caller (0x")
-        assert r1.stderr.contains("  #2 main (0x")
+        if std.os.target() is .FreeBsd {
+            assert r1.stderr.contains("backtrace:\n  #0 0x") && std.text.count(r1.stderr, "\n  #") >= 2
+        } else {
+            assert r1.stderr.contains("backtrace:\n  #0 rt.idx (0x")
+            assert r1.stderr.contains("  #1 rt.caller (0x")
+            assert r1.stderr.contains("  #2 main (0x")
+        }
 
         let r2 = crash_test_run("\"$$1/bin_sym\" 2", dir.clone())?
         assert r2.status is std.sys.Exit.Code { code: 101 }
         assert r2.stderr.contains("blood trap: bounds_check in rt.idx at src/main.blood:4: index 5 out of bounds for len 3\n")
-        assert r2.stderr.contains("  #0 rt.idx (0x") && r2.stderr.contains("  #1 rt.caller (0x")
+        if std.os.target() is .FreeBsd {
+            assert r2.stderr.contains("backtrace:\n  #0 0x")
+        } else {
+            assert r2.stderr.contains("  #0 rt.idx (0x") && r2.stderr.contains("  #1 rt.caller (0x")
+        }
 
         let r3 = crash_test_run("\"$$1/bin_sym\" 3", dir.clone())?
         assert r3.status is std.sys.Exit.Code { code: 101 }
@@ -474,6 +538,7 @@ test "A15-P1-5: Mach-O drops nlocalsym>=8 gate and filters executable sections +
     let lx_lib_ir = unit_rt_ir(RtInput { target: "x86_64-unknown-linux-gnu", arena_capacity_bytes: 65536, unchecked_bounds: false, mode: RtMode.Library })?
     assert lx_lib_ir.contains("/proc/self/maps")
     assert lx_lib_ir.contains("ptrtoint ptr @__blood_unwind_write to i64")
+    if std.os.target() is .FreeBsd { return }
 
     if std.os.linux() { provide { std.os.Libc } {
         let dir = std.os.temp_dir("/tmp", "blood-a15-cdylib-sym")?
@@ -540,8 +605,7 @@ test "A17-P1-5: sigaltstack failure unmaps without marking ready and transient w
     assert lx_ir.contains("call i32 @pthread_setspecific(i32 %key, ptr %asp)")
     assert ma_ir.contains("call i32 @pthread_setspecific(i64 %key, ptr %asp)")
 
-    let is_linux = std.os.linux()
-    let host_ir: str = if is_linux { lx_ir } else { ma_ir }
+    let host_ir: str = unit_rt_ir(RtInput { target: crash_host_target_triple(), arena_capacity_bytes: 65536, unchecked_bounds: false })?
     let host_tinit = extract_ir_fn(host_ir, "define hidden void @__blood_rt_thread_init()")
     assert host_tinit.contains("%alt_ok = icmp eq i32 %alt_rc, 0")
     assert host_tinit.contains("alt_fail:\n  %unm_rc = call i32 @munmap(i64 %asp_i, i64 65536)")

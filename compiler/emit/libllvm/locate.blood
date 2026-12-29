@@ -26,6 +26,18 @@ priv const LIBLLVM_MAC_PATHS: Vec<str> = [
     "/usr/local/opt/llvm/lib/libLLVM.dylib",
 ]
 
+/// FreeBSD ports `llvm` prefixes (`/usr/local/llvmNN`), whose `libLLVM.so` carries its own
+/// `DT_NEEDED` entries (unlike base's private `libprivatellvm.so`, which leaves `libz` undefined).
+priv const LIBLLVM_FREEBSD_PATHS: Vec<str> = [
+    "/usr/local/llvm23/lib/libLLVM.so.23.1", "/usr/local/llvm23/lib/libLLVM.so",
+    "/usr/local/llvm22/lib/libLLVM.so.22.1", "/usr/local/llvm22/lib/libLLVM.so",
+    "/usr/local/llvm21/lib/libLLVM.so.21.1", "/usr/local/llvm21/lib/libLLVM.so",
+    "/usr/local/llvm20/lib/libLLVM.so.20.1", "/usr/local/llvm20/lib/libLLVM.so",
+    "/usr/local/llvm19/lib/libLLVM.so.19.1", "/usr/local/llvm19/lib/libLLVM.so",
+    "/usr/local/llvm18/lib/libLLVM.so.18.1", "/usr/local/llvm18/lib/libLLVM.so",
+    "/usr/local/lib/libLLVM.so",
+]
+
 /// Whether `b` is a POSIX `/` or Windows `\` path separator.
 priv fn libllvm_is_sep(b: u8) -> bool { b == '/' || b == '\\' }
 
@@ -478,7 +490,11 @@ pub fn libllvm_locate() -> Option<LibllvmLocated> needs { std.os.Libc } {
     if env_b2 != "" && libllvm_probe_file(env_b2) is Option.Some(loc) { return Option.Some(loc) }
     let env_dll = libllvm_resolve_override(blood.drive_core.env_text("BLOOD_LLVM_DLL"))
     if env_dll != "" && libllvm_probe_file(env_dll) is Option.Some(loc) { return Option.Some(loc) }
-    for p in if std.os.linux() { LIBLLVM_LINUX_PATHS } else { LIBLLVM_MAC_PATHS } {
+    for p in match std.os.target() {
+        .Linux => LIBLLVM_LINUX_PATHS,
+        .MacOs => LIBLLVM_MAC_PATHS,
+        .FreeBsd | .Windows | .Wasm => LIBLLVM_FREEBSD_PATHS,
+    } {
         if libllvm_probe_file(p) is Option.Some(loc) { return Option.Some(loc) }
     }
     Option.None

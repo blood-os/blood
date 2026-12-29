@@ -2,6 +2,25 @@
 /// bypass when assembly or flag overrides can hide file reads from the depfile scan.
 namespace blood.emit
 
+test "local asm scan allows FreeBSD's single `.symver` directive and nothing beside it" {
+    let libc = std.bytes.of_str("__asm__(\".symver \" \"__qsort_r_compat\" \", \" \"qsort_r\" \"@\" \"FBSD_1.0\");\n")
+    assert np_scan_preprocessed_no_asm_for(libc.view_of(), [], .AllowSafeLocal) is .None
+    assert np_scan_preprocessed_no_asm_for(libc.view_of(), [], .Strict) is .Some(_)
+    let defsym = std.bytes.of_str("__asm__(\".symver foo_impl, foo@@@FBSD_1.7\");\n")
+    assert np_scan_preprocessed_no_asm_for(defsym.view_of(), [], .AllowSafeLocal) is .None
+    let unsafe_cases: Vec<str> = [
+        "asm(\".symver \");\n",
+        "asm(\".symver a, b@V; .incbin \\\"a.bin\\\"\");\n",
+        "asm(\".symver a, b@V\\n.include \\\"a.s\\\"\");\n",
+        "asm(\".symver a, b@V\" : \"=r\"(x));\n",
+        "asm(\".symverx a, b@V\");\n",
+    ]
+    for src in unsafe_cases {
+        let bytes = std.bytes.of_str(src)
+        assert np_scan_preprocessed_no_asm_for(bytes.view_of(), [], .AllowSafeLocal) is .Some(_)
+    }
+}
+
 test "local asm scan allows directive-free inline asm while strict rejects it" {
     let safe_cases: Vec<str> = [
         "extern int f(void) __asm(\"_f\");\n",
@@ -207,7 +226,7 @@ test "local asm scan allows directive-free inline asm while strict rejects it" {
     }
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 test "local C inline asm .incbin and .include bypass native object cache and link proof" {
     provide { std.os.Libc } {
         let dir = npt_scratch()?
@@ -269,7 +288,7 @@ test "local C inline asm .incbin and .include bypass native object cache and lin
     }
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 test "local .S and .s bypass cache without EAGAIN, while safe local C still caches and rejects #b2-hdr4" {
     provide { std.os.Libc } {
         let dir = npt_scratch()?

@@ -3,10 +3,10 @@ namespace blood.drive;
 /// POSIX `symlink`, `mkfifo`, `rename` and `chmod`, to plant the fixtures these cases need
 /// without a process.
 priv extern service StatV3TestFs {
-    @target(os: "linux", os: "macos") fn symlink(target: str, linkpath: str) -> i32 fails { std.os.Errno } = "symlink";
-    @target(os: "linux", os: "macos") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
-    @target(os: "linux", os: "macos") fn rename(oldpath: str, newpath: str) -> i32 fails { std.os.Errno } = "rename";
-    @target(os: "linux", os: "macos") fn chmod(path: str, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    @target(os: "linux", os: "macos", os: "freebsd") fn symlink(target: str, linkpath: str) -> i32 fails { std.os.Errno } = "symlink";
+    @target(os: "linux", os: "macos", os: "freebsd") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+    @target(os: "linux", os: "macos", os: "freebsd") fn rename(oldpath: str, newpath: str) -> i32 fails { std.os.Errno } = "rename";
+    @target(os: "linux", os: "macos", os: "freebsd") fn chmod(path: str, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
 }
 
 /// A fresh directory under the machine's temp dir.
@@ -382,7 +382,7 @@ test "stat v3: the root key follows the workspace and not the checkout head" {
         let cache: StatCacheV3 = StatCacheV3 {}
         let Option.Some((cold_digest, cold_skipped)) = sv_captured(sv_capture(mut disk, "$dir/one", "src/a.blood", false, mut cache)) else { assert false; return }
         assert cold_digest == want && !cold_skipped && cache.sources.len() == 1u64
-        if !(std.os.target() is .Linux | .MacOs) { return }
+        if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
         stat_v3_save(mut disk, "$dir/cache", Option.Some(key_one), cache)
         let saved: StatCacheV3 = stat_v3_load(mut disk, "$dir/cache", Option.Some(key_one))
         assert saved.sources.len() == 1u64
@@ -441,8 +441,8 @@ test "stat v3: one edited file keeps 699 warm entries and warm probes open nothi
         assert cache.sources.len() == 700u64
         assert cache.dirty
         let Option.Some(key) = stat_v3_root_key(blood.drive_core.system_disk(), "$dir/proj") else { assert false; return }
-        // Persistence requires host_boot_id() (Linux/macOS); Windows stays off source-stat reuse.
-        if !(std.os.target() is .Linux | .MacOs) { return }
+        // Persistence requires host_boot_id() (Linux/macOS/FreeBSD); Windows stays off source-stat reuse.
+        if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
         stat_v3_save(mut disk, "$dir/cache", Option.Some(key), cache)
         let loaded: StatCacheV3 = stat_v3_load(mut disk, "$dir/cache", Option.Some(key))
         assert loaded.sources.len() == 700u64 && !loaded.dirty
@@ -639,7 +639,7 @@ test "stat v3: load ignores a planted symlink, FIFO or directory without followi
         seed.dirty = true
         let slot = "$dir/sources.stat"
 
-        if !(std.os.target() is .Linux | .MacOs) { return }
+        if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
         // A regular valid sources.stat loads cleanly.
         stat_v3_save(mut disk, slot, .Some(key), seed.clone())
         let regular = stat_v3_load(mut disk, slot, .Some(key))
@@ -993,7 +993,7 @@ test "stat v3: frame rejects stale, zero, and legacy v3 boot_id for both sources
         let dirty_seed = seed.clone()
         dirty_seed.dirty = true
 
-        if !(std.os.target() is .Linux | .MacOs) {
+        if !(std.os.target() is .Linux | .MacOs | .FreeBsd) {
             stat_v3_save(mut disk, slot, .Some(key), dirty_seed)
             assert !(std.sys.Fs.exists(slot) ?? true)
             let empty = stat_v3_load(mut disk, slot, .Some(key))

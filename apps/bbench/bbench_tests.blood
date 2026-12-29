@@ -845,9 +845,12 @@ test "e2e subprocess benchmark verifies parity PASS, ABBA rusage telemetry, bina
         assert [s.seq for s in rep.results[1].samples] == [1, 2, 5, 6]
         assert rep.results[0].resources.minor_faults_median.is_some()
         assert rep.results[0].resources.page_faults_median.is_some()
-        // Native wait4 rusage captured real non-zero Peak RSS & binary metadata
-        assert rep.results[0].resources.peak_rss_median_bytes > 0
-        assert rep.results[1].resources.peak_rss_median_bytes > 0
+        // Native wait4 rusage captured real non-zero Peak RSS & binary metadata.
+        // FreeBSD's wait4 reports ru_maxrss = 0 for sub-tick tiny processes like /bin/echo.
+        if !(std.os.target() is .FreeBsd) {
+            assert rep.results[0].resources.peak_rss_median_bytes > 0
+            assert rep.results[1].resources.peak_rss_median_bytes > 0
+        }
         assert rep.results[0].binary.is_some()
         assert rep.results[1].speedup.is_some() && !rep.results[1].disqualified
     }
@@ -2663,15 +2666,26 @@ test "e2e per-child peak RSS is not polluted by larger prior child or parent RSS
 
         let big_res: ResourceStats = rep.results[0].resources
         if big_res.peak_rss_median_bytes == 0u64 {
-            // Only possible on Linux when ptrace probing is blocked AND parent_peak >= child RSS.
-            assert std.os.linux() && big_res.peak_rss_floor_bytes.is_some()
+            if std.os.target() is .FreeBsd {
+                // FreeBSD samples ru_maxrss on statclock ticks (~127 Hz): a ~5 ms dd often reads 0.
+                assert big_res.peak_rss_floor_bytes is .None
+            } else {
+                // Only possible on Linux when ptrace probing is blocked AND parent_peak >= child RSS.
+                assert std.os.linux() && big_res.peak_rss_floor_bytes.is_some()
+            }
+        } else if std.os.target() is .FreeBsd {
+            // FreeBSD /usr/bin/dd RSS for bs=20 MiB varies (~3-11 MiB) by run.
+            assert big_res.peak_rss_median_bytes >= 1_000_000u64
         } else {
             assert big_res.peak_rss_median_bytes >= 12_582_912u64
         }
 
         let tiny_res: ResourceStats = rep.results[1].resources
         let sh_res: ResourceStats = rep.results[2].resources
-        if tiny_res.peak_rss_median_bytes == 0u64 {
+        if tiny_res.peak_rss_median_bytes == 0u64 && std.os.target() is .FreeBsd {
+            // FreeBSD reports ru_maxrss = 0 for tiny sub-tick processes without a Linux floor.
+            assert tiny_res.peak_rss_floor_bytes is .None
+        } else if tiny_res.peak_rss_median_bytes == 0u64 {
             assert std.os.linux()
             assert tiny_res.peak_rss_floor_bytes is .Some(f) && f >= 12_582_912u64
             let has_note: bool = false
@@ -2684,7 +2698,7 @@ test "e2e per-child peak RSS is not polluted by larger prior child or parent RSS
             assert tiny_res.peak_rss_median_bytes < 8_388_608u64
             assert tiny_res.peak_rss_median_bytes < parent_peak
             assert tiny_res.peak_rss_floor_bytes is .None
-            assert sh_res.peak_rss_median_bytes > 0u64 && sh_res.peak_rss_median_bytes < parent_peak
+            assert (std.os.target() is .FreeBsd || sh_res.peak_rss_median_bytes > 0u64) && sh_res.peak_rss_median_bytes < parent_peak
             if big_res.peak_rss_median_bytes >= 12_582_912u64 {
                 assert tiny_res.peak_rss_median_bytes < big_res.peak_rss_median_bytes
             }
@@ -4167,10 +4181,13 @@ test "pr3 r2 ingest later missing digest and predecessor remap on --name reorder
         assert try { std.os.fchmod(fd.borrow().raw_fd(), 493u32)?; true } catch { std.os.Errno { .. } => false }
         std.sys.Fs.close(move fd)?
 
-        let cenv: Vec<str> = ["LD_LIBRARY_PATH=/opt/custom", "LD_PRELOAD=/opt/miss_pre.so", "LD_AUDIT=/opt/aud.so"]
+        // FreeBSD's ld-elf.so.1 refuses to start when LD_PRELOAD names a missing file (glibc warns
+        // and continues), so point LD_PRELOAD at an existing base library on FreeBSD.
+        let pre_lib: str = if std.os.target() is .FreeBsd { "/lib/libm.so.5" } else { "/opt/miss_pre.so" }
+        let cenv: Vec<str> = ["LD_LIBRARY_PATH=/opt/custom", "LD_PRELOAD=$pre_lib", "LD_AUDIT=/opt/aud.so"]
         let .Ok(deps) = resolve_elf_deps(target, ["libenv.so", "./librel.so"], bin_d, .Some(work), .Some(cenv)) else { assert false; return }
         assert deps.paths == ["/opt/custom/libenv.so", canonicalize_existing_path(rel_so)]
-        assert deps.unresolved == ["libaud.so", "/opt/miss_pre.so", "LD_AUDIT:/opt/aud.so"]
+        assert deps.unresolved == ["libaud.so", pre_lib, "LD_AUDIT:/opt/aud.so"]
 
         // Missing ldd with active LD_LIBRARY_PATH fails closed instead of probing std dirs.
         assert resolve_elf_deps(target, ["libc.so.6"], empty_d, .None, .Some(["LD_LIBRARY_PATH=/opt/custom"])) is .Err(_)

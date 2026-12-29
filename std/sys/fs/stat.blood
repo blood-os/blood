@@ -5,12 +5,12 @@
 namespace std;
 
 /// `struct stat` as `std.sys.FsSys.lstat` fills it, kept as words because the field layout
-/// differs by OS (144 bytes on arm64 macOS, x86_64 Linux, and wasm32-wasi); `std.sys.stat_*` read
+/// differs by OS (224 bytes on FreeBSD, 144 bytes on arm64 macOS, x86_64 Linux, and wasm32-wasi); `std.sys.stat_*` read
 /// it at the build target's offsets.
 @derive(Copy)
 @repr(C)
 pub struct std.sys.CStat {
-    words: [i64; 18],
+    words: [i64; 28],
 }
 
 /// The `struct stat` field offsets of the build target's kernel, one place: every reader of
@@ -55,6 +55,15 @@ pub fn std.sys.stat_layout() -> std.sys.StatLayout {
     };
     if std.os.target() is .Wasm {
         return std.sys.wasi_stat_layout()
+    }
+    if std.os.target() is .FreeBsd {
+        return std.sys.StatLayout {
+            dev_mask: 0xffffffffffffffffu64, rdev_at: 5, rdev_mask: 0xffffffffffffffffu64,
+            mode_at: 3, mode_shift: 0, nlink_at: 2, nlink_shift: 0, nlink_mask: 0xffffffffffffffffu64,
+            size_at: 14, blocks_at: 15, atime_at: 6, mtime_at: 8, ctime_at: 10, ino_at: 1,
+            uid_at: 3, uid_shift: 32, gid_at: 4, gid_shift: 0, flags_at: 16, flags_shift: 32,
+            birth_at: Option.Some(12u64),
+        }
     }
     // Windows packs `CStat` at Darwin's offsets (`win_pack_cstat`), except words 15..17 hold its
     // 32-bit link count, volume serial and high file-ID half. Only macOS fills
@@ -105,7 +114,7 @@ pub struct std.sys.CDirent {
 }
 
 /// The `struct dirent` field offsets of the build target's kernel, one place: `entry_type` and
-/// the reader in this file index it. `d_reclen` sits at byte 16 on both targets; only Darwin
+/// the reader in this file index it. `d_reclen` sits at byte 16 on both targets; Darwin and FreeBSD
 /// states the name's length (`d_namlen`), so `namlen_at` is `None` on Linux and
 /// [[packed_namlen]] NUL-scans it.
 @derive(Copy)
@@ -120,6 +129,8 @@ pub struct std.sys.DirentLayout {
 pub fn std.sys.dirent_layout() -> std.sys.DirentLayout {
     if std.os.linux() {
         std.sys.DirentLayout { rec_at: 16, namlen_at: Option.None, type_at: 18, name_at: 19 }
+    } else if std.os.target() is .FreeBsd {
+        std.sys.DirentLayout { rec_at: 16, namlen_at: Option.Some(20), type_at: 18, name_at: 24 }
     } else {
         std.sys.DirentLayout { rec_at: 16, namlen_at: Option.Some(18), type_at: 20, name_at: 21 }
     }
@@ -153,7 +164,7 @@ pub fn std.os.lstat(path: str) -> std.sys.CStat needs { std.os.Libc } fails { st
 }
 
 pub fn std.sys.zero_stat() -> std.sys.CStat {
-    std.sys.CStat { words: [0; 18] }
+    std.sys.CStat { words: [0; 28] }
 }
 
 /// The `st_mode` of `st`: a `u16` at byte 4 on Darwin/Windows, a `u32` at byte 24 on x86_64 Linux
@@ -177,13 +188,13 @@ pub fn std.sys.stat_size(st: std.sys.CStat) -> i64 {
 /// A `CStat` with only `st_mode` and `st_size` set, at the build target's offsets: what a fake
 /// `fstat` reports.
 pub fn std.sys.stat_of(mode: u16, size: i64) -> std.sys.CStat {
-    let words: [i64; 18] = [0; 18];
+    let words: [i64; 28] = [0; 28];
     std.sys.put_stat(mut words, mode.to_u64().to_i64(), size);
     std.sys.CStat { words: words }
 }
 
 /// Writes `mode` and `size` into `words` at the build target's `struct stat` offsets.
-pub fn std.sys.put_stat(mut words: [i64; 18], mode: i64, size: i64) {
+pub fn std.sys.put_stat(mut words: [i64; 28], mode: i64, size: i64) {
     let n: std.sys.StatLayout = std.sys.stat_layout();
     words[n.mode_at] = mode << n.mode_shift;
     words[n.size_at] = size;
@@ -260,9 +271,9 @@ pub fn std.sys.stat_birth_of(st: std.sys.CStat, n: std.sys.StatLayout) -> Option
     }
 }
 
-/// The `st_birthtim` of `st` (Darwin's `st_birthtimespec`, byte 80): when the entry itself was
-/// created, which a later write or a rename leaves alone. `None` where the kernel states no birth
-/// time (Linux, Windows, WASM).
+/// The `st_birthtim` of `st` (Darwin's `st_birthtimespec` at byte 80, FreeBSD's `st_birthtim` at
+/// byte 96): when the entry itself was created, which a later write or a rename leaves alone.
+/// `None` where the kernel states no birth time (Linux, Windows, WASM).
 pub fn std.sys.stat_birth(st: std.sys.CStat) -> Option<std.os.Timespec> {
     std.sys.stat_birth_of(st, std.sys.stat_layout())
 }
@@ -554,7 +565,7 @@ priv shareable extern service std.sys.CwdErrnoSys {
     /// `int *__errno_location(void)`: this thread's `errno` on Linux.
     @target(os = "linux") fn errno_location() -> Option<std.ffi.Ptr<i32>> = "__errno_location";
     /// `int *__error(void)`: this thread's `errno` on Darwin.
-    @target(os = "macos") fn darwin_error() -> Option<std.ffi.Ptr<i32>> = "__error";
+    @target(os = "macos", os = "freebsd") fn darwin_error() -> Option<std.ffi.Ptr<i32>> = "__error";
 }
 
 @overflow(trap)
@@ -564,7 +575,7 @@ priv fn cwd_load_u8(base: u64, off: u64) -> u8 = @intrinsic("rt_load_u8");
 priv fn cwd_errno_cell() -> u64 {
     let cell: Option<std.ffi.Ptr<i32>> = if std.os.linux() {
         provide { std.sys.CwdErrnoSys } { std.sys.CwdErrnoSys.errno_location() }
-    } else if std.os.target() is .MacOs {
+    } else if std.os.target() is .MacOs | .FreeBsd {
         provide { std.sys.CwdErrnoSys } { std.sys.CwdErrnoSys.darwin_error() }
     } else {
         Option.None

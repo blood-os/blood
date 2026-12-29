@@ -53,6 +53,9 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #  endif
 #  if !defined(UI_LINUX_HAS_WGPU) && __has_include(<webgpu/webgpu.h>) && __has_include(<webgpu/wgpu.h>)
 #    define UI_LINUX_HAS_WGPU 1
+#  elif !defined(UI_LINUX_HAS_WGPU) && __has_include(<wgpu-native/webgpu.h>) && __has_include(<wgpu-native/wgpu.h>)
+#    define UI_LINUX_HAS_WGPU 1
+#    define UI_LINUX_WGPU_NATIVE_HEADERS 1
 #  endif
 #  if !defined(UI_LINUX_HAS_TEXT) && __has_include(<fontconfig/fontconfig.h>) && \
       __has_include(<ft2build.h>) && __has_include(<hb.h>) && __has_include(<hb-ft.h>)

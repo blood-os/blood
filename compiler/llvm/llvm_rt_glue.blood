@@ -492,7 +492,21 @@ pub fn push_runtime_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             if target_is_wasm(c.target) || target_is_bare(c.target) { return }
             let n = fresh_tmp(mut fe)
             let a = reg_ssa(fe, addr)
-            if target_is_darwin(c.target) {
+            if c.target is LlvmTarget.X86_64FreeBsd | LlvmTarget.Aarch64FreeBsd {
+                push_c_decls(mut fe.traps.sites, ["_umtx_op"], c.target)
+                emit_ir1(mut out, fe, "  %pkp_~n = inttoptr i64 ~0 to ptr\n", n, a)
+                // <sys/umtx.h>: WAIT_UINT_PRIVATE compares a 32-bit word; val is unsigned long.
+                match park_op {
+                    ParkOp.Wait => {
+                        let er = expected ?? fail BodyGap { reason: "park wait missing expected" }
+                        emit_ir1(mut out, fe, "  %pke_~n = zext i32 ~0 to i64\n  %pkr_~n = call i32 @_umtx_op(ptr %pkp_~n, i32 15, i64 %pke_~n, ptr null, ptr null)\n", n, reg_ssa(fe, er))
+                    }
+                    ParkOp.WakeOne | ParkOp.WakeAll => {
+                        let count = if park_op is ParkOp.WakeOne { "1" } else { "2147483647" }
+                        emit_ir1(mut out, fe, "  %pkr_~n = call i32 @_umtx_op(ptr %pkp_~n, i32 16, i64 ~0, ptr null, ptr null)\n", n, count)
+                    }
+                }
+            } else if target_is_darwin(c.target) {
                 match park_op {
                     ParkOp.Wait => {
                         push_c_decls(mut fe.traps.sites, ["os_sync_wait_on_address"], c.target)

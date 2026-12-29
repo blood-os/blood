@@ -56,6 +56,16 @@ priv const POSIX_TLS_ROOT_DIRS: [str; 2] = [
     "/system/etc/security/cacerts",
 ];
 
+/// FreeBSD system CA directories tried after `POSIX_TLS_ROOT_PATHS`: `certctl` (`certctl(8)`)
+/// hashed directory `/etc/ssl/certs` first (so `certctl` trust overrides are honored), then the
+/// base trusted PEM directory `/usr/share/certs/trusted`. Stock FreeBSD 14.x has no
+/// `/etc/ssl/cert.pem` bundle unless OpenSSL or `ca_root_nss` created one, so these directories
+/// are required for base TLS trust on 14.x.
+priv const FREEBSD_TLS_ROOT_DIRS: [str; 2] = [
+    "/etc/ssl/certs",
+    "/usr/share/certs/trusted",
+];
+
 /// Maximum candidate certificate entries accepted from one POSIX CA directory before failing
 /// closed with `IoKind.Invalid`.
 priv const MAX_TLS_ROOT_DIR_FILES: u64 = 4096u64;
@@ -144,7 +154,8 @@ priv fn posix_tls_roots_dir(dir: str, mut pem: std.bytes.Bytes) -> bool needs { 
 }
 
 /// Probes `POSIX_TLS_ROOT_PATHS` in order through `std.sys.Fs` and returns the first readable
-/// non-empty PEM bundle, then falls back to `POSIX_TLS_ROOT_DIRS` (up to `MAX_TLS_ROOT_DIR_FILES`
+/// non-empty PEM bundle, then falls back to candidate CA directories (`FREEBSD_TLS_ROOT_DIRS`
+/// on FreeBSD, `POSIX_TLS_ROOT_DIRS` elsewhere, up to `MAX_TLS_ROOT_DIR_FILES`
 /// entries and `MAX_TLS_ROOT_DIR_BYTES` total bytes per directory in sorted name order).
 /// Fails closed immediately on any non-absence error while reading a candidate directory so a
 /// failing higher-priority directory (such as Android 14+ Conscrypt APEX) cannot downgrade to a
@@ -173,10 +184,11 @@ priv fn posix_tls_roots() -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sy
         }
         if ok { return pem }
     }
-    for i in 0u64..POSIX_TLS_ROOT_DIRS.len {
+    let dirs: [str; 2] = if std.os.target() is .FreeBsd { FREEBSD_TLS_ROOT_DIRS } else { POSIX_TLS_ROOT_DIRS }
+    for i in 0u64..dirs.len {
         pem.clear()
         let ok: bool = try {
-            posix_tls_roots_dir(POSIX_TLS_ROOT_DIRS[i], mut pem)?
+            posix_tls_roots_dir(dirs[i], mut pem)?
         } catch {
             std.sys.IoError { kind, path } => {
                 // Fail closed on non-absence directory errors so Android 14+ Conscrypt APEX
@@ -197,13 +209,14 @@ priv fn posix_tls_roots() -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sy
     if has_first_err {
         fail std.sys.io(first_kind, first_path)
     }
-    fail std.sys.io(std.sys.IoKind.NotFound, POSIX_TLS_ROOT_DIRS[POSIX_TLS_ROOT_DIRS.len - 1u64])
+    fail std.sys.io(std.sys.IoKind.NotFound, dirs[dirs.len - 1u64])
 }
 
 /// Machine TLS trust roots: Keychain trust settings via the `std`-private `darwin_system_trust_roots`
 /// on macOS, CryptoAPI `"ROOT"` store via `std.sys.win_system_trust_roots` on Windows, and on other
 /// POSIX hosts the first readable non-empty file in `POSIX_TLS_ROOT_PATHS`, falling back to
-/// `POSIX_TLS_ROOT_DIRS` (Android system CA directories).
+/// `FREEBSD_TLS_ROOT_DIRS` (`certctl` directories) on FreeBSD and `POSIX_TLS_ROOT_DIRS`
+/// (Android system CA directories) elsewhere.
 ///
 /// `SSL_CERT_FILE` / `SSL_CERT_DIR` are intentionally not read here because `std.sys.EnvSys` is
 /// non-`shareable` and `std.sys.TlsRoots.Live` runs inside `fork` workers. Callers needing an

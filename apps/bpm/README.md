@@ -76,6 +76,11 @@ shows it.
 ## Platforms
 
 - Linux: `/proc`.
+- FreeBSD 14.5+ amd64 (experimental): `sysctl(KERN_PROC_PROC)` for snapshots and
+  `KERN_PROC_PID` for start-time checks. Descriptor details are unavailable.
+- FreeBSD: `sysctl` only (`KERN_PROC_PROC`, `KERN_PROC_ARGS`, `KERN_PROC_FILEDESC`), so procfs need
+  not be mounted; descriptor, file and listening-socket details come from `KERN_PROC_FILEDESC`.
+  In a jail, `bpm` shows the processes in that jail.
 - macOS: `sysctl`, `proc_pidinfo`, `proc_pidfdinfo` and `proc_pidpath`. Processes another user owns
   show without CPU, memory, threads, arguments or descriptor details unless `bpm` runs as root.
 - Windows (experimental in 0.x, x86-64): `NtQuerySystemInformation` (`SystemProcessInformation`) for

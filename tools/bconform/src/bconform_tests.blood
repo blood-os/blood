@@ -572,7 +572,7 @@ test "spawn_argv preserves trailing newlines and non-UTF-8 bytes in raw args" {
     if std.os.windows() { return }
     let want: Vec<u8> = [0x61u8, 0xff, 0x0a, 0x0a]
     let (shell, argv) = spawn_argv("/bin/echo", [.Raw { bytes: want.clone() }, .Text { s: "tail" }])
-    assert shell == (if std.os.linux() { "/bin/sh" } else { "/bin/dash" })
+    assert shell == (if std.os.target() is .Linux | .FreeBsd { "/bin/sh" } else { "/bin/dash" })
     assert argv[0] == "-c" && argv[1].contains("printf -- 'a\\377\\012\\012'") && argv[1].contains("%x}")
     provide { TestHost } {
         let dir: str = make_temp_dir("bconform-raw-nl-")?

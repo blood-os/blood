@@ -23,7 +23,7 @@ priv linear enum ChildDirOpen {
 /// ancestor components. Unlike [[cache_override_dir]], this function does not duplicate
 /// environment-variable whitespace or control-byte filtering.
 pub fn normalize_private_cache_root(raw: str) -> Option<str> {
-    if !(std.os.target() is .Linux | .MacOs) { return .None }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return .None }
     let trimmed = std.path.trim_dir_in(.Posix, raw)
     let clean = if std.os.target() is .MacOs
         && (trimmed == "/tmp" || trimmed.starts_with("/tmp/")
@@ -192,7 +192,7 @@ pub fn read_private_memo_at(
     owner_uid: u32,
     max_bytes: u64,
 ) -> Option<Vec<u8>> needs { std.os.Libc } {
-    if !(std.os.target() is .Linux | .MacOs) { return .None }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return .None }
     if !StageDir.is_valid_leaf_in(.Posix, leaf) { return .None }
     let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
     let fd = try { dir.open_at_bytes(leaf, flags, 0)? } catch {

@@ -508,13 +508,13 @@ priv fn std_catalog_index_file(dir: str) -> CheckoutFile {
 
 priv fn catalog_stat_mode_ok(st: std.sys.Stat, mode: CatalogOpenMode) -> bool {
     if mode is .AnyRegular { return true }
-    (std.os.target() is .Linux | .MacOs) && (st.kind is std.sys.FileKind.File) &&
+    (std.os.target() is .Linux | .MacOs | .FreeBsd) && (st.kind is std.sys.FileKind.File) &&
         st.mode != 0u16 && (st.mode & blood.host.GROUP_OTHER_WRITE_MASK) == 0u16
 }
 
 priv fn catalog_fd_mode_ok(fd: std.os.Fd, mode: CatalogOpenMode) -> bool needs { std.sys.Fs } {
     if mode is .AnyRegular { return true }
-    if !(std.os.target() is .Linux | .MacOs) { return false }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return false }
     let .Some(st) = (try std.sys.Fs.stat_fd(fd)).ok() else { return false }
     catalog_stat_mode_ok(st, mode)
 }
@@ -1440,7 +1440,7 @@ priv fn catalog_open_lazy_file(
 /// declaration payloads. Used before emitting a `CATALOG_FLAG_STD_BASE` workspace catalog; never
 /// touches or unlinks toolchain files.
 priv fn std_catalog_borrowable(dir: str, summary: StdSummary) -> bool needs { std.sys.Fs } {
-    if !(std.os.target() is .Linux | .MacOs) { return false }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return false }
     if summary.catalog.is_zero() || summary.catalog_index.is_zero() { return false }
     let cf = std_catalog_file(dir)
     let (cfd, clen) = checkout_file_open_read(cf) ?? return false
@@ -1488,7 +1488,7 @@ priv fn catalog_attach_std_base(
 ) -> Option<blood.ingest.FrozenCheckoutIndex> needs { std.sys.Fs } {
     let .Some(b) = lazy_cat.base_ref else { return .Some(move local_frozen) }
     if lazy_cat.base is .Some(_) || std_backing.verify() is .Audit ||
-        !(std.os.target() is .Linux | .MacOs)
+        !(std.os.target() is .Linux | .MacOs | .FreeBsd)
     {
         blood.ingest.frozen_checkout_index_close(local_frozen)
         return .None
@@ -1562,7 +1562,7 @@ priv fn catalog_index_open_layered(
     let base_count = total_count - local_count
     let xf = std_catalog_index_file(base_dir)
     let base_idx: Option<CatalogIndex> = if std_backing.verify() is .Audit ||
-        !(std.os.target() is .Linux | .MacOs)
+        !(std.os.target() is .Linux | .MacOs | .FreeBsd)
     {
         catalog_index_load_file(xf, b.catalog, .Some(b.index), base_count, .None)
     } else {

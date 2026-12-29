@@ -69,6 +69,7 @@ Your program needs these to build and open a window:
 |---|---|
 | macOS | Xcode Command Line Tools 16.3 or newer |
 | Linux | Clang 19 or newer, a Vulkan driver, `wgpu-native` v29, and the development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig |
+| FreeBSD (experimental, 14.5+) | Base Clang, `wayland libxcb libxkbcommon fontconfig freetype2 harfbuzz vulkan-loader mesa-dri dejavu` and `wgpu-native` v29. See [FreeBSD packages and smoke tests](../../docs/freebsd-bootstrap.md#bterm-and-ui). |
 | Windows | Experimental. `ui` uses Win32, Direct3D 12 and DirectWrite. See the [Windows guide](../../docs/windows-bootstrap.md). |
 
 On Linux, a build without the development packages still supports headless tests. Opening a native window or rendering a PNG needs the renderer; without it, `ui.run` returns `2`.

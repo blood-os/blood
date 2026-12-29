@@ -1230,8 +1230,8 @@ test "pool_env_limit_fd scans Linux environ files across chunk boundaries and NU
 }
 
 test "pool_env_run_linux and pool_env_run_darwin release their fd and buffer on a normal call" {
-    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
-    if std.os.target_os() == 0u8 {
+    if (std.os.target() is .Windows | .Wasm) || std.perf.steps() != 0u64 { return }
+    if std.os.linux() {
         let flags: i32 = std.os.O_RDONLY | std.os.O_CLOEXEC;
         let slot1 = JobEnv { cell: 0u64, w1: 0u64, w2: 0u64, w3: 0u64, w4: 0u64 };
         let slot1_a: u64 = job_env_addr(slot1);
@@ -1256,8 +1256,7 @@ test "pool_env_run_linux and pool_env_run_darwin release their fd and buffer on 
         assert r2 == 0i32
         let fd2: i32 = rt_load_u64(slot2_a, 8u64).to_i32();
         assert fd2 == fd1
-    } else {
-        assert std.os.target_os() == 1u8
+    } else if std.os.target() is .MacOs {
         let slot1 = JobEnv { cell: 0u64, w1: 0u64, w2: 0u64, w3: 0u64, w4: 0u64 };
         let slot1_a: u64 = job_env_addr(slot1);
         let hook1: (u64, u64, u64) = rt_job_parts_fn(|| -> () {
@@ -1281,15 +1280,23 @@ test "pool_env_run_linux and pool_env_run_darwin release their fd and buffer on 
         let _ = std.u64.black_box(hook0.1);
         assert r0 == -1i32
         assert rt_load_u64(slot0_a, 8u64) == 0u64
+    } else {
+        // FreeBSD uses neither /proc/self/environ nor KERN_PROCARGS2: both run wrappers are no-ops.
+        let slot = JobEnv { cell: 0u64, w1: 0u64, w2: 0u64, w3: 0u64, w4: 0u64 };
+        let slot_a: u64 = job_env_addr(slot);
+        let hook: (u64, u64, u64) = rt_job_parts_fn(|| -> () { assert false });
+        assert pool_env_run_linux(slot_a, hook, 0) == 0i32
+        assert pool_env_run_darwin(slot_a, hook, 64u64) == 0i32
+        assert rt_load_u64(slot_a, 0u64) == 0u64 && rt_load_u64(slot_a, 8u64) == 0u64
     }
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv shareable extern service RtBufEnvSys {
     fn setenv(name: str, value: str, overwrite: i32) -> i32 = "setenv";
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv shareable extern service RtBufNopThreadSym {
     @c_symbol("rt_buf_test_nop_pthread_entry") fn entry() -> std.ffi.CFn<u64>;
 }
@@ -1308,7 +1315,7 @@ priv fn rt_buf_test_nop_pthread_entry(arg: u64) -> u64 {
 /// `setenv`/`putenv`, never read from mutated live `environ`, never sanitizer knobs) and
 /// `PoolTasks.width()`.
 priv fn rt_buf_test_mt_latch() {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     let exec_limit: u64 = pool_env_limit_mt();
     let was_mt: bool = host_multi_threaded();
     assert pool_state() == POOL_IDLE
@@ -1370,7 +1377,7 @@ priv fn rt_buf_test_mt_latch() {
 }
 
 test "rt_sanitize_init latches BLOOD_THREADS and Tasks.width when a foreign pthread exists before pool_start" {
-    if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
+    if (std.os.target() is .Windows | .Wasm) || std.perf.steps() != 0u64 { return }
     provide { std.test.TrapChild } {
         std.test.expect_clean(|| { rt_buf_test_mt_latch() })
     }
@@ -2243,7 +2250,7 @@ test "rt_sanitize_init sets SAN_LATCH_MT on inherit, parks on SAN_LATCH_BUSY unt
 }
 
 test "asan_nocache_flag leaves no pending dlerror when the ASan runtime is absent" {
-    if std.os.target_os() < 2u8 {
+    if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
         provide { std.rt.RtSys } {
             let _ = std.rt.RtSys.dlerror()
             let _ = asan_nocache_flag()
@@ -2255,7 +2262,7 @@ test "asan_nocache_flag leaves no pending dlerror when the ASan runtime is absen
 }
 
 test "host_multi_threaded fails safe when __libc_single_threaded is absent and reads host probe" {
-    assert DARWIN_RTLD_DEFAULT == 0xffff_ffff_ffff_fffeu64
+    assert BSD_RTLD_DEFAULT == 0xffff_ffff_ffff_fffeu64
     assert linux_sym_multi_threaded(0u64)
     let cell: u64 = buf_alloc_checked(1u64, 1u64, 0u64)
     assert cell != 0u64
@@ -2270,6 +2277,10 @@ test "host_multi_threaded fails safe when __libc_single_threaded is absent and r
         if std.os.linux() {
             let sym = rt_dlsym_optional(LINUX_RTLD_DEFAULT, "__libc_single_threaded")
             assert host_multi_threaded() == linux_sym_multi_threaded(sym)
+        } else if std.os.target() is .FreeBsd {
+            let sym = rt_dlsym_optional(BSD_RTLD_DEFAULT, "__isthreaded")
+            let expected_mt: bool = sym != 0u64 && std.rt.atomic_load_at<u32>(sym, .Acquire) != 0u32
+            assert host_multi_threaded() == expected_mt
         } else {
             let threaded: bool = provide { RtMallocOpt } { RtMallocOpt.pthread_is_threaded() != 0i32 }
             assert host_multi_threaded() == threaded
@@ -2548,6 +2559,28 @@ test "cell_alloc_native clamps zero bytes to 1 for alloc and accounting and reje
     assert cell_alloc_native(0u64, 0u64) == 0u64
     assert cell_alloc_native(0u64, 24u64) == 0u64
     assert rt_state_get(STATE_HEAP_ALLOCS) == a_bad && rt_state_get(STATE_HEAP_BYTES) == b_bad
+}
+
+test "runtime heap entry points return 16-byte aligned blocks for tiny sizes" {
+    // Hold many small blocks at once so an 8-byte-stride size class cannot pass by reusing one slot.
+    for n in 1u64..17u64 {
+        let rt_ptrs: [u64; 32] = [0u64; 32]
+        let al_ptrs: [u64; 32] = [0u64; 32]
+        let cell_ptrs: [u64; 32] = [0u64; 32]
+        for i in 0..32 {
+            rt_ptrs[i] = rt_alloc(n)
+            al_ptrs[i] = rt_host_alloc_aligned(n, 16u64)
+            cell_ptrs[i] = cell_alloc_aligned(n, 16u64)
+            assert rt_ptrs[i] != 0u64 && (rt_ptrs[i] & 15u64) == 0u64
+            assert al_ptrs[i] != 0u64 && (al_ptrs[i] & 15u64) == 0u64
+            assert cell_ptrs[i] != 0u64 && (cell_ptrs[i] & 15u64) == 0u64
+        }
+        for i in 0..32 {
+            rt_free(rt_ptrs[i])
+            rt_host_free(al_ptrs[i])
+            cell_free_aligned(cell_ptrs[i], 16u64)
+        }
+    }
 }
 
 test "buf_regrow_u8_val never writes past the block it shrinks into" {
@@ -3142,7 +3175,7 @@ test "prof_sanitize_cstr_to saturates max_bytes near u64.MAX, spans past 4 KiB, 
 }
 
 test "rt_prof_init_env rejects closed fd, mismatched PPID, and skips fcntl when already latched" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc } {
         let env: u64 = rt_alloc(24u64)
         rt_store_u64(env, 16u64, 0u64)
@@ -3198,7 +3231,7 @@ test "rt_prof_init_env rejects closed fd, mismatched PPID, and skips fcntl when 
 }
 
 test "prof_emit_exit_to_fd emits incomplete marker without hanging when lock is held" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc } {
         let path: str = "/tmp/blood-prof-lock-test-${std.os.current_pid()}.tsv"
         defer { std.os.unlink_quiet(path.clone()) }
@@ -3227,7 +3260,7 @@ test "prof_emit_exit_to_fd emits incomplete marker without hanging when lock is 
 }
 
 priv fn prof_test_emit_once() -> str needs { std.os.Libc } fails { std.os.Errno, std.Malformed } {
-    if std.os.target_os() >= 2u8 { return "" }
+    if (std.os.target() is .Windows | .Wasm) { return "" }
     let path: str = "/tmp/blood-prof-inf-${std.os.current_pid()}-${std.sync.next_unique_id()}.tsv"
     let wfd = std.os.open(path.clone(), std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL, 384u32)?
     defer { std.os.unlink_quiet(path.clone()) }
@@ -3246,7 +3279,7 @@ priv fn prof_test_emit_once() -> str needs { std.os.Libc } fails { std.os.Errno,
 }
 
 test "prof_emit_exit_to_fd flags in-flight peer jobs and non-owner exit even when lock is uncontended" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     if (tls_get(TLS_FLAGS) & (POOL_WORKER_BIT | BLK_WORKER_BIT)) != 0u64 { return }
     provide { std.os.Libc } {
         let ctl_slot: u64 = root_at(ROOT_PROF_CTL)
@@ -3320,7 +3353,7 @@ priv fn prof_counter_worker_alloc(n: u64) -> u64 {
 }
 
 test "rt_prof_enable_counters and rt_prof_snapshot_allocs track scalar totals without setting CACHE_PROF_SITES_ON" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     if (tls_get(TLS_FLAGS) & (POOL_WORKER_BIT | BLK_WORKER_BIT)) != 0u64 { return }
     let ctl_slot: u64 = root_at(ROOT_PROF_CTL)
     let lk_slot: u64 = root_at(ROOT_PROF_LOCK)
@@ -3956,7 +3989,7 @@ test "prof_table_insert keys distinct callers separately and preserves overflow 
 }
 
 test "rt_prof_retain tracks arena heap live/peak bytes and ignores segments created before init" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.test.TrapChild } {
         let (status, _) = std.test.child_report(|| {
             let ctl_slot: u64 = root_at(ROOT_PROF_CTL)
@@ -3987,7 +4020,7 @@ test "rt_prof_retain tracks arena heap live/peak bytes and ignores segments crea
 }
 
 test "rt_prof_register_exit sets PROF_CTL_EXIT_REG once so retry after trap does not duplicate atexit" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     // Mutate ROOT_PROF_CTL strictly inside an isolated forked child so neither parent threads nor atexit are affected.
     provide { std.os.Libc, std.test.TrapChild } {
         let (status, _) = std.test.child_report(|| {
@@ -4418,7 +4451,7 @@ test "prof_hook_enter prevents reentrant site/live hook corruption and shard sel
     assert prof_hook_enter()
     prof_hook_leave()
 
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.test.TrapChild } {
         let (status, _) = std.test.child_report({ =>
             std.rt.atomic_store_at<u64>(
@@ -4525,7 +4558,7 @@ test "prof_walk_fp walks valid chains and rejects null, unaligned, OOB, cyclic, 
 }
 
 test "prof_live 64-shard table tracks exact cross-shard peak under MT contention" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     let ptr: u64 = rt_host_alloc_aligned(PROF_RETAIN_BYTES, PROF_LIVE_SHARD_BYTES)
     assert ptr != 0u64
     defer {
@@ -4698,7 +4731,7 @@ priv fn prof_test_capture_outer(tbl: u64, rptr: u64) -> (u64, u64, u64, u64, u64
 }
 
 test "prof_tls_active clears on unwind_recover_self_locks and pool_preempt_unbind" {
-    if std.os.target_os() >= 2 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.test.TrapChild } {
         let (status, _) = std.test.child_report({ =>
             let page = rt_alloc_host(POOL_PAGE_BYTES)
@@ -4771,7 +4804,7 @@ test "prof_tls_active clears on unwind_recover_self_locks and pool_preempt_unbin
 }
 
 test "rt_prof_try_lock returns Timeout when held and handles budget-0 lock states" {
-    if std.os.target_os() >= 2 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.test.TrapChild } {
         let (status, _) = std.test.child_report({ =>
             let lock = root_at(ROOT_PROF_LOCK)
@@ -4797,7 +4830,7 @@ test "rt_prof_try_lock returns Timeout when held and handles budget-0 lock state
 }
 
 test "rt_prof_init_retain guards ROOT_PROF_RETAIN publish and marks incomplete on missing retain" {
-    if std.os.target_os() >= 2 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.test.TrapChild } {
         let (status, _) = std.test.child_report({ =>
             let ctl = root_at(ROOT_PROF_CTL)
@@ -4855,7 +4888,7 @@ test "rt_prof_init_retain guards ROOT_PROF_RETAIN publish and marks incomplete o
 }
 
 test "prof_thread_stack_bounds caches bounds and prof_capture_callers walks live stack" {
-    if std.os.target_os() >= 2 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.test.TrapChild } {
         let (status, _) = std.test.child_report({ =>
             let ctl = root_at(ROOT_PROF_CTL)
@@ -4888,16 +4921,19 @@ test "prof_thread_stack_bounds caches bounds and prof_capture_callers walks live
                 assert fp_pcs.0 != 0
             }
 
-            // Unavailable OS stack-bound symbol caches sentinel (1, 0) and returns (0, 0).
-            let tbl2 = rt_alloc_host(PROF_SITE_TLS_BYTES)
-            assert tbl2 != 0
-            defer rt_free_host(tbl2)
-            zero_bytes(tbl2, PROF_SITE_TLS_BYTES)
-            rt_store_u64(rptr, PROF_RET_STACK_ADDR_FP, 0)
-            assert prof_thread_stack_bounds(tbl2, rptr) == (0, 0)
-            assert rt_load_u64(tbl2, PROF_TLS_TBL_STACK_LO) == 1
-            assert rt_load_u64(tbl2, PROF_TLS_TBL_STACK_HI) == 0
-            assert prof_thread_stack_bounds(tbl2, rptr) == (0, 0)
+            // FreeBSD binds pthread_attr_get_np directly rather than looking up a symbol.
+            if !(std.os.target() is .FreeBsd) {
+                // Unavailable OS stack-bound symbol caches sentinel (1, 0) and returns (0, 0).
+                let tbl2 = rt_alloc_host(PROF_SITE_TLS_BYTES)
+                assert tbl2 != 0
+                defer rt_free_host(tbl2)
+                zero_bytes(tbl2, PROF_SITE_TLS_BYTES)
+                rt_store_u64(rptr, PROF_RET_STACK_ADDR_FP, 0)
+                assert prof_thread_stack_bounds(tbl2, rptr) == (0, 0)
+                assert rt_load_u64(tbl2, PROF_TLS_TBL_STACK_LO) == 1
+                assert rt_load_u64(tbl2, PROF_TLS_TBL_STACK_HI) == 0
+                assert prof_thread_stack_bounds(tbl2, rptr) == (0, 0)
+            }
             std.rt.atomic_store_at<u64>(ctl, 0, std.sync.Ordering.Release)
         })?
         assert status == 0
@@ -4947,7 +4983,7 @@ test "prof_live per-shard credit absorbs steady-state churn with bounded peak" {
 }
 
 test "buf_flush_class clears class head before scrub check traps" {
-    if std.os.target_os() >= 2 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     let cap: u64 = 4096
     let scratch = provide { RtSys } {
         RtSys.mmap(0, cap, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0)

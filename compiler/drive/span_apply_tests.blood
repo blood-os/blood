@@ -133,7 +133,7 @@ priv fn apply_before_effects(effects: Vec<BeforeEffect>) needs { std.os.Libc, st
             .SwapFile { path, text } => atomic_swap_file(path, text)
             .Remove { path } => { let _ = try std.sys.Fs.remove(path) }
             .SwapSymlink { path, target } => {
-                if std.os.target_os() < 2 {
+                if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
                     let _ = try std.sys.Fs.remove(path)
                     provide { B2bPosixLink } {
                         let _ = try B2bPosixLink.symlink(target, path)
@@ -141,7 +141,7 @@ priv fn apply_before_effects(effects: Vec<BeforeEffect>) needs { std.os.Libc, st
                 }
             }
             .SwapFifo { path } => {
-                if std.os.target_os() < 2 {
+                if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
                     let _ = try std.sys.Fs.remove(path)
                     provide { B2bPosixLink } {
                         let _ = try B2bPosixLink.mkfifo(path, 438)

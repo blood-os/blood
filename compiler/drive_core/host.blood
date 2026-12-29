@@ -116,6 +116,7 @@ pub fn host_target_of(cpu: std.os.CpuArch, os: std.os.Os) -> Target {
     let arm = cpu is .Aarch64
     match os {
         .Linux => if arm { LINUX_ARM64 } else { LINUX_X64 }
+        .FreeBsd => if arm { FREEBSD_ARM64 } else { FREEBSD_X64 }
         .Windows => if arm { WINDOWS_ARM64 } else { WINDOWS_X64 }
         .MacOs | .Wasm => if arm { MACOS_ARM64 } else { MACOS_X64 }
     }
@@ -178,9 +179,9 @@ pub const CALLS_OFF: str = "off"
 /// std.sys.Env is read-only. Keep the process-wide writes used for child inheritance
 /// behind host_setenv, with the platform-specific entry points private to the driver.
 priv extern service DriveEnvSys {
-    @target(os: "linux", os: "macos", os: "wasm")
+    @target(os: "linux", os: "macos", os: "freebsd", os: "wasm")
     fn setenv(name: str, value: str, overwrite: i32) -> i32 fails { std.os.Errno } = "setenv";
-    @target(os: "linux", os: "macos", os: "wasm")
+    @target(os: "linux", os: "macos", os: "freebsd", os: "wasm")
     fn unsetenv(name: str) -> i32 fails { std.os.Errno } = "unsetenv";
     @target(os: "windows")
     fn putenv_s(name: str, value: str) -> i32 = "_putenv_s";
@@ -280,10 +281,11 @@ priv struct WinMemoryStatusEx {
     ull_avail_extended_virtual: u64,
 }
 
-/// Host physical-memory queries: `sysconf(_SC_PHYS_PAGES)` / `_SC_PAGESIZE` on Linux (85, 30) and
-/// macOS (200, 29), and `GlobalMemoryStatusEx` on Windows. Each op is pruned on other targets.
+/// Host physical-memory queries: `sysconf(_SC_PHYS_PAGES)` / `_SC_PAGESIZE` on Linux (85, 30),
+/// macOS (200, 29) and FreeBSD (121, 47), and `GlobalMemoryStatusEx` on Windows. Each op is pruned
+/// on other targets.
 priv shareable extern service DriveMemSys {
-    @target(os: "linux", os: "macos")
+    @target(os: "linux", os: "macos", os: "freebsd")
     fn sysconf(name: i32) -> i64 = "sysconf";
     @target(os: "windows")
     fn global_memory_status_ex(mut status: WinMemoryStatusEx) -> i32 = "GlobalMemoryStatusEx";
@@ -307,6 +309,11 @@ priv fn host_pages_to_gib(pages: i64, page_size: i64) -> Option<u64> {
 /// Physical host RAM in whole GiB, or `None` when unavailable or on an unsupported target.
 /// Branches directly on `std.os.target()` so `prune_target_blocks` drops foreign calls per target.
 priv fn host_physical_ram_gib() -> Option<u64> {
+    if std.os.target() is .FreeBsd {
+        let pages = provide { DriveMemSys } { DriveMemSys.sysconf(121i32) }
+        let page_size = provide { DriveMemSys } { DriveMemSys.sysconf(47i32) }
+        return host_pages_to_gib(pages, page_size)
+    }
     if std.os.target() is .Linux {
         let pages = provide { DriveMemSys } { DriveMemSys.sysconf(85i32) }
         let page_size = provide { DriveMemSys } { DriveMemSys.sysconf(30i32) }
@@ -482,8 +489,9 @@ pub fn BootId.to_bytes(id: BootId) -> [u8; 16] {
     out
 }
 
-/// Darwin boot-session UUID query (`sysctlbyname("kern.bootsessionuuid", ...)`).
-@target(os: "macos")
+/// Boot-session identifier query: Darwin `sysctlbyname("kern.bootsessionuuid", ...)`, FreeBSD
+/// `sysctlbyname("kern.boot_id", ...)`.
+@target(os: "macos", os: "freebsd")
 priv shareable extern service DriveBootSys {
     fn sysctlbyname(name: str, @ptr mut out: [u8], mut len: u64, newp: u64, newlen: u64) -> i32 = "sysctlbyname"
 }
@@ -506,10 +514,10 @@ priv fn boot_id_parse_bytes(raw: [u8]) -> Option<BootId> {
     .Some(BootId { hi: parsed.hi, lo: parsed.lo })
 }
 
-/// Read the current kernel boot-session identifier on Linux (`/proc/sys/kernel/random/boot_id`) or
-/// macOS (`kern.bootsessionuuid`), returning `None` on Windows, Wasm, or any read/parse failure so
-/// stat-based cache shortcuts fail closed and re-hash. Branches directly on `std.os.target()` so
-/// `prune_target_blocks` drops foreign calls on other targets.
+/// Read the current kernel boot-session identifier on Linux (`/proc/sys/kernel/random/boot_id`),
+/// macOS (`kern.bootsessionuuid`), or FreeBSD (`kern.boot_id`), returning `None` on Windows, Wasm,
+/// or any read/parse failure so stat-based cache shortcuts fail closed and re-hash. Branches
+/// directly on `std.os.target()` so `prune_target_blocks` drops foreign calls on other targets.
 pub fn host_boot_id() -> Option<BootId> needs { std.os.Libc } {
     if std.os.target() is .Linux {
         let raw: std.bytes.Bytes = try {
@@ -529,6 +537,18 @@ pub fn host_boot_id() -> Option<BootId> needs { std.os.Libc } {
         }
         if rc != 0 || len == 0 || len > BOOT_ID_READ_CAP { return .None }
         return boot_id_parse_bytes(buf[0..len])
+    }
+    if std.os.target() is .FreeBsd {
+        // `kern.boot_id` is 16 raw random bytes drawn at boot, with no text form.
+        let buf: [u8; 64] = [0u8; 64]
+        let len: u64 = BOOT_ID_READ_CAP
+        let rc: i32 = provide { DriveBootSys } {
+            DriveBootSys.sysctlbyname("kern.boot_id", mut buf, mut len, 0, 0)
+        }
+        if rc != 0 || len != 16 { return .None }
+        let id = BootId { hi: std.bytes.load_u64_be(buf[0..16], 0), lo: std.bytes.load_u64_be(buf[0..16], 8) }
+        if id.hi == 0 && id.lo == 0 { return .None }
+        return .Some(id)
     }
     .None
 }

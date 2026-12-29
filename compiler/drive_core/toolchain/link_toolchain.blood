@@ -96,10 +96,21 @@ priv fn resolve_wasm_ld_for(wasm_ld_override: str, path_env: str, std_dirs: Vec<
     if link_first_in_dirs_style(std_dirs, "wasm-ld-23", style) is .Some(value) { return value }
     if link_first_in_dirs_style(keg23_dirs, "wasm-ld-23", style) is .Some(value) { return value }
     if link_first_in_dirs_style(keg23_dirs, "wasm-ld", style) is .Some(value) { return value }
+    // FreeBSD ports name versioned wrappers `wasm-ldNN` (no hyphen); hyphenated names win above.
+    if style is PathStyle.Posix {
+        if link_first_in_dirs_style(path_dirs, "wasm-ld23", style) is .Some(value) { return value }
+        if link_first_in_dirs_style(std_dirs, "wasm-ld23", style) is .Some(value) { return value }
+        if link_first_in_dirs_style(keg23_dirs, "wasm-ld23", style) is .Some(value) { return value }
+    }
     for ver in LLD_FALLBACK_VERSIONS {
         let name = "wasm-ld-$ver"
         if link_first_in_dirs_style(path_dirs, name, style) is .Some(value) { return value }
         if link_first_in_dirs_style(std_dirs, name, style) is .Some(value) { return value }
+        if style is PathStyle.Posix {
+            let nodash = "wasm-ld$ver"
+            if link_first_in_dirs_style(path_dirs, nodash, style) is .Some(value) { return value }
+            if link_first_in_dirs_style(std_dirs, nodash, style) is .Some(value) { return value }
+        }
     }
     if link_first_in_dirs_style(path_dirs, "wasm-ld", style) is .Some(value) { return value }
     if link_first_in_dirs_style(std_dirs, "wasm-ld", style) is .Some(value) { return value }
@@ -113,7 +124,7 @@ priv const LLD_FALLBACK_VERSIONS: [u64; 7] = [22, 21, 20, 19, 18, 17, 16]
 /// POSIX LLVM 23 keg-only directories checked for `wasm-ld` and `ld.lld` (Apple Silicon and Intel
 /// Homebrew prefixes alongside Debian/Ubuntu `/usr/lib/llvm-23/bin`).
 priv fn lld_posix_keg23_dirs() -> Vec<str> {
-    ["/usr/lib/llvm-23/bin", "/opt/homebrew/opt/lld@23/bin", "/usr/local/opt/lld@23/bin"]
+    ["/usr/lib/llvm-23/bin", "/usr/local/llvm23/bin", "/opt/homebrew/opt/lld@23/bin", "/usr/local/opt/lld@23/bin"]
 }
 
 /// POSIX fallback LLVM/LLD keg-only directories checked after PATH and system directories.
@@ -121,6 +132,7 @@ priv fn lld_posix_keg_dirs() -> Vec<str> {
     let dirs: Vec<str> = Vec.with_capacity<str>(LLD_FALLBACK_VERSIONS.len() * 3 + 2)
     for ver in LLD_FALLBACK_VERSIONS {
         dirs.push("/usr/lib/llvm-$ver/bin")
+        dirs.push("/usr/local/llvm$ver/bin")
         dirs.push("/opt/homebrew/opt/lld@$ver/bin")
         dirs.push("/usr/local/opt/lld@$ver/bin")
     }
@@ -471,6 +483,7 @@ priv fn cc_wasm_posix_major_candidates(major: u64) -> Vec<str> {
         "/usr/bin/clang-$major",
         "/bin/clang-$major",
         "/usr/lib/llvm-$major/bin/clang",
+        "/usr/local/llvm$major/bin/clang",
         "/opt/homebrew/opt/llvm@$major/bin/clang",
         "/usr/local/opt/llvm@$major/bin/clang",
     ]
@@ -512,6 +525,11 @@ priv fn cc_wasm_posix_for_major(path_env: str, major: u64) -> Option<str> needs 
     for dir in split_path_list(path_env, .Posix) {
         if dir == "" || (skip_gpu && gpu_llvm_dir(dir)) { continue }
         let cand = std.path.join(dir, name)
+        if host_tool_candidate_executable(cand, .Posix) { return .Some(cand) }
+    }
+    for dir in split_path_list(path_env, .Posix) {
+        if dir == "" || (skip_gpu && gpu_llvm_dir(dir)) { continue }
+        let cand = std.path.join(dir, "clang$major")
         if host_tool_candidate_executable(cand, .Posix) { return .Some(cand) }
     }
     for p in cc_wasm_posix_major_candidates(major) {
@@ -1057,12 +1075,20 @@ priv fn stderr_cpu_conflict(stderr: str) -> Option<(str, str)> {
 /// Whether `prog` names a `wasm-ld` executable (`wasm-ld`, `wasm-ld-18`, `wasm-ld.exe`, `<triple>-wasm-ld`).
 priv fn link_prog_is_wasm_ld(prog: str) -> bool {
     let base = tool_basename_stem(prog)
-    base == "wasm-ld" || base.starts_with("wasm-ld-") || base.ends_with("-wasm-ld") || base.contains("-wasm-ld-")
+    base == "wasm-ld" || base.starts_with("wasm-ld-") || wasm_ld_name_major(base) is .Some(_) || base.ends_with("-wasm-ld") || base.contains("-wasm-ld-")
 }
 
-/// `NN` when `prog`'s basename is `wasm-ld-NN` (ASCII digits only, optional `.exe` suffix).
+/// `NN` when `prog`'s basename is `wasm-ld-NN` or FreeBSD's `wasm-ldNN` (ASCII digits only, optional `.exe` suffix).
 priv fn wasm_ld_name_major(prog: str) -> Option<u64> {
-    host_tool_major(tool_basename_stem(prog), "wasm-ld")
+    let base = tool_basename_stem(prog)
+    if host_tool_major(base, "wasm-ld") is .Some(m) { return .Some(m) }
+    let prefix = "wasm-ld"
+    if !base.starts_with(prefix) || base.len() <= prefix.len() { return .None }
+    for i in prefix.len()..base.len() {
+        let c = base.byte(i)
+        if c < '0' || c > '9' { return .None }
+    }
+    (try std.num.parse_u64(base[prefix.len()..base.len()])).ok()
 }
 
 /// Whether `(cc_prog, target)` is a `wasm-ld` link invocation. When `target` is present its object
@@ -1128,6 +1154,7 @@ priv fn stderr_bitcode_producer_major(stderr: str) -> Option<u64> {
 priv fn wasm_ld_upgrade_hint(cc_prog: str, os: std.os.Os, lld_major: Option<u64>, ver: u64) -> str {
     let how = match os {
         .MacOs => "Install LLVM $ver via `brew install lld@$ver` (or `brew install lld`)"
+        .FreeBsd => "Install LLVM $ver via `pkg install llvm$ver`"
         .Linux | .Wasm => "Install `lld-$ver` (e.g. `sudo apt install lld-$ver` on Debian/Ubuntu or `sudo dnf install lld` on Fedora)"
         .Windows => "Install LLVM $ver via `winget install LLVM.LLVM` or `scoop install llvm`"
     }
@@ -1175,6 +1202,7 @@ priv fn cc_prereq_hint_for(
             if ascii_lower(cc_prog).contains("wasm-ld") {
                 return match os {
                     .MacOs => Option.Some("hint: `wasm-ld` (`$cc_prog`) was not found. Install lld via `brew install lld`, or set `BLOOD_WASM_LD=/path/to/wasm-ld`.")
+                    .FreeBsd => Option.Some("hint: `wasm-ld` was not found. Install it via `pkg install llvm23` or set `BLOOD_WASM_LD=/usr/local/llvm23/bin/wasm-ld`.")
                     .Linux | .Wasm => Option.Some("hint: `wasm-ld` (`$cc_prog`) was not found. Install lld via `sudo apt install lld (Debian/Ubuntu) or sudo dnf install lld (Fedora)`, or set `BLOOD_WASM_LD=/path/to/wasm-ld`.")
                     .Windows => Option.Some("hint: `wasm-ld` (`$cc_prog`) was not found. Install LLVM/lld via `winget install LLVM.LLVM` or `scoop install llvm`, or set `BLOOD_WASM_LD=C:\\Program Files\\LLVM\\bin\\wasm-ld.exe`.")
                 }
@@ -1185,7 +1213,7 @@ priv fn cc_prereq_hint_for(
                 let env_ex = clang_env_example(os)
                 return match os {
                     .MacOs => Option.Some("hint: `$cc_prog` was not found. Install $how, or set `BLOOD_CC=$env_ex`. $VM_TEST_HINT")
-                    .Linux | .Wasm => Option.Some("hint: `$cc_prog` was not found. Blood requires Clang $MIN_CLANG_MAJOR+: install via $how, or set `BLOOD_CC=$env_ex`. $VM_TEST_HINT")
+                    .Linux | .FreeBsd | .Wasm => Option.Some("hint: `$cc_prog` was not found. Blood requires Clang $MIN_CLANG_MAJOR+: install via $how, or set `BLOOD_CC=$env_ex`. $VM_TEST_HINT")
                     .Windows => {
                         let sdk_req = if win_sdk is .Some(_) { " and Windows SDK / MSVC libraries" } else { "" }
                         Option.Some("hint: `$cc_prog` was not found. Blood requires Clang $MIN_CLANG_MAJOR+$sdk_req: install $how, or set `BLOOD_CC=$env_ex`. $VM_TEST_HINT")
@@ -1231,7 +1259,7 @@ priv fn cc_prereq_hint_for(
                 let how = clang_install_how(os, .None)
                 let env_ex = clang_env_example(os)
                 let action = match os {
-                    .Linux | .Wasm => "Upgrade via"
+                    .Linux | .FreeBsd | .Wasm => "Upgrade via"
                     _ => "Upgrade"
                 }
                 return .Some("hint: found Clang $major (`$cc_prog`), but Blood requires Clang $MIN_CLANG_MAJOR+ (opaque `ptr` and `memory(...)` IR). $action $how, or set `BLOOD_CC=$env_ex`. $VM_TEST_HINT")
@@ -1256,7 +1284,7 @@ priv fn cc_prereq_hint_for(
                 let how = clang_install_how(os, .None)
                 let env_ex = clang_env_example(os)
                 let action = match os {
-                    .Linux | .Wasm => "Upgrade via"
+                    .Linux | .FreeBsd | .Wasm => "Upgrade via"
                     _ => "Upgrade"
                 }
                 return .Some("hint: Blood requires Clang $MIN_CLANG_MAJOR+ (emitted LLVM IR uses opaque `ptr` and `memory(...)`). $action $how, or set `BLOOD_CC=$env_ex`. $VM_TEST_HINT")
@@ -1304,6 +1332,7 @@ priv fn wasm_clang_backend_hint(
             }
             "hint: $shown $why the LLVM WebAssembly backend required for `$triple`. Install Homebrew LLVM and LLD via `brew install llvm lld`, or set `BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang` and `BLOOD_WASM_LD=/opt/homebrew/opt/lld/bin/wasm-ld` (on Intel Macs: `/usr/local/opt/llvm/bin/clang` and `/usr/local/opt/lld/bin/wasm-ld`) to a Clang built with the `wasm32` target and matching `wasm-ld`."
         }
+        .FreeBsd => "hint: $shown does not include the LLVM WebAssembly backend required for `$triple`. Install LLVM 23 via `pkg install llvm23` (`llvm` meta-port is older) or set `BLOOD_CC=/usr/local/llvm23/bin/clang` and `BLOOD_WASM_LD=/usr/local/llvm23/bin/wasm-ld`."
         .Linux | .Wasm => {
             "hint: $shown does not include the LLVM WebAssembly backend required for `$triple`. Install an LLVM toolchain with the `wasm32` target and `wasm-ld` (e.g. `sudo apt install clang lld` on Debian/Ubuntu or `sudo dnf install clang lld` on Fedora), or set `BLOOD_CC=/path/to/clang` (and `BLOOD_WASM_LD=/path/to/wasm-ld` if `wasm-ld` is not on PATH)."
         }
@@ -1345,7 +1374,7 @@ priv fn wasm_ld_missing_datalayout_hint(os: std.os.Os, target: Option<Target>) -
     let triple = target_wasm_triple(target)
     match os {
         .MacOs => "hint: an input LLVM bitcode object has no LLVM datalayout, which typically happens when it was compiled by a Clang without the `wasm32` WebAssembly backend (such as Apple Command Line Tools `clang`) for `$triple`. Install Homebrew LLVM and LLD via `brew install llvm lld` and set `BLOOD_CC=/opt/homebrew/opt/llvm/bin/clang` (on Intel Macs: `/usr/local/opt/llvm/bin/clang`), then rebuild."
-        .Linux | .Wasm => "hint: an input LLVM bitcode object has no LLVM datalayout, which typically happens when it was compiled by a Clang without the `wasm32` WebAssembly backend for `$triple`. Point `BLOOD_CC=/path/to/clang` at an LLVM Clang built with the `wasm32` target, then rebuild."
+        .Linux | .FreeBsd | .Wasm => "hint: an input LLVM bitcode object has no LLVM datalayout, which typically happens when it was compiled by a Clang without the `wasm32` WebAssembly backend for `$triple`. Point `BLOOD_CC=/path/to/clang` at an LLVM Clang built with the `wasm32` target, then rebuild."
         .Windows => "hint: an input LLVM bitcode object has no LLVM datalayout, which typically happens when it was compiled by a Clang without the `wasm32` WebAssembly backend for `$triple`. Point `BLOOD_CC=C:\\Program Files\\LLVM\\bin\\clang.exe` at an LLVM Clang built with the `wasm32` target, then rebuild."
     }
 }

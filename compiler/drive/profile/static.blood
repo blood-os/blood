@@ -232,7 +232,7 @@ priv fn pstat_find_disasm(tinfo: ProfStaticTargetInfo, cc_path: str, probe: Opti
     if tinfo.is_wasm { return .None }
     let os = match probe { .Some(p) => p.os, .None => std.os.target_os() }
     let (tool, kind) = if os == 1u8 && tinfo.is_apple { ("otool", ProfDisasmKind.Otool) }
-        else if os == 0u8 && tinfo.is_elf && tinfo.matches_host_arch { ("objdump", ProfDisasmKind.Objdump) }
+        else if (os == 0u8 || os == 4u8) && tinfo.is_elf && tinfo.matches_host_arch { ("objdump", ProfDisasmKind.Objdump) }
         else { return .None }
     if pstat_find_tool(tool, blood.drive_core.ToolKind.Plain, cc_path, probe) is .Some(path) { .Some(ProfDisasmTool { kind, path }) } else { .None }
 }

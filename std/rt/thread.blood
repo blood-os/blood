@@ -175,7 +175,7 @@ pub fn thread_spawn_parts_addr(parts: ThreadSpawnParts) -> u64 = @intrinsic("ato
 pub fn thread_join_parts_addr(parts: ThreadJoinParts) -> u64 = @intrinsic("atomic_addr");
 priv fn thread_tid_out_addr(out: ThreadTidOut) -> u64 = @intrinsic("atomic_addr");
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv shareable extern service ThreadEntryPosixSys {
     @c_symbol("blood_rt_thread_entry") fn entry() -> std.ffi.CFn<u64>;
 }
@@ -185,7 +185,7 @@ priv shareable extern service ThreadEntryWinSys {
     @c_symbol("blood_rt_thread_entry_win") fn entry() -> std.ffi.CFn<u64>;
 }
 
-@target(os: "linux")
+@target(os: "linux", os: "freebsd")
 priv shareable extern service ThreadNameLinuxSys {
     fn set_name(thread: ThreadPtr, name: ThreadPtr) -> i32 = "pthread_setname_np";
 }
@@ -675,7 +675,7 @@ priv fn thread_win_set_description_fn() -> u64 {
 /// Applies the pre-encoded, NUL-terminated thread name at `name_addr` on a best-effort basis.
 @overflow(wrap)
 priv fn thread_apply_name(name_addr: u64) {
-    if std.os.target() is .Linux {
+    if std.os.target() is .Linux | .FreeBsd {
         provide { ThreadSys, ThreadNameLinuxSys } {
             let self_id = ThreadSys.self_id()
             let _ = ThreadNameLinuxSys.set_name(.Raw(self_id), .Raw(name_addr))

@@ -119,6 +119,16 @@ priv fn decl_in(sig: CSignature, target: LlvmTarget) -> str fails { BodyGap } {
     for d in row_lines(set) { if d.contains(want) { break d.clone() } } else { "" }
 }
 
+test "FreeBSD declares issetugid instead of trapping during allocator initialization" {
+    let sig = CSignature { symbol: "issetugid", kind: FfiKind.Plain, params: [], ret: CRet.Int { scalar: BirScalar.I32 }, errno: false, variadic_from: .None, callbacks: [] }
+    let decl = decl_in(sig, .X86_64FreeBsd)?
+    assert decl.contains("declare i32 @issetugid()")
+    assert !target_lacks_c_symbol(.X86_64FreeBsd, "kqueue")
+    assert !target_lacks_c_symbol(.X86_64FreeBsd, "pipe2")
+    assert target_lacks_c_symbol(.X86_64FreeBsd, "getauxval")
+    assert target_lacks_c_symbol(.X86_64FreeBsd, "kevent64")
+}
+
 test "a C symbol bound with a str path and a CStr path declares one prototype for both" {
     let ret = CRet.Int { scalar: BirScalar.I32 }
     let open_str = CSignature { symbol: "open", kind: FfiKind.Plain, params: [CParam.CStr, CParam.Int { scalar: BirScalar.I32 }, CParam.Int { scalar: BirScalar.U32 }], ret, errno: true, variadic_from: Option.Some(2), callbacks: [] }

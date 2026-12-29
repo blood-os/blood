@@ -198,7 +198,7 @@ test "a memory watcher hands out no poll descriptor and the system layer refuses
 }
 
 test "a live watcher reads a self-sent SIGTERM and SIGINT and then has nothing left" {
-    if std.os.target_os() == 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     provide { std.sys.SystemProcess, std.sys.Signals.Live } {
         let watch: Vec<std.sys.Signal> = [std.sys.Signal.Term, std.sys.Signal.Int];
         let w: std.sys.SignalWatcher = std.sys.Signals.open(watch)?;
@@ -214,7 +214,7 @@ test "a live watcher reads a self-sent SIGTERM and SIGINT and then has nothing l
 }
 
 test "a live watcher coalesces two SIGUSR1 raises into one read" {
-    if std.os.target_os() == 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     provide { std.sys.SystemProcess, std.sys.Signals.Live } {
         let watch: Vec<std.sys.Signal> = [std.sys.Signal.Usr1];
         let w: std.sys.SignalWatcher = std.sys.Signals.open(watch)?;
@@ -227,7 +227,7 @@ test "a live watcher coalesces two SIGUSR1 raises into one read" {
 }
 
 test "a live poll queue wakes on the watcher's descriptor and settles after the read" {
-    if std.os.target_os() == 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     provide { std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Poll.Live } {
         let p: std.sys.Poller = std.sys.Poll.open()?;
         defer { let _ = try std.sys.Poll.close(mut p) }
@@ -254,11 +254,11 @@ test "a live poll queue wakes on the watcher's descriptor and settles after the 
 }
 
 test "a watcher puts the caller's default SIGUSR1 disposition back on close" {
-    if std.os.target_os() == 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     // Darwin replaces each watched signal's disposition with `SIG_IGN` and restores it on close;
     // Linux blocks the signal in the mask and never touches its disposition. Either way the
     // caller's `SIG_DFL` is what a watcher opened and closed leaves behind.
-    assert std.os.target_os() == 1u8 || std.os.linux()
+    assert std.os.target() is .MacOs | .FreeBsd || std.os.linux()
     let before: u64 = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.os.SIGUSR1, std.os.SIG_DFL) };
     defer { let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.os.SIGUSR1, before) }; }
     provide { std.sys.SystemProcess, std.sys.Signals.Live } {
@@ -271,10 +271,10 @@ test "a watcher puts the caller's default SIGUSR1 disposition back on close" {
 }
 
 test "a watcher leaves a SIGUSR1 the caller already ignored" {
-    if std.os.target_os() == 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     // Opened and closed over a caller that already ignores `SIGUSR1`, neither host puts
     // `SIG_DFL` back: Darwin restores the `SIG_IGN` it saved, Linux leaves the disposition alone.
-    assert std.os.target_os() == 1u8 || std.os.linux()
+    assert std.os.target() is .MacOs | .FreeBsd || std.os.linux()
     let before: u64 = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.os.SIGUSR1, std.os.SIG_IGN) };
     defer { let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.os.SIGUSR1, before) }; }
     provide { std.sys.SystemProcess, std.sys.Signals.Live } {
@@ -287,8 +287,8 @@ test "a watcher leaves a SIGUSR1 the caller already ignored" {
 }
 
 test "closing one of two overlapping live watchers keeps the second safe and restores on the last" {
-    if std.os.target_os() == 2u8 { return }
-    assert std.os.target_os() == 1u8 || std.os.linux()
+    if std.os.target() is .Windows | .Wasm { return }
+    assert std.os.target() is .MacOs | .FreeBsd || std.os.linux()
     let before: u64 = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.os.SIGUSR1, std.os.SIG_DFL) };
     defer { let _ = provide { std.sys.ProcSys } { std.sys.ProcSys.signal(std.os.SIGUSR1, before) }; }
     provide { std.sys.SystemProcess, std.sys.Signals.Live } {
@@ -353,7 +353,7 @@ priv fn set_of(sigs: Vec<std.sys.Signal>) -> std.sys.SigSet {
 
 /// Sets `sigs` to `handler` and answers the dispositions they had, in order, for [[restore_handlers]].
 priv fn swap_handlers(sigs: Vec<std.sys.Signal>, handler: u64) -> Vec<u64> needs { std.sys.ProcSys } {
-    if !(std.os.target() is .Linux | .MacOs) { return Vec.new() }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return Vec.new() }
     let had: Vec<u64> = Vec.new();
     for i in 0..sigs.len() {
         had.push(std.sys.ProcSys.signal(std.sys.Signal.number(sigs[i]), handler))
@@ -363,7 +363,7 @@ priv fn swap_handlers(sigs: Vec<std.sys.Signal>, handler: u64) -> Vec<u64> needs
 
 /// Puts back the dispositions [[swap_handlers]] answered.
 priv fn restore_handlers(sigs: Vec<std.sys.Signal>, had: Vec<u64>) needs { std.sys.ProcSys } {
-    if !(std.os.target() is .Linux | .MacOs) { return }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
     for i in 0..sigs.len() {
         let _ = std.sys.ProcSys.signal(std.sys.Signal.number(sigs[i]), had[i]);
     }
@@ -371,7 +371,7 @@ priv fn restore_handlers(sigs: Vec<std.sys.Signal>, had: Vec<u64>) needs { std.s
 
 /// Changes this thread's mask by `how` with `sigs` and answers the mask it had.
 priv fn mask_signals(how: i32, sigs: Vec<std.sys.Signal>) -> std.sys.SigSet needs { std.sys.ProcSys } {
-    if !(std.os.target() is .Linux | .MacOs) { return std.sys.SigSet { words: [0; 16] } }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return std.sys.SigSet { words: [0; 16] } }
     let set: std.sys.SigSet = set_of(sigs);
     let had: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
     let _ = std.sys.ProcSys.sigmask(how, mut set, mut had);
@@ -380,19 +380,19 @@ priv fn mask_signals(how: i32, sigs: Vec<std.sys.Signal>) -> std.sys.SigSet need
 
 /// Puts back the mask [[mask_signals]] answered.
 priv fn restore_mask(had: std.sys.SigSet) needs { std.sys.ProcSys } {
-    if !(std.os.target() is .Linux | .MacOs) { return }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
     let set: std.sys.SigSet = had;
     let was: std.sys.SigSet = std.sys.SigSet { words: [0; 16] };
     let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut set, mut was);
 }
 
 test "a real child spawned while a watcher holds SIGINT, SIGTERM and SIGHUP still dies of each" {
-    if std.os.target_os() == 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     // Darwin's watcher `SIG_IGN` survives `exec` and Linux's watcher mask survives `posix_spawn`,
     // so without `WatchedSpawn` each child would ignore or hold back the signal and exit 0. The
     // plain, process-group and batch spawns each build their own spawn attributes. The test starts
     // from `SIG_DFL` and unblocked whatever it was run under (`nohup`, a background job).
-    assert std.os.target_os() == 1u8 || std.os.linux()
+    assert std.os.target() is .MacOs | .FreeBsd || std.os.linux()
     let held: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup];
     let had: Vec<u64> = provide { std.sys.ProcSys } { swap_handlers(held, std.os.SIG_DFL) };
     defer { provide { std.sys.ProcSys } { restore_handlers(held, had) } }
@@ -425,9 +425,9 @@ test "a real child spawned while a watcher holds SIGINT, SIGTERM and SIGHUP stil
 }
 
 test "a real child keeps a SIGHUP its parent ignored before the watcher opened" {
-    if std.os.target_os() == 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     // `nohup`: the caller's own `SIG_IGN` is what the child inherits, watcher or not.
-    assert std.os.target_os() == 1u8 || std.os.linux()
+    assert std.os.target() is .MacOs | .FreeBsd || std.os.linux()
     let hup: Vec<std.sys.Signal> = [std.sys.Signal.Hup];
     let had: Vec<u64> = provide { std.sys.ProcSys } { swap_handlers(hup, std.os.SIG_IGN) };
     defer { provide { std.sys.ProcSys } { restore_handlers(hup, had) } }
@@ -444,10 +444,10 @@ test "a real child keeps a SIGHUP its parent ignored before the watcher opened" 
 }
 
 test "a real child keeps a SIGHUP its parent blocked before the watcher opened" {
-    if std.os.target_os() == 2u8 { return }
+    if std.os.target() is .Windows | .Wasm { return }
     // A mask the caller set itself is inherited as `posix_spawn` always does; only the bits a
     // watcher added are cleared. `SIG_DFL` first, so only the block can keep the child alive.
-    assert std.os.target_os() == 1u8 || std.os.linux()
+    assert std.os.target() is .MacOs | .FreeBsd || std.os.linux()
     let hup: Vec<std.sys.Signal> = [std.sys.Signal.Hup];
     let had: Vec<u64> = provide { std.sys.ProcSys } { swap_handlers(hup, std.os.SIG_DFL) };
     defer { provide { std.sys.ProcSys } { restore_handlers(hup, had) } }
@@ -670,11 +670,52 @@ priv fn linux_sigaction_and_mask_roundtrip_ok() -> bool
     sigact_ok && usr1_unblocked && usr2_kept_blocked
 }
 
+priv fn freebsd_sigaction_roundtrip_ok() -> bool
+    needs { std.sys.Signals } fails { std.sys.IoError }
+{
+    if !(std.os.target() is .FreeBsd) { return true }
+    // FreeBSD SA_RESTART == 0x0002; sa_mask word 0 holds signals 1..32 (SIGUSR2 is 31).
+    let custom_mask: u32 = (1u64 << (std.os.SIGUSR2 - 1).to_u64()).to_u32()
+    let custom_flags: i32 = 2
+    let custom = std.os.FreeBsdSigaction {
+        handler: std.os.SIG_IGN,
+        flags: custom_flags,
+        mask: [custom_mask, 0u32, 0u32, 0u32],
+    }
+    let prev = std.os.FreeBsdSigaction { handler: 0, flags: 0, mask: [0u32; 4] }
+    let after = std.os.FreeBsdSigaction { handler: 0, flags: 0, mask: [0u32; 4] }
+    let dfl = std.os.FreeBsdSigaction { handler: std.os.SIG_DFL, flags: 0, mask: [0u32; 4] }
+    provide { std.sys.ProcSys } {
+        let _ = try std.sys.ProcSys.freebsd_sigaction(std.os.SIGUSR1, .Some(custom), mut prev)
+    }
+    {
+        let w = std.sys.Signals.open([.Usr1])?
+        defer { std.sys.Signals.close(move w) ?? () }
+    }
+    provide { std.sys.ProcSys } {
+        let _ = try std.sys.ProcSys.freebsd_sigaction(std.os.SIGUSR1, .Some(dfl), mut after)
+    }
+    let roundtrip_ok = after.handler == std.os.SIG_IGN && after.mask[0] == custom_mask && after.flags == custom_flags
+    let mid_after = std.os.FreeBsdSigaction { handler: 0, flags: 0, mask: [0u32; 4] }
+    {
+        let w = std.sys.Signals.open([.Usr1])?
+        defer { std.sys.Signals.close(move w) ?? () }
+        provide { std.sys.ProcSys } {
+            let _ = try std.sys.ProcSys.freebsd_sigaction(std.os.SIGUSR1, .Some(custom), mut prev)
+        }
+    }
+    provide { std.sys.ProcSys } {
+        let _ = try std.sys.ProcSys.freebsd_sigaction(std.os.SIGUSR1, .Some(dfl), mut mid_after)
+    }
+    roundtrip_ok && mid_after.handler == std.os.SIG_IGN && mid_after.mask[0] == custom_mask && mid_after.flags == custom_flags
+}
+
 test "a watcher preserves full sigaction flags and mask across open and close" {
-    if std.os.target_os() == 2u8 { return }
-    assert std.os.target_os() == 1u8 || std.os.linux()
+    if std.os.target() is .Windows | .Wasm { return }
+    assert std.os.target() is .MacOs | .FreeBsd || std.os.linux()
     provide { std.sys.SystemProcess, std.sys.Signals.Live } {
         assert darwin_sigaction_roundtrip_ok()? && linux_sigaction_and_mask_roundtrip_ok()?
+            && freebsd_sigaction_roundtrip_ok()?
     }
 }
 
@@ -1927,6 +1968,10 @@ priv fn query_sigpipe_handler() -> u64 needs { std.sys.ProcSys } {
         let cur: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
         let _ = linux_sigaction_retry(std.sys.SIGPIPE, Option.None, mut cur)
         cur.handler
+    } else if std.os.target() is .FreeBsd {
+        let cur: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] }
+        let _ = provide { std.sys.ProcSys } { freebsd_sigaction_retry(std.sys.SIGPIPE, Option.None, mut cur) }
+        cur.handler
     } else {
         0u64
     }
@@ -1934,7 +1979,8 @@ priv fn query_sigpipe_handler() -> u64 needs { std.sys.ProcSys } {
 
 priv fn raw_sh(script: str) -> std.sys.RawCommand {
     let argv: Vec<std.bytes.Bytes> = Vec.new()
-    for w in ["/bin/sh", "-c", "--", script.clone()] {
+    let words: Vec<str> = if std.os.target() is .FreeBsd { ["/bin/sh", "-c", script.clone()] } else { ["/bin/sh", "-c", "--", script.clone()] }
+    for w in words {
         let b: std.bytes.Bytes = std.bytes.Bytes.new()
         b.push_str(w)
         argv.push(b)
@@ -1942,8 +1988,14 @@ priv fn raw_sh(script: str) -> std.sys.RawCommand {
     std.sys.RawCommand.new(move argv)
 }
 
+priv fn sigpipe_set_handler_test(h: u64) -> bool {
+    provide { std.sys.ProcSys } {
+        std.sys.ProcSys.signal(std.sys.SIGPIPE, h) != std.u64.MAX
+    }
+}
+
 test "SigpipeGuard nests, restores on final drop, preserves inherited SIG_IGN, and reset_sigpipe restores child default" {
-    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 {
+    if std.os.target() is .Windows | .Wasm {
         provide { std.sys.SystemProcess } {
             let g: std.sys.SigpipeGuard = std.sys.ignore_sigpipe_scoped()?
             defer std.sys.SigpipeGuard.restore(move g)
@@ -1951,188 +2003,76 @@ test "SigpipeGuard nests, restores on final drop, preserves inherited SIG_IGN, a
         }
         return
     }
-    // Save and restore the process's original full SIGPIPE disposition around this test.
-    if std.os.linux() {
-        let orig: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
-        let _ = linux_sigaction_retry(std.sys.SIGPIPE, .None, mut orig)
-        defer {
-            let dummy: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
-            let _ = linux_sigaction_retry(std.sys.SIGPIPE, .Some(orig), mut dummy)
+    let orig_h: u64 = provide { std.sys.ProcSys } { query_sigpipe_handler() }
+    defer { let _ = sigpipe_set_handler_test(orig_h) }
+    assert sigpipe_set_handler_test(std.os.SIG_DFL)
+    provide { std.sys.SystemProcess, std.sys.ProcSys } {
+        // LIFO nested restore + reset_sigpipe check
+        {
+            let g1: std.sys.SigpipeGuard = std.sys.ignore_sigpipe_scoped()?
+            defer std.sys.SigpipeGuard.restore(move g1)
+            assert std.sys.SigpipeGuard.owned(g1)
+            assert query_sigpipe_handler() == std.os.SIG_IGN
+            {
+                let g2: std.sys.SigpipeGuard = std.sys.ignore_sigpipe_scoped()?
+                defer std.sys.SigpipeGuard.restore(move g2)
+                assert std.sys.SigpipeGuard.owned(g2)
+            }
+            assert query_sigpipe_handler() == std.os.SIG_IGN
+            let opts_reset: std.sys.SpawnOptions = std.sys.SpawnOptions {
+                stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null,
+                own_group: false, reset_sigpipe: true,
+            }
+            let opts_keep: std.sys.SpawnOptions = std.sys.SpawnOptions {
+                stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null,
+                own_group: false, reset_sigpipe: false,
+            }
+            assert std.sys.run_raw_inherit(raw_sh("kill -PIPE $$$$"), opts_reset)? == std.sys.Exit.Signal { number: 13u8 }
+            assert std.sys.run_raw_inherit(raw_sh("kill -PIPE $$$$; exit 0"), opts_keep)? == std.sys.Exit.Signal { number: 13u8 }
         }
-        let dfl: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: std.os.SIG_DFL, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
-        let dummy0: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
-        assert linux_sigaction_retry(std.sys.SIGPIPE, .Some(dfl), mut dummy0) == 0
+        assert query_sigpipe_handler() == std.os.SIG_DFL
 
-        provide { std.sys.SystemProcess } {
-            // LIFO nested restore + reset_sigpipe check
-            let _: () = {
-                let g1: std.sys.SigpipeGuard = std.sys.ignore_sigpipe_scoped()?
-                defer std.sys.SigpipeGuard.restore(move g1)
-                assert std.sys.SigpipeGuard.owned(g1)
-                assert provide { std.sys.ProcSys } { query_sigpipe_handler() } == std.os.SIG_IGN
-                let _: () = {
-                    let g2: std.sys.SigpipeGuard = std.sys.ignore_sigpipe_scoped()?
-                    defer std.sys.SigpipeGuard.restore(move g2)
-                    assert std.sys.SigpipeGuard.owned(g2)
-                }
-                assert provide { std.sys.ProcSys } { query_sigpipe_handler() } == std.os.SIG_IGN
-
-                // While an owning guard is live, WatchedSpawn resets SIGPIPE to default so neither
-                // reset_sigpipe: true nor false leaks our temporary SIG_IGN into children.
-                let opts_reset: std.sys.SpawnOptions = std.sys.SpawnOptions {
-                    stdin: std.sys.StdinMode.Null,
-                    stdout: std.sys.Stream.Null,
-                    stderr: std.sys.Stream.Null,
-                    own_group: false,
-                    reset_sigpipe: true,
-                }
-                let opts_keep: std.sys.SpawnOptions = std.sys.SpawnOptions {
-                    stdin: std.sys.StdinMode.Null,
-                    stdout: std.sys.Stream.Null,
-                    stderr: std.sys.Stream.Null,
-                    own_group: false,
-                    reset_sigpipe: false,
-                }
-                let ex_reset: std.sys.Exit = std.sys.run_raw_inherit(raw_sh("kill -PIPE $$$$"), opts_reset)?
-                assert ex_reset == std.sys.Exit.Signal { number: 13u8 }
-                let ex_keep: std.sys.Exit = std.sys.run_raw_inherit(raw_sh("kill -PIPE $$$$; exit 0"), opts_keep)?
-                assert ex_keep == std.sys.Exit.Signal { number: 13u8 }
-            }
-            assert provide { std.sys.ProcSys } { query_sigpipe_handler() } == std.os.SIG_DFL
-
-            // Out-of-order (FIFO) restore also keeps SIG_IGN until the last guard drops.
-            let a: std.sys.SigpipeGuard = std.sys.ignore_sigpipe_scoped()?
-            let b: std.sys.SigpipeGuard = try {
-                std.sys.ignore_sigpipe_scoped()?
-            } catch {
-                error => { std.sys.SigpipeGuard.restore(move a); fail error },
-            }
-            assert std.sys.SigpipeGuard.owned(a) && std.sys.SigpipeGuard.owned(b)
-            std.sys.SigpipeGuard.restore(move a)
-            assert provide { std.sys.ProcSys } { query_sigpipe_handler() } == std.os.SIG_IGN
-            std.sys.SigpipeGuard.restore(move b)
-            assert provide { std.sys.ProcSys } { query_sigpipe_handler() } == std.os.SIG_DFL
-
-            // Pre-installed SIG_IGN (inherited trap '' PIPE): owned == false and stays SIG_IGN after restore.
-            let ign: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: std.os.SIG_IGN, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
-            let dummy1: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
-            assert linux_sigaction_retry(std.sys.SIGPIPE, .Some(ign), mut dummy1) == 0
-            let _: () = {
-                let h1: std.sys.SigpipeGuard = std.sys.ignore_sigpipe_scoped()?
-                defer std.sys.SigpipeGuard.restore(move h1)
-                let h2: std.sys.SigpipeGuard = std.sys.ignore_sigpipe_scoped()?
-                defer std.sys.SigpipeGuard.restore(move h2)
-                assert !std.sys.SigpipeGuard.owned(h1) && !std.sys.SigpipeGuard.owned(h2)
-                let opts_reset: std.sys.SpawnOptions = std.sys.SpawnOptions {
-                    stdin: std.sys.StdinMode.Null,
-                    stdout: std.sys.Stream.Null,
-                    stderr: std.sys.Stream.Null,
-                    own_group: false,
-                    reset_sigpipe: true,
-                }
-                let opts_keep: std.sys.SpawnOptions = std.sys.SpawnOptions {
-                    stdin: std.sys.StdinMode.Null,
-                    stdout: std.sys.Stream.Null,
-                    stderr: std.sys.Stream.Null,
-                    own_group: false,
-                    reset_sigpipe: false,
-                }
-                assert std.sys.run_raw_inherit(raw_sh("kill -PIPE $$$$"), opts_reset)? == std.sys.Exit.Signal { number: 13u8 }
-                assert std.sys.run_raw_inherit(raw_sh("kill -PIPE $$$$; exit 0"), opts_keep)? == std.sys.Exit.Code { code: 0u8 }
-            }
-            assert provide { std.sys.ProcSys } { query_sigpipe_handler() } == std.os.SIG_IGN
+        // Out-of-order restore also keeps SIG_IGN until the last guard drops.
+        let a: std.sys.SigpipeGuard = std.sys.ignore_sigpipe_scoped()?
+        let b: std.sys.SigpipeGuard = try {
+            std.sys.ignore_sigpipe_scoped()?
+        } catch {
+            error => { std.sys.SigpipeGuard.restore(move a); fail error },
         }
-    } else if std.os.target_os() == 1u8 {
-        let orig: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
-        let _ = provide { std.sys.ProcSys } { darwin_sigaction_retry(std.sys.SIGPIPE, Option.None, mut orig) }
-        defer {
-            let dummy: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
-            let _ = provide { std.sys.ProcSys } { darwin_sigaction_retry(std.sys.SIGPIPE, Option.Some(orig), mut dummy) }
-        }
-        let dfl: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: std.os.SIG_DFL, mask: 0u32, flags: 0i32 }
-        let dummy0: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
-        assert provide { std.sys.ProcSys } { darwin_sigaction_retry(std.sys.SIGPIPE, Option.Some(dfl), mut dummy0) } == 0
-        provide { std.sys.SystemProcess } {
-            let _: () = {
-                let g1: std.sys.SigpipeGuard = std.sys.ignore_sigpipe_scoped()?
-                defer std.sys.SigpipeGuard.restore(move g1)
-                let _: () = {
-                    let g2: std.sys.SigpipeGuard = std.sys.ignore_sigpipe_scoped()?
-                    defer std.sys.SigpipeGuard.restore(move g2)
-                    assert std.sys.SigpipeGuard.owned(g1) && std.sys.SigpipeGuard.owned(g2)
-                    assert provide { std.sys.ProcSys } { query_sigpipe_handler() } == std.os.SIG_IGN
-                    let opts_keep: std.sys.SpawnOptions = std.sys.SpawnOptions {
-                        stdin: std.sys.StdinMode.Null,
-                        stdout: std.sys.Stream.Null,
-                        stderr: std.sys.Stream.Null,
-                        own_group: false,
-                        reset_sigpipe: false,
-                    }
-                    assert std.sys.run_raw_inherit(raw_sh("kill -PIPE $$$$; exit 0"), opts_keep)? == std.sys.Exit.Signal { number: 13u8 }
-                }
-                assert provide { std.sys.ProcSys } { query_sigpipe_handler() } == std.os.SIG_IGN
+        assert std.sys.SigpipeGuard.owned(a) && std.sys.SigpipeGuard.owned(b)
+        std.sys.SigpipeGuard.restore(move a)
+        assert query_sigpipe_handler() == std.os.SIG_IGN
+        std.sys.SigpipeGuard.restore(move b)
+        assert query_sigpipe_handler() == std.os.SIG_DFL
+
+        // Pre-installed SIG_IGN: owned == false and stays SIG_IGN after restore.
+        assert sigpipe_set_handler_test(std.os.SIG_IGN)
+        {
+            let h1: std.sys.SigpipeGuard = std.sys.ignore_sigpipe_scoped()?
+            defer std.sys.SigpipeGuard.restore(move h1)
+            let h2: std.sys.SigpipeGuard = std.sys.ignore_sigpipe_scoped()?
+            defer std.sys.SigpipeGuard.restore(move h2)
+            assert !std.sys.SigpipeGuard.owned(h1) && !std.sys.SigpipeGuard.owned(h2)
+            let opts_reset: std.sys.SpawnOptions = std.sys.SpawnOptions {
+                stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null,
+                own_group: false, reset_sigpipe: true,
             }
-            assert provide { std.sys.ProcSys } { query_sigpipe_handler() } == std.os.SIG_DFL
-            let ign: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: std.os.SIG_IGN, mask: 0u32, flags: 0i32 }
-            let dummy1: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
-            assert provide { std.sys.ProcSys } { darwin_sigaction_retry(std.sys.SIGPIPE, Option.Some(ign), mut dummy1) } == 0
-            let _: () = {
-                let h: std.sys.SigpipeGuard = std.sys.ignore_sigpipe_scoped()?
-                defer std.sys.SigpipeGuard.restore(move h)
-                assert !std.sys.SigpipeGuard.owned(h)
-                let opts_reset: std.sys.SpawnOptions = std.sys.SpawnOptions {
-                    stdin: std.sys.StdinMode.Null,
-                    stdout: std.sys.Stream.Null,
-                    stderr: std.sys.Stream.Null,
-                    own_group: false,
-                    reset_sigpipe: true,
-                }
-                let opts_keep: std.sys.SpawnOptions = std.sys.SpawnOptions {
-                    stdin: std.sys.StdinMode.Null,
-                    stdout: std.sys.Stream.Null,
-                    stderr: std.sys.Stream.Null,
-                    own_group: false,
-                    reset_sigpipe: false,
-                }
-                assert std.sys.run_raw_inherit(raw_sh("kill -PIPE $$$$"), opts_reset)? == std.sys.Exit.Signal { number: 13u8 }
-                assert std.sys.run_raw_inherit(raw_sh("kill -PIPE $$$$; exit 0"), opts_keep)? == std.sys.Exit.Code { code: 0u8 }
+            let opts_keep: std.sys.SpawnOptions = std.sys.SpawnOptions {
+                stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null,
+                own_group: false, reset_sigpipe: false,
             }
-            assert provide { std.sys.ProcSys } { query_sigpipe_handler() } == std.os.SIG_IGN
+            assert std.sys.run_raw_inherit(raw_sh("kill -PIPE $$$$"), opts_reset)? == std.sys.Exit.Signal { number: 13u8 }
+            assert std.sys.run_raw_inherit(raw_sh("kill -PIPE $$$$; exit 0"), opts_keep)? == std.sys.Exit.Code { code: 0u8 }
         }
-    } else {
-        assert false
+        assert query_sigpipe_handler() == std.os.SIG_IGN
     }
 }
 
 test "SigpipeGuard is a no-op under Process.Test and yields to permanent ignore_sigpipe" {
-    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
-    let orig_linux: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
-    let orig_darwin: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
-    if std.os.linux() {
-        let _ = linux_sigaction_retry(std.sys.SIGPIPE, .None, mut orig_linux)
-    } else if std.os.target_os() == 1u8 {
-        let _ = provide { std.sys.ProcSys } { darwin_sigaction_retry(std.sys.SIGPIPE, Option.None, mut orig_darwin) }
-    } else {
-        return
-    }
-    defer {
-        if std.os.linux() {
-            let dummy: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
-            let _ = linux_sigaction_retry(std.sys.SIGPIPE, .Some(orig_linux), mut dummy)
-        } else if std.os.target_os() == 1u8 {
-            let dummy: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
-            let _ = provide { std.sys.ProcSys } { darwin_sigaction_retry(std.sys.SIGPIPE, Option.Some(orig_darwin), mut dummy) }
-        }
-    }
-    if std.os.linux() {
-        let dfl: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: std.os.SIG_DFL, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
-        let dummy: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
-        assert linux_sigaction_retry(std.sys.SIGPIPE, .Some(dfl), mut dummy) == 0
-    } else {
-        let dfl: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: std.os.SIG_DFL, mask: 0u32, flags: 0i32 }
-        let dummy: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
-        assert provide { std.sys.ProcSys } { darwin_sigaction_retry(std.sys.SIGPIPE, Option.Some(dfl), mut dummy) } == 0
-    }
+    if std.os.target() is .Windows | .Wasm { return }
+    let orig_h: u64 = provide { std.sys.ProcSys } { query_sigpipe_handler() }
+    defer { let _ = sigpipe_set_handler_test(orig_h) }
+    assert sigpipe_set_handler_test(std.os.SIG_DFL)
 
     // Acquire under Process.Test, verify host SIGPIPE untouched, restore under SystemProcess.
     let fake_g: std.sys.SigpipeGuard = provide { std.sys.Process.Test } { std.sys.ignore_sigpipe_scoped()? }
@@ -2165,7 +2105,7 @@ test "SigpipeGuard is a no-op under Process.Test and yields to permanent ignore_
     }
 }
 
-@target(os = "linux", os = "macos")
+@target(os = "linux", os = "macos", os = "freebsd")
 priv extern service SigpipeForkChild {
     fn fork() -> i32 = "fork";
     fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid";

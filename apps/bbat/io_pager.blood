@@ -87,13 +87,9 @@ priv const PAGER_WAIT_SLICE_MS: i32 = 50i32
 /// Repeat interval (ms) for `pthread_kill(main, SIGCHLD)` after the pager exits until the caller
 /// exits its blocking `open`/`read`, closing any pre-syscall lost-wakeup window.
 priv const PAGER_POKE_MS: i32 = 10i32
-/// `SA_NOCLDWAIT`: `0x0020` on Darwin (`<sys/signal.h>`), `2` on Linux (`<asm-generic/signal-defs.h>`).
+/// `SA_NOCLDWAIT`: `0x0020` on Darwin and FreeBSD (`<sys/signal.h>`), `2` on Linux (`<asm-generic/signal-defs.h>`).
 priv const DARWIN_SA_NOCLDWAIT: i32 = 0x20i32
 priv const LINUX_SA_NOCLDWAIT: i32 = 2i32
-/// `F_DUPFD_CLOEXEC`: `1030` on Linux, `67` on Darwin (matches `std/sys/process/spawn.blood`).
-priv fn posix_f_dupfd_cloexec() -> i32 {
-    if std.os.linux() { 1030i32 } else { 67i32 }
-}
 
 /// Result of checking the active pager watcher before or after an interrupted syscall.
 @derive(Copy, std.Eq)
@@ -138,7 +134,7 @@ priv fn wake_pipe_stopped(wake_rd: i32) -> i32 needs { std.os.Libc } {
 
 /// Async-signal-safe no-op `SIGCHLD` handler (installed without `SA_RESTART`) so blocking `open`
 /// and `read` calls under `PollPager` wake with `EINTR` when the pager exits.
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 @c_fn("bbat_on_sigchld", signal_safe: true)
 pub fn bbat_on_sigchld(_sig: i32) {
 }
@@ -149,7 +145,7 @@ pub fn bbat_on_sigchld(_sig: i32) {
 /// pointer or `std.Unsafe` crosses into the thread. Retries transient `poll` errors (`EAGAIN` /
 /// `ENOMEM`). On pager exit or fatal `poll`/`waitid` error (after marking `err_wr`), repeatedly
 /// sends `pthread_kill(main_tid, SIGCHLD)` until the caller stops and joins the thread.
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 @c_fn("bbat_pager_watch")
 pub fn bbat_pager_watch(arg: u64) -> u64 {
     provide { std.os.Libc, std.sys.ProcSys, std.sys.SleepSys, PagerSigSym } {
@@ -235,7 +231,7 @@ pub fn bbat_pager_watch(arg: u64) -> u64 {
     }
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv shareable extern service PagerSigSym {
     @c_symbol("bbat_on_sigchld")
     fn on_sigchld() -> std.ffi.CFn<fn(i32)>;
@@ -248,12 +244,12 @@ priv shareable extern service PagerSigSym {
     fn sigmask(how: i32, set: std.sys.SigSet, mut old: std.sys.SigSet) -> i32 = "pthread_sigmask";
 }
 
-
 @derive(Copy)
 priv enum SigchldGuard {
     None,
     Darwin { saved: std.os.DarwinSigaction, was_blocked: bool },
     Linux { saved: std.os.LinuxSigaction, was_blocked: bool },
+    FreeBsd { saved: std.os.FreeBsdSigaction, was_blocked: bool },
 }
 
 priv fn darwin_sigaction_retry(sig: i32, act: Option<std.os.DarwinSigaction>, mut old: std.os.DarwinSigaction) -> bool needs { std.sys.ProcSys } {
@@ -264,6 +260,11 @@ priv fn darwin_sigaction_retry(sig: i32, act: Option<std.os.DarwinSigaction>, mu
 priv fn linux_sigaction_retry(sig: i32, act: Option<std.os.LinuxSigaction>, mut old: std.os.LinuxSigaction) -> bool needs { std.sys.ProcSys } {
     if !std.os.linux() { return false }
     retry_eintr<i32>({ => try std.sys.ProcSys.linux_sigaction(sig, act, mut old) }).is_ok()
+}
+
+priv fn freebsd_sigaction_retry(sig: i32, act: Option<std.os.FreeBsdSigaction>, mut old: std.os.FreeBsdSigaction) -> bool needs { std.sys.ProcSys } {
+    if !(std.os.target() is .FreeBsd) { return false }
+    retry_eintr<i32>({ => try std.sys.ProcSys.freebsd_sigaction(sig, act, mut old) }).is_ok()
 }
 
 priv fn sigchld_unblock() -> Option<bool> needs { PagerSigSym } {
@@ -284,7 +285,7 @@ priv fn sigchld_reblock(was_blocked: bool) needs { PagerSigSym } {
     let _ = PagerSigSym.sigmask(std.sys.SIG_BLOCK, set, mut ignored)
 }
 
-/// On Linux and macOS, when `SIGCHLD` is inherited as `SIG_IGN` or `SA_NOCLDWAIT`, temporarily
+/// On Linux, macOS and FreeBSD, when `SIGCHLD` is inherited as `SIG_IGN` or `SA_NOCLDWAIT`, temporarily
 /// installs `SIG_DFL` (flags `0`) so the kernel retains the pager's exit status for `waitpid`
 /// instead of auto-reaping it into `ECHILD`. Returns `None` if querying or updating `sigaction`
 /// fails (distinct from `Some(SigchldGuard.None)` when the current disposition is already usable).
@@ -307,6 +308,16 @@ priv fn sigchld_reset_if_ignored() -> Option<SigchldGuard> needs { std.sys.ProcS
         let saved: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
         if linux_sigaction_retry(std.os.SIGCHLD, .Some(dfl), mut saved) {
             return .Some(SigchldGuard.Linux { saved, was_blocked: false })
+        }
+        return .None
+    } else if std.os.target() is .FreeBsd {
+        let cur: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] }
+        if !freebsd_sigaction_retry(std.os.SIGCHLD, .None, mut cur) { return .None }
+        if cur.handler != std.os.SIG_IGN && (cur.flags & DARWIN_SA_NOCLDWAIT) == 0i32 { return .Some(SigchldGuard.None) }
+        let dfl: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: std.os.SIG_DFL, flags: 0i32, mask: [0u32; 4] }
+        let saved: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] }
+        if freebsd_sigaction_retry(std.os.SIGCHLD, .Some(dfl), mut saved) {
+            return .Some(SigchldGuard.FreeBsd { saved, was_blocked: false })
         }
         return .None
     }
@@ -336,6 +347,17 @@ priv fn sigchld_install() -> SigchldGuard needs { std.sys.ProcSys, PagerSigSym }
             return SigchldGuard.None
         }
         return SigchldGuard.Linux { saved, was_blocked }
+    } else if std.os.target() is .FreeBsd {
+        let addr: u64 = std.ffi.CFn.raw(PagerSigSym.on_sigchld())
+        let act: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: addr, flags: 0i32, mask: [0u32; 4] }
+        let saved: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] }
+        if !freebsd_sigaction_retry(std.os.SIGCHLD, .Some(act), mut saved) { return SigchldGuard.None }
+        let .Some(was_blocked) = sigchld_unblock() else {
+            let ignored: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] }
+            let _ = freebsd_sigaction_retry(std.os.SIGCHLD, .Some(saved), mut ignored)
+            return SigchldGuard.None
+        }
+        return SigchldGuard.FreeBsd { saved, was_blocked }
     }
     SigchldGuard.None
 }
@@ -351,6 +373,11 @@ priv fn sigchld_restore(guard: SigchldGuard) needs { std.sys.ProcSys, PagerSigSy
             sigchld_reblock(was_blocked)
             let ignored: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
             let _ = linux_sigaction_retry(std.os.SIGCHLD, .Some(saved), mut ignored)
+        },
+        .FreeBsd { saved, was_blocked } => if std.os.target() is .FreeBsd {
+            sigchld_reblock(was_blocked)
+            let ignored: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] }
+            let _ = freebsd_sigaction_retry(std.os.SIGCHLD, .Some(saved), mut ignored)
         },
         .None => (),
     }
@@ -374,7 +401,7 @@ priv fn close_raw_fd(raw: i32) needs { std.os.Libc } {
 priv fn lift_fd_above_stdio(raw: i32) -> Option<i32> needs { std.os.Libc } {
     if raw >= 3i32 { return .Some(raw) }
     if raw < 0i32 || (std.os.target() is .Windows | .Wasm) { return .None }
-    let cmd: i32 = posix_f_dupfd_cloexec()
+    let cmd: i32 = std.os.F_DUPFD_CLOEXEC
     let lifted = retry_eintr<i32>({ => try std.os.Libc.fcntl(raw, cmd, 3) }).ok()
     close_raw_fd(raw)
     lifted
@@ -549,7 +576,6 @@ priv fn sink_pid_status(pid: i32) -> WatchCheck needs { std.sys.ProcSys } {
 priv fn sink_pid_exited(pid: i32) -> bool needs { std.sys.ProcSys } {
     sink_pid_status(pid) is WatchCheck.PagerExited
 }
-
 
 /// Whether `sink`'s pager child has already exited (non-reaping probe).
 priv fn sink_pager_exited(sink: OutSink) -> bool needs { std.sys.ProcSys } {

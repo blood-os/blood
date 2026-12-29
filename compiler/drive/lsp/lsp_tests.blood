@@ -84,7 +84,7 @@ priv fn lt_hover_has(mut be: LspBackend, uri: str, src: str, off: u64, want: str
 }
 
 test "lsp_backend: scratch isolation, diagnostics, Phase.Access, hover/def/symbols, inline attr, and last-good recovery" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp")?
         defer { std.os.remove_all(dir) ?? () }
@@ -225,7 +225,7 @@ test "lsp_backend: scratch isolation, diagnostics, Phase.Access, hover/def/symbo
 }
 
 test "lsp_backend: existing store tree stays untouched, reuses Session, recovers on external HEAD advance, and isolates branches" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-ro")?
         defer { std.os.remove_all(dir) ?? () }
@@ -295,7 +295,7 @@ test "lsp_backend: existing store tree stays untouched, reuses Session, recovers
 }
 
 test "lsp_backend: symlinked root preserves client URI and UTF-16/UTF-8 non-ASCII diagnostic columns" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-sym")?
         defer { std.os.remove_all(dir) ?? () }
@@ -453,7 +453,7 @@ priv layer LtProofCountFs: std.sys.Fs needs { std.sys.Fs, LtProofGate } {
     ..
 }
 test "lsp_backend: mounted std-store hover and dot-call hover (frozen), local std/, and fail-closed bad std-store" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         blood.dev_x64.enable_test_host_override()
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-std")?
@@ -708,7 +708,7 @@ test "lsp_backend: lsp_build_diag_reply sorts diagnostics deterministically for 
 }
 
 test "lsp_backend: hover escapes triple backticks in signature, trims with --- separator, and returns None when blank" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let uri = "file:///repo/consts.blood"
         let text = "namespace demo;\nconst S: str = \"```\"\n"
@@ -757,7 +757,7 @@ test "lsp_backend: hover escapes triple backticks in signature, trims with --- s
 }
 
 test "lsp_backend: derive stubs are excluded from physical spans, hover, and symbols" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-derive")?
         defer { std.os.remove_all(dir) ?? () }
@@ -868,7 +868,7 @@ priv fn lt_doc_syms(
 }
 
 test "lsp_backend: documentSymbol maps last-good snapshot ranges across broken live edits" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "blood-lsp-dsym")?
         defer { std.os.remove_all(dir) ?? () }
@@ -973,7 +973,7 @@ test "lsp_is_derive_stub gates loaded unexpanded derive impl stubs only" {
 }
 
 test "lsp_backend: warm store with mounted std-store uses checkout_edit without loading std rows" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         blood.dev_x64.enable_test_host_override()
         let saved_env = bp_save_env(["BLOOD_STD_SNAPSHOT", "BLOOD_VERIFY"])
@@ -1246,7 +1246,7 @@ test "lsp_backend: warm store with mounted std-store uses checkout_edit without 
 }
 
 test "lsp_backend: staged warm store preserves diagnostics on textless synthetic derive companion" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         blood.dev_x64.enable_test_host_override()
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-staged-derive")?
@@ -1322,7 +1322,7 @@ pub struct Row { a: u64 = 1u64 }
 }
 
 test "lsp_backend: full-stage fallback after staged-only head still attaches std proofs" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         blood.dev_x64.enable_test_host_override()
         let saved_env = bp_save_env(["BLOOD_STD_SNAPSHOT", "BLOOD_VERIFY"])
@@ -1456,7 +1456,7 @@ test "lsp_backend: full-stage fallback after staged-only head still attaches std
 }
 
 test "lsp_backend: targeted std dot hydration skips unrelated std rows and preserves parity" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         blood.dev_x64.enable_test_host_override()
         let saved_env = bp_save_env(["BLOOD_STD_SNAPSHOT", "BLOOD_VERIFY"])
@@ -1944,7 +1944,7 @@ test "lsp dot owner-key decode and collector fail closed on unknown tags" {
 }
 
 test "lsp_backend: unsaved new file publishes type diagnostics on didOpen/didChange, resolves cross-file refs, and evicts on didClose" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-unsaved-new")?
         defer { std.os.remove_all(dir) ?? () }
@@ -2036,7 +2036,7 @@ test "lsp_backend: unsaved new file publishes type diagnostics on didOpen/didCha
 }
 
 test "lsp_backend: unsaved new file on warm store with mounted std-store checks against std and keeps store untouched" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         blood.dev_x64.enable_test_host_override()
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-warm-new")?
@@ -2104,7 +2104,7 @@ test "lsp_backend: unsaved new file on warm store with mounted std-store checks 
 }
 
 test "lsp_backend: outside-workspace, untitled, symlink-escape, and non-member unsaved URIs stay isolated" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-confine")?
         defer { std.os.remove_all(dir) ?? () }
@@ -2171,7 +2171,7 @@ test "lsp_backend: outside-workspace, untitled, symlink-escape, and non-member u
 }
 
 test "lsp_backend: overlays never replace cached external dependencies under .blood/pkgs" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-ext-dep")?
         defer { std.os.remove_all(dir) ?? () }
@@ -2245,7 +2245,7 @@ test "lsp_backend: overlays never replace cached external dependencies under .bl
 }
 
 test "lsp_backend: closing last unsaved workspace buffer while untitled and outside docs stay open clears workspace index" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-close-untitled")?
         defer { std.os.remove_all(dir) ?? () }
@@ -2299,7 +2299,7 @@ test "lsp_backend: closing last unsaved workspace buffer while untitled and outs
 }
 
 test "lsp_backend: normalized URI aliases, dangling final symlink rejection, and first-save transition" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-alias-save")?
         defer { std.os.remove_all(dir) ?? () }
@@ -2462,7 +2462,7 @@ priv fn lt_assert_loc_at(
 }
 
 test "lsp_backend: go-to-definition resolves explicit signature types, generics, fields, impls, needs/fails, and sibling files (#1331)" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-sig-types")?
         defer { std.os.remove_all(dir) ?? () }
@@ -2612,7 +2612,7 @@ test "lsp_backend: go-to-definition resolves explicit signature types, generics,
 }
 
 test "lsp_backend: go-to-definition resolves qualified dependency package types (#1331)" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-dep-types")?
         defer { std.os.remove_all(dir) ?? () }
@@ -2705,7 +2705,7 @@ test "lsp_backend: go-to-definition resolves qualified dependency package types 
 }
 
 test "lsp_backend: go-to-definition resolves parameters, local bindings, patterns, closures, and lexical shadowing (#1332)" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-locals")?
         defer { std.os.remove_all(dir) ?? () }
@@ -2890,7 +2890,7 @@ test "lsp_backend: go-to-definition resolves parameters, local bindings, pattern
 }
 
 test "lsp_backend: go-to-definition for signature types and locals across unsaved didChange overlays (#1331 #1332)" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-unsaved-nav")?
         defer { std.os.remove_all(dir) ?? () }
@@ -2985,7 +2985,7 @@ test "lsp_backend: go-to-definition for signature types and locals across unsave
 }
 
 test "lsp_backend: qualified lookup ignores sibling priv items and resolves public dependency types (#1331)" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-priv-qual")?
         defer { std.os.remove_all(dir) ?? () }
@@ -3125,7 +3125,7 @@ test "lsp_type_resolver skips builtin primitives for written types but keeps Sel
 }
 
 test "lsp_backend: go-to-definition resolves locals past 300 sequential let statements (#1332)" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-300-lets")?
         defer { std.os.remove_all(dir) ?? () }
@@ -3198,7 +3198,7 @@ priv fn lt_assert_pat_nav(
 }
 
 test "lsp nav: Self.Variant patterns resolve to enclosing enum in impl" {
-    if std.os.target_os() > 1 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "lsp-nav-self")?
         defer { std.os.remove_all(dir) ?? () }
@@ -3486,7 +3486,7 @@ test "lsp nav: Self.Variant patterns resolve to enclosing enum in impl" {
 }
 
 test "lsp nav: let-pattern without else treats bare unit struct as type test" {
-    if std.os.target_os() > 1 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "lsp-nav-letpat")?
         defer { std.os.remove_all(dir) ?? () }
@@ -3562,7 +3562,7 @@ test "lsp nav: statement-free block in if and or conditions binds is-pattern loc
 }
 
 test "lsp nav: layer op sees later layer let state binding" {
-    if std.os.target_os() > 1 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "lsp-nav-layer")?
         defer { std.os.remove_all(dir) ?? () }
@@ -3596,7 +3596,7 @@ test "lsp nav: layer op sees later layer let state binding" {
 }
 
 test "lsp nav: explicit provide service wiring resolves definition and hover" {
-    if std.os.target_os() > 1 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "lsp-nav-provide")?
         defer { std.os.remove_all(dir) ?? () }
@@ -3653,7 +3653,7 @@ test "lsp nav: explicit provide service wiring resolves definition and hover" {
     }
 }
 test "lsp nav: impl and derived-impl headers resolve Self and guard blanket type params" {
-    if std.os.target_os() > 1 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "lsp-nav-impl")?
         defer { std.os.remove_all(dir) ?? () }
@@ -3985,7 +3985,7 @@ priv fn lt_open_implicit_fixture(
 }
 
 test "lsp_backend: implicit enum variants: expressions (#2763)" {
-    if std.os.target_os() > 1 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let lib_src = std.text.join([
             "namespace repro",
@@ -4202,7 +4202,7 @@ test "lsp_backend: implicit enum variants: expressions (#2763)" {
 }
 
 test "lsp_backend: implicit enum variants: patterns (#2763)" {
-    if std.os.target_os() > 1 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let lib_src = std.text.join([
             "namespace repro",
@@ -4338,7 +4338,7 @@ test "lsp_backend: implicit enum variants: patterns (#2763)" {
 }
 
 test "lsp_backend: implicit enum variants: dot calls and diagnostics (#2763)" {
-    if std.os.target_os() > 1 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let lib_src = std.text.join([
             "namespace repro",
@@ -4867,7 +4867,7 @@ test "lsp_backend: r# raw identifier spans in documentSymbol, definition, and wo
 }
 
 test "lsp_backend: cross-file go-to-definition maps open target span forward on syntax error" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "lsp-xfile-stale-def")?
         defer { std.os.remove_all(dir) ?? () }
@@ -5077,7 +5077,7 @@ pub fn other() {}
         == blood.lsp.ByteSpan.new(8 + 200, 8 + 401)
     assert lsp_find_selection_span(rep_hdr, 0, rep_miss, .Ident, rep_full) == rep_full
 
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "lsp-multiline-decl")?
         defer { std.os.remove_all(dir) ?? () }

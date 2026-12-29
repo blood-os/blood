@@ -151,7 +151,7 @@ priv fn sha256_plan(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -> 
             if isa is .NeonCrypto && crypto.sha256 { ("@__blood_sha256_arm", .Arm) } else { ("@__blood_sha256_scalar", .Scalar) }
         }
         // `X86_64None` gets all-false flags from `target_crypto_state`, keeping it on scalar.
-        .X86_64Linux | .X86_64MacOs | .X86_64Windows | .X86_64None => {
+        LlvmTarget.X86_64FreeBsd | .X86_64Linux | .X86_64MacOs | .X86_64Windows | .X86_64None => {
             let avx2 = (isa is .X86Avx2 || isa is .X86Avx512Bw) && crypto.avx2
             if !crypto.sha256 {
                 if avx2 { ("@__blood_sha256_avx2", .X86Avx2) } else { ("@__blood_sha256_scalar", .Scalar) }
@@ -170,6 +170,9 @@ priv fn sha256_plan(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -> 
             else { ("@__blood_sha256_dispatch", .ArmWinDispatch) }
         }
         LlvmTarget.Aarch64None => ("@__blood_sha256_scalar", .Scalar)
+        LlvmTarget.Aarch64FreeBsd => if isa is .NeonCrypto && crypto.sha256 {
+            ("@__blood_sha256_arm", .Arm)
+        } else { ("@__blood_sha256_scalar", .Scalar) }
         LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => {
             if isa is .WasmSimd128 && crypto.wasm_simd128 { ("@__blood_sha256_wasm_v128", .WasmV128) } else { ("@__blood_sha256_scalar", .Scalar) }
         }
@@ -311,6 +314,7 @@ pub fn clmul_u64_mode(target: LlvmTarget, isa: SimdIsa, attrs: TargetCpuAttrs) -
             SimdIsa.Generic => ClmulMode.Software
             _ => if target is LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android { ClmulMode.ArmPmullLinuxProbe } else { ClmulMode.ArmPmullWinProbe }
         }
+        LlvmTarget.Aarch64FreeBsd => if isa is SimdIsa.NeonCrypto { ClmulMode.ArmPmull } else { ClmulMode.Software }
         LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => ClmulMode.Software
         _ => ClmulMode.Software,
     }

@@ -97,6 +97,7 @@ priv fn ab_tool_ok(tool: str) -> bool needs { std.os.Libc } {
 priv fn ab_find_wasm_ld() -> str needs { std.os.Libc } {
     for cand in [
         "/usr/bin/wasm-ld-23", "/usr/lib/llvm-23/bin/wasm-ld", "/bin/wasm-ld-23", "wasm-ld-23",
+        "/usr/local/llvm23/bin/wasm-ld", "/usr/local/bin/wasm-ld23", "wasm-ld23",
         "/opt/homebrew/opt/lld@23/bin/wasm-ld", "/opt/homebrew/opt/llvm@23/bin/wasm-ld", "wasm-ld",
     ] {
         if ab_tool_ok(cand) { return "$cand" }

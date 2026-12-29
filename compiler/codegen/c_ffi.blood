@@ -28,7 +28,7 @@ pub fn c_target_int_bits(t: LlvmTarget, kind: CTargetIntKind) -> u64 {
     match kind {
         .Long => match p.os {
             .Windows => 32
-            .Linux | .Android | .MacOs | .Ios | .IosSimulator | .MacCatalyst
+            .Linux | .FreeBsd | .Android | .MacOs | .Ios | .IosSimulator | .MacCatalyst
             | .Tvos | .TvosSimulator | .VisionOs | .VisionOsSimulator
             | .WatchOs | .WatchOsSimulator | .Wasi | .Unknown | .Bare => ptr_bits
         }

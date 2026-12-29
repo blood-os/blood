@@ -2,7 +2,7 @@
 namespace blood.host
 
 priv extern service CfsTestPosix {
-    @target(os: "linux", os: "macos") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+    @target(os: "linux", os: "macos", os: "freebsd") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
 }
 
 /// Forwards `native_fd` while denying native child mutations; traps if `temp_seed` is read.

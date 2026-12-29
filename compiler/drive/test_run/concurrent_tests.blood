@@ -326,12 +326,12 @@ priv layer RevokeDuringNativeFs: std.sys.Fs needs { std.sys.Fs, RevokeNativeGate
 }
 
 priv extern service TestPosixSys {
-    @target(os: "linux", os: "macos") fn fork() -> i32 = "fork"
-    @target(os: "linux", os: "macos") fn alarm(seconds: u32) -> u32 = "alarm"
+    @target(os: "linux", os: "macos", os: "freebsd") fn fork() -> i32 = "fork"
+    @target(os: "linux", os: "macos", os: "freebsd") fn alarm(seconds: u32) -> u32 = "alarm"
     @target(os: "linux", os: "macos") fn exit_now(code: i32) = "_exit"
-    @target(os: "linux", os: "macos") fn chdir(path: str) -> i32 fails { std.os.Errno } = "chdir"
-    @target(os: "linux", os: "macos") fn chmod(path: str, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
-    @target(os: "linux", os: "macos") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo"
+    @target(os: "linux", os: "macos", os: "freebsd") fn chdir(path: str) -> i32 fails { std.os.Errno } = "chdir"
+    @target(os: "linux", os: "macos", os: "freebsd") fn chmod(path: str, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    @target(os: "linux", os: "macos", os: "freebsd") fn mkfifo(path: str, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo"
     @target(os: "linux", os: "macos") fn usleep(usec: u32) -> i32 = "usleep"
 }
 

@@ -40,7 +40,7 @@ priv struct LibllvmDlInfo {
 
 /// The libc calls `libllvm` finds libLLVM through on POSIX. Intentionally NOT `shareable` so
 /// `PoolTasks` workers can never call `libllvm_load` or `libllvm_ensure_target` concurrently.
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv extern service LibllvmOs {
     fn dlopen(path: str, flags: i32) -> u64 = "dlopen";
     fn dlclose(handle: u64) -> i32 = "dlclose";
@@ -99,12 +99,13 @@ priv fn libllvm_win_load_flags(path: str) -> u32 {
 priv const LIBLLVM_F_DUPFD_CLOEXEC: i32 = 1030i32
 priv const LIBLLVM_RTLD_DI_LINKMAP: i32 = 2i32
 priv const LIBLLVM_DLOPEN_FD_MAX_TRIES: u64 = 1024u64
-/// POSIX `dlopen` flag constants (Linux `RTLD_NOLOAD=4, RTLD_GLOBAL=256`; macOS `16, 8`).
+/// POSIX `dlopen` flag constants (`RTLD_NOLOAD` 4 on Linux, `0x2000` on FreeBSD, 16 on macOS;
+/// `RTLD_GLOBAL` 256 on Linux and FreeBSD, 8 on macOS).
 priv const LIBLLVM_RTLD_LAZY: i32 = 1i32
 priv const LIBLLVM_RTLD_NOW: i32 = 2i32
 priv fn libllvm_rtld_default() -> u64 { if std.os.linux() { 0u64 } else { 0xFFFF_FFFF_FFFF_FFFEu64 } }
-priv fn libllvm_rtld_global() -> i32 { if std.os.linux() { 256i32 } else { 8i32 } }
-priv fn libllvm_rtld_noload() -> i32 { if std.os.linux() { 4i32 } else { 16i32 } }
+priv fn libllvm_rtld_global() -> i32 { if std.os.target() is .MacOs { 8i32 } else { 256i32 } }
+priv fn libllvm_rtld_noload() -> i32 { match std.os.target() { .Linux => 4i32, .FreeBsd => 8192i32, .MacOs | .Windows | .Wasm => 16i32 } }
 
 /// Looks up `LLVM<name>` in handle `h`, returning `0` if absent. Branches directly on
 /// `std.os.target() == std.os.Os.Windows` so `prune_target_blocks` drops POSIX symbols on Windows and Win32

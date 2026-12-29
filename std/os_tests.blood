@@ -65,6 +65,27 @@ test "shell_quote roundtrips verbatim through /bin/sh" {
     }
 }
 
+test "FreeBSD host ABI reads executable metadata, directory entries and child output" {
+    if !(std.os.target() is .FreeBsd) { return }
+    assert std.os.current_euid() is .Some(_)
+    assert std.os.current_egid() is .Some(_)
+    assert std.mem.size_of<std.sys.CStat>() >= 224
+    assert std.mem.size_of<std.os.FreeBsdEvent>() == 64
+    provide { std.os.Libc } {
+        let path = std.os.self_path()?
+        assert path.starts_with("/")
+        let st = std.os.lstat(path)?
+        assert std.sys.stat_size(st) > 0 && std.sys.stat_meta(st).kind is .File
+        let files = std.os.list_dir("/bin")?
+        let found = false
+        for entry in files { if entry.name == "sh" { found = true } }
+        assert found
+    }
+    let cmd = std.sys.command("/usr/bin/uname")
+    let out = provide { std.sys.SystemProcess } { std.sys.Process.run(cmd)? }
+    assert out.stdout == "FreeBSD\n"
+}
+
 /// POSIX `F_GETFD` (`1` on both Linux and Darwin, verified in `sys_abi_tests`).
 priv const F_GETFD: i32 = 1;
 
@@ -422,7 +443,7 @@ priv struct RawEnvBuf {
     bytes: [u8; 32],
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv extern service OsRawEnvChild {
     fn fork() -> i32 = "fork";
     fn waitpid(pid: i32, mut status: std.sys.SpawnStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
@@ -535,7 +556,7 @@ test "std.os.env and std.os.env_bytes read through std.sys.Env without Libc" {
 
 test "std.os.target_os, std.os.macos and std.os.windows agree with std.os.linux" {
     let os: u8 = std.os.target_os()
-    assert os <= 3u8
+    assert os <= 4u8
     assert std.os.linux() == (os == 0u8)
     assert std.os.macos() == (os == 1u8)
     assert std.os.windows() == (os == 2u8)
@@ -738,6 +759,7 @@ priv fn os_prune_match_guard(run_foreign: bool) -> u8 {
             if run_foreign { let _ = provide { OsPruneWindowsOnly } { OsPruneWindowsOnly.probe() } }
             2u8
         }
+        .FreeBsd => 4u8
         .Wasm => {
             if run_foreign { let _ = provide { OsPruneWasmOnly } { OsPruneWasmOnly.probe() } }
             3u8
@@ -772,6 +794,7 @@ test "std.os.target() matches std.os.target_os(), derives Eq/Ord/Hash/Show/Pack,
     assert (t == .MacOs) == (raw == 1u8)
     assert (t == .Windows) == (raw == 2u8)
     assert (t == .Wasm) == (raw == 3u8)
+    assert (t == .FreeBsd) == (raw == 4u8)
     assert (t is .Linux) == std.os.linux()
     assert (t is .MacOs) == std.os.macos()
     assert (t is .Windows) == std.os.windows()
@@ -874,6 +897,7 @@ test "os_from_tag and dns_eai_for_os cover all std.os.Os variants and tag fallba
     assert os_from_tag(1u8) == std.os.Os.MacOs
     assert os_from_tag(2u8) == std.os.Os.Windows
     assert os_from_tag(3u8) == std.os.Os.Wasm
+    assert os_from_tag(4u8) == std.os.Os.FreeBsd
     assert os_from_tag(255u8) == std.os.Os.Wasm
     assert os_from_tag(std.os.target_os()) == std.os.target()
     assert dns_eai_for_os(std.os.Os.Linux).noname == -2
@@ -897,8 +921,9 @@ test "SockValue LE accessors round-trip exact max offsets without touching neigh
 test "rename_noreplace_unsupported matches only flag-unsupported codes and win_can_clear_readonly requires nlink == 1" {
     assert rename_noreplace_unsupported(std.os.ENOSYS)
     assert rename_noreplace_unsupported(std.os.ENOTSUP)
-    assert rename_noreplace_unsupported(std.os.EINVAL)
-    assert rename_noreplace_unsupported(std.rt.TH_EOPNOTSUPP) == (std.os.target() is .Linux | .MacOs)
+    assert rename_noreplace_unsupported(std.os.EINVAL) == !(std.os.target() is .FreeBsd)
+    // FreeBSD's EOPNOTSUPP equals ENOTSUP (45), so both hit the ENOTSUP check above.
+    assert rename_noreplace_unsupported(std.rt.TH_EOPNOTSUPP) == (std.os.target() is .Linux | .MacOs | .FreeBsd)
     assert !rename_noreplace_unsupported(std.os.EXDEV)
     assert !rename_noreplace_unsupported(std.os.EPERM)
     assert !rename_noreplace_unsupported(std.os.EEXIST)
@@ -915,6 +940,25 @@ test "rename_noreplace_unsupported matches only flag-unsupported codes and win_c
     assert win_can_clear_readonly(WIN_ATTR_READONLY | WIN_ATTR_DIRECTORY, 1, .AllowDirectory)
     assert !win_can_clear_readonly(WIN_ATTR_READONLY | WIN_ATTR_DIRECTORY, 0, .AllowDirectory)
     assert !win_can_clear_readonly(WIN_ATTR_READONLY | WIN_ATTR_DIRECTORY, 2, .AllowDirectory)
+}
+
+@target(os: "freebsd")
+test "FreeBSD optional renameat2 distinguishes a missing symbol from a missing source" {
+    provide { std.os.Libc, std.sys.SystemEnv } {
+        let dir = std.os.temp_dir(std.sys.temp_dir(), "renameat2")?
+        defer { std.os.remove_all(dir) ?? () }
+        let from = "$dir/missing"
+        let to = "$dir/target"
+        if freebsd_renameat2_fp() == 0 {
+            assert publish_rename_noreplace(from, to)? is .Unsupported
+            let code = try { std.os.exchange(from, to)?; 0 } catch { std.os.Errno { code } => code }
+            assert code == std.os.ENOTSUP
+        } else {
+            // NOREPLACE does path lookup even when the filesystem cannot exchange.
+            let code = try { let _ = publish_rename_noreplace(from, to)?; 0 } catch { std.os.Errno { code } => code }
+            assert code == std.os.ENOENT
+        }
+    }
 }
 
 test "publish_rename_noreplace moves onto absent targets, refuses existing targets with EEXIST, and validates empty, NUL, and Windows paths" {

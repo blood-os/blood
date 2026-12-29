@@ -217,9 +217,10 @@ priv fn live_image_for(has_external_tex: bool, slot: ui.ExternalSlot) -> ui.Imag
 }
 
 priv fn should_verify_offscreen(target_os: u8, px: ui.PixelSize) -> bool {
-    // Linux windowed surfaces only own a live swapchain until dedicated offscreen_tex lands
-    // (pixel_size stays empty there), while Linux headless, macOS, and Windows populate it.
-    target_os != 0u8 || !px.is_empty()
+    // Linux and FreeBSD windowed surfaces (the Linux shell) only own a live swapchain until
+    // dedicated offscreen_tex lands (pixel_size stays empty there), while headless, macOS, and
+    // Windows populate it.
+    (target_os != 0u8 && target_os != 4u8) || !px.is_empty()
 }
 
 /// The executable entry: `blood build ui.smoke.main -o ui-smoke`.

@@ -178,7 +178,7 @@ pub fn SpawnOptions.new(size: WinSize) -> SpawnOptions {
     SpawnOptions { cwd: "", env: .Inherit, size }
 }
 
-/// Foreign operations backing `Pty`: `pty.c` on Linux/macOS and `kernel32.dll` ConPTY on Windows.
+/// Foreign operations backing `Pty`: `pty.c` on Linux/FreeBSD/macOS and `kernel32.dll` ConPTY on Windows.
 /// Wire `PtySys` (alongside `std.os.Libc` for I/O and closing) at the program root or test.
 /// Marked `shareable` so `Pty.close`, `Pty.kill_and_close`, I/O, control, and `EnvPolicy.Clear`
 /// spawns can run on `PoolTasks` worker threads: `pty.c` holds no mutable globals, uses
@@ -188,7 +188,7 @@ pub fn SpawnOptions.new(size: WinSize) -> SpawnOptions {
 /// with `EnvPolicy.Clear` never reads `environ`; `Inherit` and `Overlay` read `environ` and must
 /// not race a concurrent foreign `setenv`.
 pub shareable extern service PtySys {
-    @target(os: "linux", os: "macos")
+    @target(os: "linux", os: "macos", os: "freebsd")
     priv fn spawn(
         argv: [u8],
         cwd: [u8],
@@ -200,11 +200,11 @@ pub shareable extern service PtySys {
         mut out_fd: i32,
         mut out_pid: i32,
     ) -> i32 = "blood_pty_spawn";
-    @target(os: "linux", os: "macos")
+    @target(os: "linux", os: "macos", os: "freebsd")
     priv fn resize(fd: i32, size_cells: u32, size_pixels: u32) -> i32 = "blood_pty_resize";
-    @target(os: "linux", os: "macos")
+    @target(os: "linux", os: "macos", os: "freebsd")
     priv fn line_mode(fd: i32) -> i32 = "blood_pty_line_mode";
-    @target(os: "linux", os: "macos")
+    @target(os: "linux", os: "macos", os: "freebsd")
     priv fn signal(
         pid: i32,
         sig_tag: i32,
@@ -212,11 +212,11 @@ pub shareable extern service PtySys {
         mut out_kind: i32,
         mut out_val: u32,
     ) -> i32 = "blood_pty_signal";
-    @target(os: "linux", os: "macos")
+    @target(os: "linux", os: "macos", os: "freebsd")
     priv fn try_wait(pid: i32, mut out_kind: i32, mut out_val: u32) -> i32 = "blood_pty_try_wait";
-    @target(os: "linux", os: "macos")
+    @target(os: "linux", os: "macos", os: "freebsd")
     priv fn reap(pid: i32, force: i32, grace_ms: i32, mut out_kind: i32, mut out_val: u32) -> i32 = "blood_pty_reap";
-    @target(os: "linux", os: "macos")
+    @target(os: "linux", os: "macos", os: "freebsd")
     priv fn test_pgrp_set_probe() -> i32 = "blood_pty_test_pgrp_set_probe";
 
     // Windows ConPTY ops (`kernel32.dll`), infallible (`GetLastError` translates on failure).
@@ -506,7 +506,7 @@ priv fn sys_spawn(
     if std.os.target() is .Windows | .Wasm {
         return std.os.ENOSYS
     }
-    if !std.os.linux() {
+    if std.os.target() is .MacOs {
         // Darwin lacks `pipe2`; share `std.sys`'s spawn lock across `pipe`/`fcntl`/`fork` so no
         // concurrent `std.sys` or `pty` spawn inherits `err_pipe` before `FD_CLOEXEC` is set.
         let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()

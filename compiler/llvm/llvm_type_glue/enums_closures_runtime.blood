@@ -1025,7 +1025,8 @@ pub fn write_cell_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTar
     // On Windows every cell allocates through `_aligned_malloc(max(size, 1), max(align, 16))` and
     // frees through `@__blood_cell_free` -> `_aligned_free`, keeping provenance uniform across all
     // alignments (never mixing `malloc`/`free` with `_aligned_malloc`/`_aligned_free`). On Unix,
-    // cells <= 16 use `malloc` and wider ones use `posix_memalign`; `free` takes both.
+    // cells <= 16 use `malloc` and wider ones use `posix_memalign`; `free` takes both. FreeBSD
+    // `malloc` floors 1..8-byte requests to a 16-byte request so `align = 16` holds for every size.
     if windows {
         ensure_rt_decl(mut out, "@_aligned_malloc", "declare noalias ptr @_aligned_malloc(i64, i64) nounwind")
         ensure_rt_decl(mut out, "@_aligned_free", "declare void @_aligned_free(ptr) nounwind")
@@ -1033,7 +1034,11 @@ pub fn write_cell_runtime(mut out: str, link: str, mode: RtMode, target: LlvmTar
         push_cell_alloc_ok(mut out)
         out.push("define ${link}void @__blood_cell_free(ptr %p) #0 {\nentry:\n  call void @_aligned_free(ptr %p)\n  ret void\n}\n")
     } else {
-        let plain_alloc: str = if pal == 4 {
+        let plain_alloc: str = if target is LlvmTarget.X86_64FreeBsd | LlvmTarget.Aarch64FreeBsd {
+            // FreeBSD `malloc(1..8)` comes from an 8-byte-aligned size class; request at least 16
+            // bytes so `align <= 16` cells stay 16-byte aligned. `%sz` still drives byte accounting.
+            "  %pm_small = icmp ult i64 %sz, 16\n  %pm_b = select i1 %pm_small, i64 16, i64 %sz\n  %pm = call ptr @malloc(i64 %pm_b)\n"
+        } else if pal == 4 {
             "  %pm_hi = icmp ugt i64 %sz, 2147483647\n  %pm32 = trunc i64 %sz to i32\n  %pm_sz = select i1 %pm_hi, i32 -1, i32 %pm32\n  %pm = call ptr @malloc(i32 %pm_sz)\n"
         } else {
             "  %pm = call ptr @malloc(i64 %sz)\n"

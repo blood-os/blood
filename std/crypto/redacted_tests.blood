@@ -356,7 +356,7 @@ test "std.dbg returns wrapped Redacted value intact without cloning or calling i
 }
 
 test "std.dbg writes <REDACTED> to stderr without leaking the secret" {
-    if std.os.target_os() >= 2 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.r#test.TrapChild } {
         let (status, msg) = std.r#test.child_report() {
             let _ = std.dbg("dbg-active", std.dbg_site())

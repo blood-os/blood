@@ -73,13 +73,14 @@ pub fn ir_judge_cc() -> str needs { std.os.Libc } {
     }
     let newest: str = for cand in [
         "/usr/bin/clang-23", "/usr/lib/llvm-23/bin/clang", "/bin/clang-23", "clang-23",
+        "/usr/local/llvm23/bin/clang", "/usr/local/bin/clang23", "clang23",
         "/opt/homebrew/opt/llvm@23/bin/clang", "/usr/local/opt/llvm@23/bin/clang",
     ] {
         if ir_judge_major(cand) >= IR_JUDGE_MIN_LLVM { break cand.clone() }
     } else { "" }
     if newest != "" { return newest }
     if std.os.linux() { return "" }
-    if ir_judge_major("clang") > 0 { return "clang" }
+    if ir_judge_major("clang") >= (if std.os.freebsd() { IR_JUDGE_MIN_LLVM } else { 1 }) { return "clang" }
     ""
 }
 
@@ -155,6 +156,16 @@ pub fn ir_judge_run(cc: str, what: str, ir: str) -> Option<std.sys.Output> needs
     let dropped_debug = out.stderr.contains("ignoring invalid debug info")
         || out.stderr.contains("ignoring debug info with an invalid version")
     if out.status is .Code { code: 0 } && !dropped_debug { .None } else { .Some(out) }
+}
+
+/// Whether `cc` has a WebAssembly backend able to compile a `wasm32` object. FreeBSD base
+/// clang is built without WebAssembly; tests with structural wasm IR assertions still run
+/// those and gate only clang object cross-compiles on this. Install ports `llvm` and point
+/// `BLOOD_CC` at it for full wasm clang judging.
+pub fn ir_judge_cc_has_wasm(cc: str) -> bool needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let probe: str = "target triple = \"wasm32-unknown-unknown\"\ndefine void @__blood_wasm_cap_probe() {\nentry:\n  ret void\n}\n"
+    let verdict = ir_judge_run(cc, "wasm_cap_probe", probe)?
+    verdict is .None
 }
 
 /// Fails unless the judge accepts the emitted module `ir`, printing what LLVM said about it.

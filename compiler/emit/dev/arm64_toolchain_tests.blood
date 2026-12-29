@@ -6,7 +6,7 @@ priv struct ToolchainRawEnvBuf {
     priv bytes: [u8; 4096]
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv extern service ToolchainEnvSys {
     fn fork() -> i32 = "fork";
     fn setenv_raw(name: str, value: ToolchainRawEnvBuf, overwrite: i32) -> i32 = "setenv";

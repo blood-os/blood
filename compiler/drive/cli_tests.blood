@@ -2334,7 +2334,7 @@ test "cli_annotate_k2_receipt_with omits unsafe owner labels" {
 }
 
 test "cli_annotate_k2_receipt reads owner.info for a foreign pid and skips self or empty db" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     let ok: bool = provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test, std.sys.SystemEnv } {
         let root = std.os.temp_dir(std.sys.temp_dir(), "cli-annotate-k2")?
         defer { std.os.remove_all(root) ?? () }
@@ -2369,7 +2369,7 @@ test "cli_annotate_k2_receipt reads owner.info for a foreign pid and skips self 
 }
 
 test "cli_store_path_symlink_free accepts a real store and rejects symlinked db or store_dir" {
-    if std.os.target_os() >= 2u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     let ok: bool = provide { std.os.Libc, std.sys.SystemFs, std.sys.Process.Test, std.sys.SystemEnv } {
         let root = std.os.temp_dir(std.sys.temp_dir(), "cli-store-symlink")?
         defer { std.os.remove_all(root) ?? () }

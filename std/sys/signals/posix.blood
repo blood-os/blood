@@ -289,6 +289,193 @@ priv fn darwin_close(move fd: std.Option<std.os.Fd>, mask: u8) needs { std.os.Li
     darwin_release_locked(tbl, mask)
 }
 
+/// Retries FreeBSD `sigaction(2)` across `EINTR`.
+priv fn freebsd_sigaction_retry(num: i32, act: std.Option<std.os.FreeBsdSigaction>, mut old: std.os.FreeBsdSigaction) -> i32 needs { std.sys.ProcSys } {
+    if !(std.os.target() is .FreeBsd) { return std.os.ENOSYS };
+    loop {
+        let code: i32 = try {
+            let _ = std.sys.ProcSys.freebsd_sigaction(num, act, mut old)?
+            0i32
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        if code != std.os.EINTR { break code }
+    }
+}
+
+/// Retries `kqueue()` across `EINTR` on FreeBSD.
+priv fn freebsd_kqueue_retry() -> i32 needs { std.os.KqueueSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .FreeBsd) { fail std.sys.io_of(std.os.ENOSYS, "") };
+    loop {
+        let got: std.Option<i32> = try {
+            std.Option.Some { value: std.os.KqueueSys.kqueue()? }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR {
+                std.Option.None
+            } else {
+                fail std.sys.io_of(code, "")
+            },
+        };
+        if got is std.Option.Some { value } { break value }
+    }
+}
+
+/// Registers one `EVFILT_SIGNAL` knote on FreeBSD `kq` with `nchanges=1, nevents=0` (applies
+/// changes synchronously, returning `-1` with `errno` on failure), retrying `EINTR`.
+priv fn freebsd_register_signal_retry(kq: i32, num: i32) -> i32 needs { std.os.KqueueSys } {
+    if !(std.os.target() is .FreeBsd) { return std.os.ENOSYS };
+    let zero: std.os.FreeBsdEvent = std.os.FreeBsdEvent { event: std.os.Kevent64.zero(), tail: [0; 2] };
+    let chg: [std.os.FreeBsdEvent; 1] = [
+        std.os.FreeBsdEvent {
+            event: std.os.Kevent64.change(num.to_u64(), std.os.EVFILT_SIGNAL, std.os.EV_ADD | std.os.EV_CLEAR, 0u64),
+            tail: [0; 2],
+        },
+    ];
+    loop {
+        let got: std.Option<i32> = try {
+            let dummy_out: [std.os.FreeBsdEvent; 1] = [zero];
+            let _ = std.os.KqueueSys.kevent(kq, chg, 1, mut dummy_out, 0, std.Option.None)?;
+            std.Option.Some { value: 0 }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR {
+                std.Option.None
+            } else {
+                std.Option.Some { value: code }
+            },
+        };
+        if got is std.Option.Some { value } { break value }
+    }
+}
+
+priv fn freebsd_release_locked(tbl: u64, bumped: u8) needs { std.sys.ProcSys } {
+    if !(std.os.target() is .FreeBsd) { return () };
+    for i in 0..WATCHED_BITS {
+        if (bumped & (1u64 << i).to_u8()) != 0 {
+            let c: u32 = sig_count_get(tbl, i);
+            if c > 0u32 {
+                sig_count_set(tbl, i, c - 1u32);
+                if c == 1u32 {
+                    let num: i32 = signal_number_at(i);
+                    let cur: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] };
+                    if freebsd_sigaction_retry(num, std.Option.None, mut cur) == 0
+                        && cur.handler == std.os.SIG_IGN
+                        && cur.flags == 0i32
+                        && cur.mask[0] == 0u32
+                        && cur.mask[1] == 0u32
+                        && cur.mask[2] == 0u32
+                        && cur.mask[3] == 0u32
+                    {
+                        let restore: std.os.FreeBsdSigaction = sig_saved_freebsd_get(tbl, i);
+                        let dummy: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] };
+                        let _ = freebsd_sigaction_retry(num, std.Option.Some { value: restore }, mut dummy)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// FreeBSD `SignalWatcher`: `kqueue` + `EVFILT_SIGNAL` (like Darwin, via FreeBSD's 64-byte
+/// `struct kevent` and `kevent(2)`) with refcounted `SIG_IGN` via FreeBSD `sigaction(2)`.
+priv fn freebsd_open(signals: std.Vec<std.sys.Signal>) -> std.sys.SignalWatcher needs { std.os.KqueueSys, std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .FreeBsd) { fail std.sys.io_of(std.os.ENOSYS, "") };
+    let kq: i32 = freebsd_kqueue_retry()?;
+    let cloexec: i32 = set_cloexec_retry(kq);
+    if cloexec != 0 {
+        std.os.close_quiet(move std.os.from_raw(kq));
+        fail std.sys.io_of(cloexec, "")
+    };
+    let mask: u8 = signal_mask_of(signals);
+    let tbl: u64 = sig_table_get();
+    sig_table_lock(tbl);
+    defer sig_table_unlock(tbl);
+    let bumped: u8 = 0u8;
+    let ign: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: std.os.SIG_IGN, flags: 0i32, mask: [0u32; 4] };
+    for i in 0..WATCHED_BITS {
+        let bit: u8 = (1u64 << i).to_u8();
+        if (mask & bit) != 0 {
+            let num: i32 = signal_number_at(i);
+            let reg: i32 = freebsd_register_signal_retry(kq, num);
+            if reg != 0 {
+                freebsd_release_locked(tbl, bumped);
+                std.os.close_quiet(move std.os.from_raw(kq));
+                fail std.sys.io_of(reg, "")
+            };
+            let c: u32 = sig_count_get(tbl, i);
+            if c == 0u32 {
+                let old: std.os.FreeBsdSigaction = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] };
+                let err: i32 = freebsd_sigaction_retry(num, std.Option.Some { value: ign }, mut old);
+                if err != 0 {
+                    freebsd_release_locked(tbl, bumped);
+                    std.os.close_quiet(move std.os.from_raw(kq));
+                    fail std.sys.io_of(err, "")
+                };
+                sig_saved_freebsd_set(tbl, i, old)
+            };
+            sig_count_set(tbl, i, c + 1u32);
+            bumped = bumped | bit
+        }
+    };
+    std.sys.SignalWatcher { fd: std.Option.Some { value: std.os.from_raw(kq) }, mask, mock_id: 0u64, owner_tid: 0u64, win_cursor: 0u64 }
+}
+
+priv fn freebsd_try_recv(kq: i32) -> std.Option<std.sys.Signal> needs { std.os.KqueueSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .FreeBsd) { fail std.sys.io_of(std.os.ENOSYS, "") };
+    let zero: std.os.FreeBsdEvent = std.os.FreeBsdEvent { event: std.os.Kevent64.zero(), tail: [0; 2] };
+    let chg: [std.os.FreeBsdEvent; 1] = [zero];
+    let out_arr: [std.os.FreeBsdEvent; 1] = [zero];
+    let rc: i32 = loop {
+        let got: std.Option<i32> = try {
+            std.Option.Some { value: std.os.KqueueSys.kevent(kq, chg, 0, mut out_arr, 1, std.Option.Some { value: std.os.Timespec { sec: 0i64, nsec: 0i64 } })? }
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR {
+                std.Option.None
+            } else {
+                fail std.sys.io_of(code, "")
+            },
+        };
+        if got is std.Option.Some { value } { break value }
+    };
+    if rc > 0 && out_arr[0].event.filter == std.os.EVFILT_SIGNAL {
+        std.sys.Signal.from_number(out_arr[0].event.ident.to_i32())
+    } else {
+        std.Option.None
+    }
+}
+
+priv fn freebsd_signal_wait(kq: i32, timeout_ns: std.Option<u64>) -> std.Option<std.sys.Signal> needs { std.os.KqueueSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .FreeBsd) { fail std.sys.io_of(std.os.ENOSYS, "") };
+    let zero: std.os.FreeBsdEvent = std.os.FreeBsdEvent { event: std.os.Kevent64.zero(), tail: [0; 2] };
+    let chg: [std.os.FreeBsdEvent; 1] = [zero];
+    signal_wait_sliced(timeout_ns, |step: std.Option<u64>| -> SignalWaitStep {
+        let out_arr: [std.os.FreeBsdEvent; 1] = [zero];
+        let rc: i32 = try {
+            std.os.KqueueSys.kevent(kq, chg, 0, mut out_arr, 1, std.sys.poll_timespec(step))?
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail std.sys.io_of(code, "") },
+        };
+        if rc > 0 && out_arr[0].event.filter == std.os.EVFILT_SIGNAL {
+            .Done { value: std.sys.Signal.from_number(out_arr[0].event.ident.to_i32()) }
+        } else if rc != 0 {
+            .Done { value: std.Option.None }
+        } else {
+            .Retry
+        }
+    })?
+}
+
+priv fn freebsd_close(move fd: std.Option<std.os.Fd>, mask: u8) needs { std.os.Libc, std.sys.ProcSys } {
+    match fd {
+        std.Option.Some { value: f } => std.os.close_quiet(move f),
+        std.Option.None {} => (),
+    };
+    if !(std.os.target() is .FreeBsd) { return () };
+    let tbl: u64 = sig_table_get();
+    sig_table_lock(tbl);
+    defer sig_table_unlock(tbl);
+    freebsd_release_locked(tbl, mask)
+}
+
 /// Retries Linux `sigaction(2)` across `EINTR`, in the loaded libc's struct layout.
 priv fn linux_sigaction_retry(num: i32, act: std.Option<std.os.LinuxSigaction>, mut old: std.os.LinuxSigaction) -> i32 {
     loop {

@@ -628,6 +628,11 @@ priv fn write_mutex_unwind(mut out: str, link: str, target: LlvmTarget) {
         }
         .Aarch64Linux | .Aarch64Android => push_futex_syscall_wake_all(mut out, target, "98")
         .X86_64Linux => push_futex_syscall_wake_all(mut out, target, "202")
+        .X86_64FreeBsd | .Aarch64FreeBsd => {
+            // <sys/umtx.h>: UMTX_OP_WAKE_PRIVATE with INT_MAX waiters.
+            out.push(base_c_decl_line("_umtx_op", PtrWidth.B64))
+            out.push("\ndefine internal void @__blood_futex_wake_all(i64 %a) cold noinline #0 {\nentry:\n  %p = inttoptr i64 %a to ptr\n  %r = call i32 @_umtx_op(ptr %p, i32 16, i64 2147483647, ptr null, ptr null)\n  ret void\n}\n\n")
+        }
     }
     let head_w = std.sync.TLS_HELD_MUTEX / 8u64
     let depth_w = std.sync.TLS_EXPORT_DEPTH / 8u64

@@ -25,8 +25,8 @@ priv fn k2_target_os_bit(target: compiler.LlvmTarget) -> Option<u8> {
     match target {
         .X86_64Linux | .Aarch64Linux
         | .Aarch64MacOs | .X86_64MacOs
-        | .X86_64Windows | .Aarch64Windows
-        | .Wasm32Unknown | .Wasm32Wasi => {
+        | .X86_64Windows | .Aarch64Windows | .Wasm32Unknown | .Wasm32Wasi
+        | .X86_64FreeBsd | .Aarch64FreeBsd => {
             let bit = blood.target_os_bit(compiler.target_os_tag(target))
             if bit != 0 { .Some(bit) } else { .None }
         }

@@ -1310,7 +1310,7 @@ test "native program runtime registers the thread-exit hook and flushes on C thr
     assert lib_ma.contains(dtor_darwin)
     assert lib_wi.contains(dtor_plain)
 
-    if std.os.target_os() >= 2 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     let x64 = std.os.host_cpu() is .X86_64
     let host_triple = if std.os.linux() {
         if x64 { "x86_64-unknown-linux-gnu" } else { "aarch64-unknown-linux-gnu" }

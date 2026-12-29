@@ -17,6 +17,9 @@
 #include <time.h>
 #include "ui_linux.h"
 #include "../ui_clips.h"
+#if defined(__FreeBSD__)
+#include <sys/resource.h>
+#endif
 #if __has_include(<fontconfig/fontconfig.h>)
 #include <fontconfig/fontconfig.h>
 #define SMOKE_HAS_FONTCONFIG 1
@@ -63,6 +66,7 @@ static bool find_mono_font_file(char *out, size_t cap) {
     static const char *const fallbacks[] = {
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
         "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf",
+        "/usr/local/share/fonts/dejavu/DejaVuSansMono-Bold.ttf",
     };
     for (size_t i = 0; i < sizeof(fallbacks) / sizeof(fallbacks[0]); i++) {
         size_t n = strlen(fallbacks[i]);
@@ -446,12 +450,18 @@ static int smoke_x11_origin(void) {
 }
 
 static uint64_t rss_bytes(void) {
+#if defined(__FreeBSD__)
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
+    return (uint64_t)ru.ru_maxrss * 1024u;
+#else
     unsigned long long total = 0, resident = 0;
     FILE *f = fopen("/proc/self/statm", "r");
     if (!f) return 0;
     int n = fscanf(f, "%llu %llu", &total, &resident);
     fclose(f);
     return n == 2 ? resident * (uint64_t)sysconf(_SC_PAGESIZE) : 0;
+#endif
 }
 
 // Replaces one 1024x1024 image 400 times (1.6 GB) with no frame between, as an app behind another

@@ -59,7 +59,7 @@ test "ABI version one reserves the null handle" {
 test "malformed root bytes cannot alias a real replacement character" {
     let bad: [[u8]; 4] = [b"\xff", b"\xc3", b"\x80", b"\xed\xa0\x80"]
     for suffix in bad { assert c_open(suffix, 5, b"") == 0 }
-    if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
     provide { std.sys.SystemFs } {
         let tmp = std.test.TempDir.new_in("/tmp", "ffi")?
         defer tmp.close_quiet()
@@ -85,7 +85,7 @@ test "ignore lines require UTF-8 and accept CRLF and LF" {
     for bytes in invalid {
         assert c_open(".", 5, bytes) == 0
     }
-    if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
     provide { std.sys.SystemFs } {
         let tmp = std.test.TempDir.new_in("/tmp", "ffi")?
         defer tmp.close_quiet()
@@ -103,7 +103,7 @@ test "ignore lines require UTF-8 and accept CRLF and LF" {
     }
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 test "a missing absolute root returns handle zero" {
     provide { std.sys.SystemFs } {
         let tmp = std.test.TempDir.new_in("/tmp", "ffi")?
@@ -113,7 +113,7 @@ test "a missing absolute root returns handle zero" {
     }
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 test "close retires a busy handle and checkin closes the borrowed watch" {
     provide { std.sys.SystemFs, std.sys.Clock.Live } {
         let tmp = std.test.TempDir.new_in("/tmp", "ffi")?
@@ -139,7 +139,7 @@ test "only checkin on a still-live handle restores access" {
         ffi_unavailable(c_count(h), { mut out => c_next(h, 0, mut out) })
         c_close(h)
     }
-    if !(std.os.target() is .Linux || std.os.target() is .MacOs) { return }
+    if !(std.os.target() is .Linux | .MacOs | .FreeBsd) { return }
     provide { std.sys.SystemFs, std.sys.Clock.Live } {
         let tmp = std.test.TempDir.new_in("/tmp", "ffi")?
         defer tmp.close_quiet()
@@ -157,7 +157,7 @@ test "only checkin on a still-live handle restores access" {
     }
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 test "concurrent close retires the handle before the waiting reader joins" {
     provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.Clock.Live } {
         if std.tasks.Tasks.width() < 2 { return }
@@ -210,7 +210,7 @@ priv fn ffi_creates(src: [u8], path: str) -> bool needs { std.test.Asserts } {
     found
 }
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 test "next reports the created file by its full path" {
     provide { std.sys.SystemFs, std.sys.Clock.Live } {
         let tmp = std.test.TempDir.new_in("/tmp", "ffi")?

@@ -401,7 +401,7 @@ priv fn push_crc32_ieee_helpers(target: LlvmTarget, isa: SimdIsa, attrs: TargetC
         return "@__blood_crc32_ieee_sw"
     }
     match target {
-        LlvmTarget.X86_64Linux | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => {
+        LlvmTarget.X86_64FreeBsd | LlvmTarget.X86_64Linux | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => {
             traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw", crc32_sw_ir(), true))
             push_x86_pclmul_decl(mut traps)
             traps.sites.push(target_feature_attr_row("#3", "+pclmul", attrs))
@@ -427,6 +427,15 @@ priv fn push_crc32_ieee_helpers(target: LlvmTarget, isa: SimdIsa, attrs: TargetC
             traps.sites.push(global_row(glob, "${glob} = internal global i8 0, align 1\n", true))
             traps.allocs.push(text_def_row("@__blood_crc32_ieee_dispatch", crc32_arm_dispatch_ir(probe), true))
             "@__blood_crc32_ieee_dispatch"
+        }
+        LlvmTarget.Aarch64FreeBsd => {
+            if isa is SimdIsa.NeonCrypto {
+                push_crc32_arm_helpers(attrs, tail, mut traps)
+                "@__blood_crc32_ieee_arm"
+            } else {
+                traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw", crc32_sw_ir(), true))
+                "@__blood_crc32_ieee_sw"
+            }
         }
         _ => {
             traps.allocs.push(text_def_row("@__blood_crc32_ieee_sw", crc32_sw_ir(), true))

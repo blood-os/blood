@@ -329,7 +329,7 @@ test "publish_standalone_digest executes Rel32, Slot32, Abs64, zeroed, local, an
 }
 
 test "read_const rejects group and world writable staged const files" {
-    if std.os.target_os() > 1u8 { return }
+    if (std.os.target() is .Windows | .Wasm) { return }
     provide { std.os.Libc, std.sys.Host } {
         let dir = std.os.temp_dir(provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp", "blood-x64-const-mode")?
         defer { std.os.remove_all(dir) ?? () }

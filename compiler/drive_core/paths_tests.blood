@@ -1,7 +1,7 @@
 /// Tests for unified per-user cache root and subdirectory resolution.
 namespace blood.drive_core
 
-@target(os: "linux", os: "macos")
+@target(os: "linux", os: "macos", os: "freebsd")
 priv extern service CacheUmaskSys {
     fn umask(mask: u32) -> u32 = "umask";
 }
