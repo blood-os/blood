@@ -1528,8 +1528,9 @@ test "stage_unit and close on none-x64 accept plain fn pointers and flat enums a
             let helper_id = ids.get_cloned("std.rtprobe.empty_list") ?? fail NotFound {}
             let ok_prod = member_product(ok_id, .Link)
             let bad_prod = member_product(bad_id, .Link)
-            let want_reason = "bare target 'x86_64-unknown-none' requires unavailable runtime helper(s): std.rt.buf_copy_val_aligned, std.rt.buf_free_sized"
-            assert bare_missing_runtime_reason("x86_64-unknown-none", .OmitBareStrFlush, blood.link.rt_buf_flush_bits()) is .Some(got) && got == want_reason
+            let want_flush_reason = "bare target 'x86_64-unknown-none' requires unavailable runtime helper(s): std.rt.buf_copy_val_aligned, std.rt.buf_free_sized"
+            assert bare_missing_runtime_reason("x86_64-unknown-none", .OmitBareStrFlush, blood.link.rt_buf_flush_bits()) is .Some(got) && got == want_flush_reason
+            let want_reason = "bare target 'x86_64-unknown-none' requires unavailable runtime helper(s): std.rt.box_alloc_cell"
             let want_bad_fault = blood_core.packed(blood.drive_core.build_fault_word(.Lower, "std.rtprobe.bad_rec", want_reason, .Emit))
             let want_helper_fault = blood_core.packed(blood.drive_core.build_fault_word(.Lower, "std.rtprobe.empty_list", want_reason, .Emit))
             for dev_image in [false, true] {

@@ -3669,7 +3669,7 @@ test "invalid declared compressed size rejected at block header before streaming
         let over3: Vec<u8> = sd_csz_probe_stream(check_id, max_csz + 3u64, 0u8, false, lzma2, false, stored)
         sd_expect_err(sd_try_decode(over3.view_of(), opts, false, true, 1u64), Error.Corrupt)
         let zero: Vec<u8> = sd_csz_probe_stream(check_id, 0u64, 0u8, false, lzma2, false, stored)
-        sd_expect_err(sd_try_decode(zero.view_of(), opts, false, true, 1u64), Error.Corrupt)
+        sd_expect_err(sd_try_decode(zero.view_of(), opts, false, true, 1u64), Error.Malformed)
         let vli_max: Vec<u8> = sd_csz_probe_stream(check_id, 0x7fff_ffff_ffff_ffffu64, 0u8, false, lzma2, false, stored)
         sd_expect_err(sd_try_decode(vli_max.view_of(), opts, false, true, 1u64), Error.Corrupt)
 

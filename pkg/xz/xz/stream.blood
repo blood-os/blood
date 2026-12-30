@@ -1375,13 +1375,13 @@ priv fn stream_sink_result<E>(
 /// explicitly finished: finish_sink marks it finished and returns Ok(0)). Failures are terminal.
 /// Trailing-data and corrupt-chunk timing match push_sink/push_partial. finish_sink/finish_partial
 /// never parse stream headers and cannot deliver Warning events.
-pub fn StreamDecoder.push_sink_events<E>(
+pub fn StreamDecoder.push_sink_events<E: std.Storable>(
     mut d: StreamDecoder,
     input: [u8],
     dispatch: |SinkEvent| -> Result<(), E> from {},
 ) -> Result<u64, SinkFailure<E>> {
     let rejected: Option<E> = .None
-    let outcome: StreamPartialOutcome = stream_push_partial_core(mut d, input, |event: SinkEvent| -> bool {
+    let outcome: StreamPartialOutcome = stream_push_partial_core(mut d, input, { event =>
         match dispatch(event) {
             .Ok { value: _ } => true,
             .Err { error } => {
@@ -1418,7 +1418,7 @@ pub fn StreamDecoder.push_sink_events<E>(
 /// Warning events are ignored by this convenience wrapper; use push_sink_events to observe them
 /// synchronously, including the warning counter increment even when a Warning callback rejects.
 /// finish_sink never parses stream headers and cannot deliver Warning events.
-pub fn StreamDecoder.push_sink<E>(
+pub fn StreamDecoder.push_sink<E: std.Storable>(
     mut d: StreamDecoder,
     input: [u8],
     sink: |[u8]| -> Result<(), E> from {},
@@ -1609,12 +1609,12 @@ pub fn StreamDecoder.finish_partial(mut d: StreamDecoder, mut out: Vec<u8>) -> u
 /// decoder at SM_DONE is completed and returns Ok(0); a failed decoder returns Decode (Corrupt,
 /// accepted 0) without calling sink. finish_sink cannot deliver Warning events because warnings
 /// are only produced while parsing stream headers during push/push_partial routes.
-pub fn StreamDecoder.finish_sink<E>(
+pub fn StreamDecoder.finish_sink<E: std.Storable>(
     mut d: StreamDecoder,
     sink: |[u8]| -> Result<(), E> from {},
 ) -> Result<u64, SinkFailure<E>> {
     let rejected: Option<E> = .None
-    let outcome: StreamPartialOutcome = stream_finish_partial_core(mut d, |event: SinkEvent| -> bool {
+    let outcome: StreamPartialOutcome = stream_finish_partial_core(mut d, { event =>
         match event {
             .Output { data } => match sink(data) {
                 .Ok { value: _ } => true,

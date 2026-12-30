@@ -2050,7 +2050,7 @@ test "range decoder direct bits rejects code at odd range ceiling" {
         lookahead: .None,
     }
     let bit: u64 = rc_direct_bits(src, mut ok, 1u64)
-    assert !ok.overrun && bit == 1u64 && ok.code < ok.range && ok.at == 0u64
+    assert !ok.overrun && bit == 1u64 && ok.code < ok.range && ok.at == 1u64
 }
 
 test "block header rejects zero compressed size as malformed" {

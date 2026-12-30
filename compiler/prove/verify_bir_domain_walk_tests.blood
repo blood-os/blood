@@ -4922,9 +4922,9 @@ test "lazily cleared slot materialized in rewound short-circuit arm keeps canoni
     ]
     let f = vdw_fn(slots, [1, 4, 3, 0, 3, 3, 1, 1, 1], blocks)
     let cfg = vbx_cfg(f)
-    let st = walk_bir_cfg_once(types, f, cfg, .Infer, [], true, false, false, [], [], [])?
+    let st = walk_bir_cfg_once(BirFnContext { types, f, cfg }, .Infer, [], .Allow, .Off)?
     let cand = f.clone()
     walk_apply_edits(mut cand, st.edits)
     assert cand.blocks[6].insts[1].op is .BufSlice { bounds: .Proved, .. }
-    let _ = walk_bir_cfg_once(types, cand, cfg, .Check, [], true, false, false, [], [], [])?
+    let _ = walk_bir_cfg_once(BirFnContext { types, f: cand, cfg }, .Check, [], .Allow, .Off)?
 }
