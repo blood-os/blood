@@ -799,7 +799,9 @@ priv fn emit_direct_global_buf_facts_cached_in(
     ) is Option.Some(hit) {
         return Option.Some(hit)
     }
-    let gbf_opt: Option<GlobalBufFacts> = if has_maps {
+    let gbf_opt: Option<GlobalBufFacts> = if inp.body_store is Option.Some(store) && emit_buf_any_lazy(all) {
+        emit_direct_global_buf_facts_lazy_streaming(graph, inp, walks_all, maps, store)?
+    } else if has_maps {
         emit_direct_global_buf_facts_walked_keep_with(graph, inp, walks_all, maps, keep_n, mut kept)?
     } else {
         emit_direct_global_buf_facts_walked_keep(plan, inp, all, bucket_of_id, rt_by_name, walks_all, keep_n, mut kept)?

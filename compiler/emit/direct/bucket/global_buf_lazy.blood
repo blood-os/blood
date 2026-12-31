@@ -1,0 +1,367 @@
+/// Lazy `CloseBodyStore`-backed closed-world buffer-fact analysis for Release builds.
+///
+/// Decodes units in bounded batches via `CloseBodyStore.load_verified` so a cold `buf-facts` miss
+/// never retains all decoded BIR bodies or all packed `blood.Unit` payloads in memory at once.
+namespace blood.emit;
+
+priv const BUF_LAZY_BATCH: u64 = 4096u64
+
+priv fn emit_buf_any_lazy(all: [DirectFnUnit]) -> bool {
+    for fu in all {
+        if fu.lazy is .Some(_) { return true }
+    }
+    false
+}
+
+/// Calls `store.load_verified` once for every lazy entry in `idxs`, returning an aligned
+/// `Vec<Option<blood.Unit>>` (`.Some` for loaded lazy entries, `.None` for already-eager ones).
+priv fn emit_buf_load_batch(
+    all: [DirectFnUnit],
+    idxs: [u64],
+    store: blood.query.CloseBodyStore,
+) -> Vec<Option<blood.Unit>> needs { std.os.Libc } fails { EmitFault } {
+    let out: Vec<Option<blood.Unit>> = Vec.filled(idxs.len, .None)
+    let items: Vec<blood.query.LazyUnitBody> = []
+    let pos: Vec<u64> = []
+    for k in 0u64..idxs.len {
+        if all[idxs[k]].lazy is .Some(lb) {
+            items.push(lb.clone())
+            pos.push(k)
+        }
+    }
+    if items.is_empty() { return out }
+    let res = provide { std.sys.SystemFs } { try store.load_verified(items.view_of()) }
+    let loaded = match move res {
+        .Ok(v) => move v
+        .Err(fault) => fail emit_body_fault(fault)
+    }
+    if loaded.len() != pos.len() {
+        fail EmitFault.BodyGap { item: "buf_lazy_batch", reason: "CloseBodyStore length mismatch" }
+    }
+    let li: u64 = 0u64
+    for u in move loaded {
+        out[pos[li]] = .Some(move u)
+        li += 1u64
+    }
+    out
+}
+
+priv fn emit_buf_decode_loaded(
+    fu: DirectFnUnit,
+    move loaded: Option<blood.Unit>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+) -> blood.link.DecodedClosed fails { EmitFault } {
+    match move loaded {
+        .Some(u) => emit_decode_fn_unit(fu.content, u, fu.unit_refs, fu.refs.clone(), rt_by_name)?
+        .None => emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)?
+    }
+}
+
+priv fn emit_buf_scan_facts_lazy(
+    all: [DirectFnUnit],
+    rt_by_name: Map<str, blood.link.UnitId>,
+    idx_of_id: Map<blood.link.UnitId, u64>,
+    target_dead: Set<blood.link.UnitId>,
+    store: blood.query.CloseBodyStore,
+) -> (Vec<BufUnitFacts>, Vec<Vec<u32>>) needs { std.os.Libc } fails { EmitFault } {
+    let n = all.len
+    let facts: Vec<BufUnitFacts> = Vec.with_capacity(n)
+    let ref_idxs: Vec<Vec<u32>> = Vec.with_capacity(n)
+    let idxs: Vec<u64> = Vec.with_capacity(BUF_LAZY_BATCH)
+    let lo: u64 = 0u64
+    while lo < n {
+        let hi = std.num.min<u64>(lo + BUF_LAZY_BATCH, n)
+        idxs.clear()
+        for i in lo..hi { idxs.push(i) }
+        let loaded = emit_buf_load_batch(all, idxs.view_of(), store)?
+        for k in 0u64..idxs.len() {
+            let fu = all[idxs[k]]
+            let dec = emit_buf_decode_loaded(fu, std.mem.take(mut loaded[k]), rt_by_name)?
+            let (uf, ridx) = emit_buf_unit_facts(dec, fu.counted, idx_of_id, target_dead)
+            facts.push(move uf)
+            ref_idxs.push(move ridx)
+        }
+        lo = hi
+    }
+    (facts, ref_idxs)
+}
+
+priv fn emit_direct_clean_masks_lazy(
+    all: [DirectFnUnit],
+    ids: Vec<blood.link.UnitId>,
+    facts: Vec<BufUnitFacts>,
+    ref_idxs: Vec<Vec<u32>>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+    no_buf_noms: Set<blood.link.LayoutId>,
+    store: blood.query.CloseBodyStore,
+) -> (Map<blood.link.UnitId, u64>, Vec<u64>) needs { std.os.Libc } fails { EmitFault } {
+    let n = ids.len()
+    let seeds: Vec<u64> = [facts[i].seed for i in 0..n]
+    let clean_arr: Vec<u64> = Vec.with_capacity(n + 1u64)
+    for i in 0..n { clean_arr.push(seeds[i]) }
+    clean_arr.push(std.u64.MAX)
+    let (rev_off, rev_edges) = emit_buf_rev_callers(seeds, facts)
+    let dirty: Vec<u64> = []
+    let in_dirty: Vec<bool> = Vec.filled(n, false)
+    let wave: Vec<u64> = [i for i in 0..n if seeds[i] != 0u64]
+    while !wave.is_empty() {
+        let lo: u64 = 0u64
+        while lo < wave.len() {
+            let hi = std.num.min<u64>(lo + BUF_LAZY_BATCH, wave.len())
+            let part = wave.view_of()[lo..hi]
+            let loaded = emit_buf_load_batch(all, part, store)?
+            for k in 0u64..part.len {
+                let i = part[k]
+                let cur = clean_arr[i]
+                if cur == 0u64 { continue }
+                let fu = all[i]
+                let dec = emit_buf_decode_loaded(fu, std.mem.take(mut loaded[k]), rt_by_name)?
+                let no_buf = emit_ref_no_buf(dec.refs.view_of(), no_buf_noms)
+                let defs = compiler.buf_fresh_defs(dec.function)
+                let next = cur & compiler.buf_clean_param_mask_in_dense(
+                    dec.function, dec.types.view_of(), no_buf.view_of(), cur, defs,
+                    ref_idxs[i].view_of(), clean_arr.view_of(),
+                )
+                if next != cur {
+                    clean_arr[i] = next
+                    emit_buf_dirty_callers(rev_off, rev_edges, i, n, clean_arr, mut in_dirty, mut dirty)
+                }
+            }
+            lo = hi
+        }
+        wave = move dirty
+        dirty = []
+        for wi in wave { in_dirty[wi] = false }
+    }
+    let clean_n: u64 = 0u64
+    for i in 0..n { if clean_arr[i] != 0u64 { clean_n += 1u64 } }
+    let clean = Map.with_capacity<blood.link.UnitId, u64>(clean_n)
+    for i in 0..n { if clean_arr[i] != 0u64 { clean.insert(ids[i], clean_arr[i]) } }
+    (clean, clean_arr)
+}
+
+/// Streaming closed-world buffer-fact analysis backed by `CloseBodyStore`. Matches
+/// `emit_direct_global_buf_facts_streaming` while keeping decoded and packed bodies bounded to
+/// `BUF_LAZY_BATCH` units at a time.
+priv fn emit_direct_global_buf_facts_lazy_streaming(
+    graph: BufFactsGraph,
+    inp: DirectEmitInput,
+    walks_all: bool,
+    maps: BufFactsNodeMaps,
+    store: blood.query.CloseBodyStore,
+) -> Option<GlobalBufFacts> needs { std.os.Libc } fails { EmitFault } {
+    let plan = graph.plan
+    let all = graph.all
+    let bucket_of_id = graph.bucket_of_id
+    let rt_by_name = graph.rt_by_name
+    if !emit_buf_facts_enabled(inp, walks_all, all.len) {
+        return Option.None
+    }
+    let n = all.len
+    if !maps.has_maps {
+        let built_idx = Map.with_capacity<blood.link.UnitId, u64>(n)
+        for i in 0..n { built_idx.insert(all[i].id, i) }
+        let (built_def, built_memo) = emit_direct_node_maps(plan)
+        return emit_direct_global_buf_facts_lazy_streaming(
+            graph, inp, walks_all,
+            BufFactsNodeMaps { idx_of_id: built_idx, by_def: built_def, by_memo: built_memo, has_maps: true },
+            store,
+        )?
+    }
+    let idx_of_id = maps.idx_of_id
+    if idx_of_id.len() != n { return Option.None }
+    let by_def = maps.by_def
+    let by_memo = maps.by_memo
+    let ids: Vec<blood.link.UnitId> = [all[i].id for i in 0..n]
+    let Option.Some(external) = emit_buf_external_units_with(
+        plan, inp.table, idx_of_id, by_def, by_memo, inp.target_dead_units,
+    ) else { return Option.None }
+    let no_buf_noms = emit_no_buf_nominals_slice(inp.table.nominals.view_of())
+    let (ufacts, ref_idxs) = emit_buf_scan_facts_lazy(
+        all, rt_by_name, idx_of_id, inp.target_dead_units, store,
+    )?
+    let (clean, clean_arr) = emit_direct_clean_masks_lazy(
+        all, ids, ufacts, ref_idxs, rt_by_name, no_buf_noms, store,
+    )?
+    let sensitive_flag: Vec<bool> = Vec.filled(n, false)
+    let BufNsSeeds { seed_ns, ns, seed_ns_arr, ns_arr, inout_map } =
+        emit_buf_seed_never_static(ids, ufacts, bucket_of_id, external, mut sensitive_flag)
+    ufacts = []
+    let guards: Vec<(blood.Hash, blood.Hash)> = if ns.len() > 0u64 {
+        let ns_cands: Vec<u64> = [
+            i for i in 0..n if emit_buf_refs_any_nz(ref_idxs[i].view_of(), seed_ns_arr.view_of())
+        ]
+        // Pass 1: drop fn-value seeds.
+        let has_fn_val = Set.new<blood.link.UnitId>()
+        let lo: u64 = 0u64
+        while lo < ns_cands.len() {
+            let hi = std.num.min<u64>(lo + BUF_LAZY_BATCH, ns_cands.len())
+            let part = ns_cands.view_of()[lo..hi]
+            let loaded = emit_buf_load_batch(all, part, store)?
+            for k in 0u64..part.len {
+                let i = part[k]
+                let dec = emit_buf_decode_loaded(all[i], std.mem.take(mut loaded[k]), rt_by_name)?
+                for tid in emit_buf_seeded_fn_values(dec, ref_idxs[i].view_of(), seed_ns, seed_ns_arr.view_of()) {
+                    ns.insert(tid, 0u64)
+                    has_fn_val.insert(tid)
+                    sensitive_flag[i] = true
+                }
+            }
+            lo = hi
+        }
+        for tid in has_fn_val.items_view() {
+            if idx_of_id.get_cloned(tid) is Option.Some(ti) { ns_arr[ti] = 0u64 }
+        }
+        // Pass 2: collect initial never-static call sites and roots.
+        let sites = Map.new<blood.link.UnitId, u64>()
+        let init_own: Vec<u64> = Vec.filled(n, 0u64)
+        let init_roots: Vec<Vec<u32>> = [Vec.new<u32>() for _i in 0..n]
+        let local = Map.new<u64, u64>()
+        lo = 0u64
+        while lo < ns_cands.len() {
+            let hi = std.num.min<u64>(lo + BUF_LAZY_BATCH, ns_cands.len())
+            let part = ns_cands.view_of()[lo..hi]
+            let loaded = emit_buf_load_batch(all, part, store)?
+            for k in 0u64..part.len {
+                let i = part[k]
+                let dec = emit_buf_decode_loaded(all[i], std.mem.take(mut loaded[k]), rt_by_name)?
+                let no_buf = emit_ref_no_buf(dec.refs.view_of(), no_buf_noms)
+                let defs = compiler.buf_fresh_defs(dec.function)
+                let own = ns_arr[i]
+                let roots = compiler.buf_never_static_roots_dense(
+                    dec.function, dec.types.view_of(), no_buf.view_of(), own, defs,
+                    ref_idxs[i].view_of(), clean_arr.view_of(),
+                )
+                if emit_buf_scan_ns_calls_idx(dec, ref_idxs[i].view_of(), seed_ns_arr.view_of(), ns_arr.view_of(), roots, mut local) {
+                    init_own[i] = own
+                    init_roots[i] = move roots
+                }
+            }
+            lo = hi
+        }
+        let lks = local.keys_view()
+        let lms = local.values_view()
+        for li in 0u64..lks.len() {
+            let ti = lks[li]
+            let m = lms[li]
+            let tid = ids[ti]
+            emit_buf_and_site(mut sites, tid, m)
+            let cur = ns_arr[ti]
+            if cur != 0u64 {
+                let next = cur & m
+                if next != cur {
+                    ns_arr[ti] = next
+                    ns.insert(tid, next)
+                }
+            }
+        }
+        // Pass 3: propagate drops to callers that carry candidate calls until fixpoint.
+        let has_cand_call: Vec<bool> = Vec.filled(n, false)
+        for ci in ns_cands.view_of() { has_cand_call[ci] = true }
+        let ns_dirty: Vec<u64> = []
+        let in_ns_dirty: Vec<bool> = Vec.filled(n, false)
+        for id in seed_ns.keys_view() {
+            let cur = ns.get_cloned(id) ?? 0u64
+            let next = cur & (sites.get_cloned(id) ?? 0u64)
+            if next != cur {
+                ns.insert(id, next)
+                if idx_of_id.get_cloned(id) is Option.Some(ci) {
+                    ns_arr[ci] = next
+                    if has_cand_call[ci] && !in_ns_dirty[ci] {
+                        in_ns_dirty[ci] = true
+                        ns_dirty.push(ci)
+                    }
+                }
+            }
+        }
+        while !ns_dirty.is_empty() {
+            let wave = move ns_dirty
+            ns_dirty = []
+            wave.sort_u64()
+            for wi in wave { in_ns_dirty[wi] = false }
+            lo = 0u64
+            while lo < wave.len() {
+                let hi = std.num.min<u64>(lo + BUF_LAZY_BATCH, wave.len())
+                let part = wave.view_of()[lo..hi]
+                let loaded = emit_buf_load_batch(all, part, store)?
+                for k in 0u64..part.len {
+                    let ci = part[k]
+                    let dec = emit_buf_decode_loaded(all[ci], std.mem.take(mut loaded[k]), rt_by_name)?
+                    let no_buf = emit_ref_no_buf(dec.refs.view_of(), no_buf_noms)
+                    let defs = compiler.buf_fresh_defs(dec.function)
+                    let own = ns_arr[ci]
+                    let ridx = ref_idxs[ci].view_of()
+                    let roots = compiler.buf_never_static_roots_dense(
+                        dec.function, dec.types.view_of(), no_buf.view_of(), own, defs,
+                        ridx, clean_arr.view_of(),
+                    )
+                    for bl in dec.function.blocks {
+                        for inst in bl.insts {
+                            if inst.op is compiler.BirOp.Call { callee, args, .. } {
+                                let ui = emit_buf_ref_target(ridx, callee)
+                                if ui != std.u32.MAX {
+                                    let ti = ui.to_u64()
+                                    let cur = ns_arr[ti]
+                                    if cur != 0u64 {
+                                        let next = cur & compiler.buf_never_static_args(args, roots)
+                                        if next != cur {
+                                            ns_arr[ti] = next
+                                            ns.insert(ids[ti], next)
+                                            if has_cand_call[ti] && !in_ns_dirty[ti] {
+                                                in_ns_dirty[ti] = true
+                                                ns_dirty.push(ti)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    init_own[ci] = own
+                    init_roots[ci] = move roots
+                }
+                lo = hi
+            }
+        }
+        emit_buf_mark_uncalled_sensitive_ref_idxs(
+            ref_idxs, idx_of_id, seed_ns, sites, has_fn_val, mut sensitive_flag,
+        )
+        // Pass 4: collect final guards and sensitive flags.
+        let out_guards: Vec<(blood.Hash, blood.Hash)> = []
+        let final_masks = BufNsMasks {
+            ns_arr: ns_arr.view_of(), seed_ns_arr: seed_ns_arr.view_of(), clean_arr: clean_arr.view_of(),
+        }
+        lo = 0u64
+        while lo < ns_cands.len() {
+            let hi = std.num.min<u64>(lo + BUF_LAZY_BATCH, ns_cands.len())
+            let part = ns_cands.view_of()[lo..hi]
+            let loaded = emit_buf_load_batch(all, part, store)?
+            for k in 0u64..part.len {
+                let i = part[k]
+                let dec = emit_buf_decode_loaded(all[i], std.mem.take(mut loaded[k]), rt_by_name)?
+                let no_buf = emit_ref_no_buf(dec.refs.view_of(), no_buf_noms)
+                let defs = compiler.buf_fresh_defs(dec.function)
+                let (sens, guard) = emit_buf_ns_final_unit(
+                    dec, ref_idxs[i].view_of(), no_buf.view_of(), defs, ids,
+                    init_own[i], init_roots[i], final_masks.ns_arr[i], final_masks,
+                )
+                if sens { sensitive_flag[i] = true }
+                if guard is Option.Some(gh) { out_guards.push((all[i].content, gh)) }
+            }
+            lo = hi
+        }
+        init_roots = []
+        out_guards
+    } else {
+        []
+    }
+    ref_idxs = []
+    if n >= 1024u64 && blood.query.release_should_trim(std.perf.rss_bytes()) {
+        let _ = std.rt.trim_heap()
+    }
+    let sensitive: Vec<blood.Hash> = []
+    for i in 0..n { if sensitive_flag[i] { sensitive.push(all[i].content) } }
+    emit_sort_hashes(mut sensitive)
+    guards.sort_by(|x: (blood.Hash, blood.Hash), y: (blood.Hash, blood.Hash)| -> Ordering { emit_hash_cmp(x.0, y.0) })
+    Option.Some(GlobalBufFacts { clean, never_static: ns, sensitive, guards, inout: inout_map })
+}
