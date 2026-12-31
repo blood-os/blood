@@ -33,11 +33,12 @@ concurrency:
 
 jobs:
   check:
-    # Runs on blacksmith-4vcpu-ubuntu-2404 with read-only contents and no secrets beyond the read-only
+    # Runs on a 4 vCPU runner (self-hosted via vars.BLOOD_RUNNER_4VCPU, else ubuntu-latest) with
+    # read-only contents and no secrets beyond the read-only
     # token seed.sh uses (no repo gate, matching bconform.yml). The blood-dev steps run
     # on private repositories and `anomalyco/blood`, skipping standalone external forks that do not
     # host pinned seed releases.
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

@@ -148,7 +148,7 @@ jobs:
   plan:
     name: Plan compiler release
     if: (github.event_name != 'workflow_dispatch' || inputs.mirror_tag == '') && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -731,7 +731,7 @@ jobs:
     name: Validate pending release notes (PR)
     needs: [plan]
     if: github.event_name == 'pull_request' && needs.plan.outputs.notes_only == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -763,7 +763,7 @@ jobs:
     name: Linux x86_64 compiler archive
     needs: [plan]
     if: github.event_name != 'pull_request' || needs.plan.outputs.notes_only != 'true'
-    runs-on: blacksmith-32vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_32VCPU || 'ubuntu-latest' }}
     timeout-minutes: 90
     outputs:
       manifest_digest: ${{ steps.digest.outputs.manifest_digest }}
@@ -980,7 +980,7 @@ jobs:
     name: Linux arm64 compiler archive
     needs: [plan]
     if: needs.plan.outputs.include_linux_arm64 == 'true' && (github.event_name != 'pull_request' || needs.plan.outputs.notes_only != 'true')
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_16VCPU || 'ubuntu-latest' }}
     timeout-minutes: 90
     outputs:
       manifest_digest: ${{ steps.digest.outputs.manifest_digest }}
@@ -1201,7 +1201,7 @@ jobs:
     name: macOS arm64 compiler archive
     needs: [plan]
     if: github.event_name != 'pull_request' || needs.plan.outputs.notes_only != 'true'
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: ${{ vars.BLOOD_RUNNER_6VCPU_MACOS || 'macos-15' }}
     timeout-minutes: 120
     outputs:
       manifest_digest: ${{ steps.digest.outputs.manifest_digest }}
@@ -1392,7 +1392,7 @@ jobs:
       needs.plan.result == 'success' &&
       needs.build.result == 'success' &&
       needs.plan.outputs.binsec_run == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -1536,7 +1536,7 @@ jobs:
       !cancelled() &&
       needs.plan.result == 'success' &&
       needs.build.result == 'success'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -1806,7 +1806,7 @@ jobs:
     name: Crypto constant-time gate (ctgrind ${{ matrix.cpu }}, lto=${{ matrix.lto }})
     needs: [plan, build]
     if: github.event_name != 'pull_request' || needs.plan.outputs.crypto_run != 'false'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 35
     permissions:
       contents: read
@@ -1898,7 +1898,7 @@ jobs:
     name: Crypto vector gate (Wycheproof, BLAKE3)
     needs: [plan, build]
     if: github.event_name != 'pull_request' || needs.plan.outputs.crypto_run != 'false'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -1993,7 +1993,7 @@ jobs:
     name: Crypto vector gate (X.509 Limbo)
     needs: [plan, build]
     if: github.event_name != 'pull_request' || needs.plan.outputs.crypto_run != 'false'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -2153,7 +2153,7 @@ jobs:
         (needs.plan.outputs.include_windows == 'true' && needs.windows.result == 'success') ||
         (needs.plan.outputs.include_windows != 'true' && needs.windows.result == 'skipped')
       )
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
       combined_digest: ${{ steps.verify.outputs.combined_digest }}
@@ -2398,7 +2398,7 @@ jobs:
         (inputs.mirror_tag != '' && !inputs.publish && needs.plan.result == 'skipped') ||
         (inputs.mirror_tag == '' && inputs.publish && needs.publish.result == 'success')
       )
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       channel: ${{ steps.check.outputs.channel }}
@@ -2559,7 +2559,7 @@ jobs:
       !cancelled() &&
       github.event_name == 'workflow_dispatch' &&
       (inputs.publish || inputs.mirror_tag != '')
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: none

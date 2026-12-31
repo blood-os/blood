@@ -63,7 +63,7 @@ env:
 jobs:
   resolve:
     name: Resolve tool, version and entry def
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
       tool: ${{ steps.resolve.outputs.tool }}
@@ -151,7 +151,7 @@ jobs:
   emit-win64-ir:
     name: Emit ${{ needs.resolve.outputs.main }} Win64 IR (Linux)
     needs: resolve
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - name: Checkout ${{ needs.resolve.outputs.sha }}

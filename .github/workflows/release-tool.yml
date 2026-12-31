@@ -99,7 +99,7 @@ env:
 
 jobs:
   plan:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     outputs:
       tools: ${{ steps.plan.outputs.tools }}
       windows: ${{ steps.plan.outputs.windows }}
@@ -120,7 +120,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJson(needs.plan.outputs.tools) }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -158,7 +158,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJson(needs.plan.outputs.tools) }}
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: ${{ vars.BLOOD_RUNNER_6VCPU_MACOS || 'macos-15' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -238,7 +238,7 @@ jobs:
     name: AUR package
     needs: [plan, publish]
     if: "!failure() && !cancelled() && needs.publish.result == 'success' && inputs.channel == 'stable'"
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     # Pinned to a Docker Hub manifest digest; refresh with the latest archlinux:base-devel digest when needed.
     container: archlinux:base-devel@sha256:754e5935939a70ad97ee24578ecab61bd0d04575d9d6ad0a4063bda57c825d36
     env:
@@ -272,7 +272,7 @@ jobs:
     name: Homebrew formula
     needs: [plan, publish]
     if: "!failure() && !cancelled() && needs.publish.result == 'success' && inputs.channel == 'stable'"
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: ${{ vars.BLOOD_RUNNER_6VCPU_MACOS || 'macos-15' }}
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       HOMEBREW_NO_AUTO_UPDATE: "1"

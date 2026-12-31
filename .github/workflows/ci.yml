@@ -16,7 +16,7 @@ name: ci
 # `skill-drift` (required in `ci-merge-gate` when in scope). `ci-merge-gate` is the single
 # required status check for branch protection and also runs on `merge_group` events.
 # A push to dev and the daily schedule run `stage1-build`, the two self-builds, and
-# `warm-apt-cache` (on a 4 vCPU / 16 GB `blacksmith-4vcpu-ubuntu-2404` runner); the daily
+# `warm-apt-cache` (on a 4 vCPU / 16 GB runner; `vars.BLOOD_RUNNER_4VCPU` or `ubuntu-latest`); the daily
 # schedule also runs `apps-check` (`bdev ci pkg-tests --all-pkgs`) and `clean-room`.
 # workflow_dispatch runs every job except `ci-merge-gate` and `warm-apt-cache`.
 #
@@ -34,6 +34,11 @@ name: ci
 #
 # Every job is gated to anomalyco/blood (or a manual dispatch), so forks and mirrors, which have
 # no access to these runners, do not queue it.
+#
+# Runner selection: Linux jobs run on the self-hosted runner label in vars.BLOOD_RUNNER_{4,8,16,32}VCPU
+# when that variable is set, and fall back to ubuntu-latest otherwise. macOS jobs use
+# vars.BLOOD_RUNNER_6VCPU_MACOS with a macos-15 fallback. Set a variable to one runner label
+# (for example `blood-4vcpu`); leave it unset to use GitHub-hosted runners.
 
 on:
   pull_request:
@@ -57,7 +62,7 @@ concurrency:
 jobs:
   check:
     if: (github.repository == 'anomalyco/blood' && (github.event_name != 'pull_request' || !github.event.pull_request.draft)) || github.event_name == 'workflow_dispatch'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -121,7 +126,7 @@ jobs:
   # rate limit. A manual dispatch runs every job.
   scope:
     if: (github.repository == 'anomalyco/blood' && ((github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.event_name == 'merge_group')) || github.event_name == 'workflow_dispatch'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -442,7 +447,7 @@ jobs:
     concurrency:
       group: warm-apt-cache-${{ github.ref }}
       cancel-in-progress: false
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - name: Check whether LLVM 23 apt cache already exists
@@ -478,7 +483,7 @@ jobs:
     name: install-test-macos
     needs: scope
     if: needs.scope.outputs.install_test == 'true'
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: ${{ vars.BLOOD_RUNNER_6VCPU_MACOS || 'macos-15' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -506,7 +511,7 @@ jobs:
         )) ||
         (github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev' && (github.event_name == 'push' || github.event_name == 'schedule'))
       )
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_16VCPU || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -836,7 +841,7 @@ jobs:
     name: compiler-build (PR blood binary, Linux)
     needs: [scope, stage1-build]
     if: needs.scope.outputs.compiler == 'true'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_8VCPU || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -980,7 +985,7 @@ jobs:
     name: compiler-tests (Stage-1 runs PR tests, Linux)
     needs: [scope, stage1-build]
     if: needs.scope.outputs.compiler == 'true' || needs.scope.outputs.pr_tests == 'true'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_16VCPU || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       # Native drive e2e tests compile scratch workspaces in parallel on the 16-vCPU runner; std/**
@@ -1192,7 +1197,7 @@ jobs:
         (needs.scope.result == 'success' && (needs.scope.outputs.compiler == 'true' || needs.scope.outputs.workspace_pkg == 'true' || needs.scope.outputs.api_diff == 'true')) ||
         (github.repository == 'anomalyco/blood' && github.ref == 'refs/heads/dev' && github.event_name == 'schedule')
       )
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_16VCPU || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       # Full checkout (no sparse-checkout) with fetch-depth 2 so HEAD^1 is available for
@@ -1450,7 +1455,7 @@ jobs:
         github.event_name == 'workflow_dispatch' ||
         (github.repository == 'anomalyco/blood' && github.event_name == 'schedule')
       )
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_8VCPU || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1504,7 +1509,7 @@ jobs:
         (needs.scope.result == 'success' && needs.scope.outputs.seed_check == 'true') ||
         github.event_name == 'workflow_dispatch'
       )
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_8VCPU || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1529,7 +1534,7 @@ jobs:
     name: ui-preview (wasm32 build + replay, Linux)
     needs: [scope, stage1-build]
     if: needs.scope.outputs.ui_preview == 'true'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_16VCPU || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1605,7 +1610,7 @@ jobs:
     name: everyday-bench (Linux)
     needs: [scope, stage1-build]
     if: needs.scope.outputs.everyday_bench == 'true' || needs.scope.outputs.compiler == 'true'
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_8VCPU || 'ubuntu-latest' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1659,7 +1664,7 @@ jobs:
   skill-drift:
     needs: [scope, stage1-build]
     if: ${{ !cancelled() && needs.scope.result == 'success' && needs.scope.outputs.skill_drift == 'true' && (needs.stage1-build.result == 'success' || needs.stage1-build.result == 'skipped') }}
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_8VCPU || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -1803,7 +1808,7 @@ jobs:
     concurrency:
       group: ci-k2-stage2-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref || github.run_id }}
       cancel-in-progress: false
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_8VCPU || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
       # Check out the full tree directly: PRs and workflow_dispatch reuse `blood-stage1` from
@@ -1941,7 +1946,7 @@ jobs:
     concurrency:
       group: ci-k2-stage2-macos-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref || github.run_id }}
       cancel-in-progress: false
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: ${{ vars.BLOOD_RUNNER_6VCPU_MACOS || 'macos-15' }}
     timeout-minutes: 120
     # Worker and pool counts default via compiler/drive_core/host.blood (RAM-aware since #1334) and
     # std/rt_sync.blood. Keeping BLOOD_WORKERS=1 serialized Stage 2 to 1/6 cores once #1334 aliased
@@ -2006,7 +2011,7 @@ jobs:
     name: ci-merge-gate
     needs: [check, scope, stage1-build, apps-check, compiler-build, compiler-tests, clean-room, seed-load-check, k2-stage2, k2-stage2-macos, skill-drift, ui-preview, everyday-bench, install-test-macos]
     if: always() && github.repository == 'anomalyco/blood' && ((github.event_name == 'pull_request' && !github.event.pull_request.draft) || github.event_name == 'merge_group')
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Verify required checks passed

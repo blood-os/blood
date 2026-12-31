@@ -100,13 +100,13 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 0. PR path scope (blacksmith-4vcpu-ubuntu-2404, ~3s): keeps `windows-pr` untouched for PRs
+  # 0. PR path scope (4 vCPU runner, ~3s): keeps `windows-pr` untouched for PRs
   #    that only touch pkg/, std/, or package/emit/link inputs for clean-room.
   # ---------------------------------------------------------------------------
   windows-scope:
     name: Windows PR scope
     if: inputs.release_sha == '' && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       windows_pr: ${{ steps.scope.outputs.windows_pr }}
@@ -865,7 +865,7 @@ jobs:
   cold-bootstrap-emit:
     name: Cold Bootstrap — Emit Win64 IR (Linux 32-vCPU)
     if: inputs.release_sha != '' || (github.event_name == 'workflow_dispatch' && inputs.cold_bootstrap)
-    runs-on: blacksmith-32vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_32VCPU || 'ubuntu-latest' }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -1941,7 +1941,7 @@ jobs:
     needs: [cold-bootstrap-emit, cold-bootstrap-package]
     # Explicit status check so a skipped sign-windows ancestor does not transitively skip this gate.
     if: ${{ !cancelled() && needs.cold-bootstrap-emit.result == 'success' && needs.cold-bootstrap-package.result == 'success' }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_4VCPU || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read

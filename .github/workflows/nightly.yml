@@ -63,7 +63,7 @@ jobs:
         github.event_name == 'workflow_dispatch' ||
         (github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository)
       )
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_16VCPU || 'ubuntu-latest' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -107,7 +107,7 @@ jobs:
         (github.event_name == 'workflow_dispatch' && (inputs.suite == 'all' || inputs.suite == 'full-tests' || inputs.suite == 'rss-stress')) ||
         (github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository)
       )
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_16VCPU || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - name: Install build tools
@@ -188,7 +188,7 @@ jobs:
     name: full-tests (${{ matrix.group }} ${{ matrix.shard }}/${{ matrix.total }})
     needs: [stage1-build, native-deps]
     if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'full-tests'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_16VCPU || 'ubuntu-latest' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -354,7 +354,7 @@ jobs:
     name: llvm-verify (BLOOD_VERIFY=1 libLLVM Release + Dev, Linux)
     needs: stage1-build
     if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'llvm-verify'
-    runs-on: blacksmith-32vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_32VCPU || 'ubuntu-latest' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -532,7 +532,7 @@ jobs:
     name: diff-fuzz (seeded cross-backend, Linux)
     needs: stage1-build
     if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'diff-fuzz'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_16VCPU || 'ubuntu-latest' }}
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 150 || 45 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -727,7 +727,7 @@ jobs:
     name: mutants (curated semantic mutations, Linux)
     needs: stage1-build
     if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'mutants')
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_16VCPU || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -811,7 +811,7 @@ jobs:
     name: bconform (freshly built apps/*, Linux)
     needs: stage1-build
     if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'bconform'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_16VCPU || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
       BLOOD_STD_STORE: '0'
@@ -901,7 +901,7 @@ jobs:
     name: rss-stress (large-pkg peak RSS + full lint, Linux)
     needs: [stage1-build, native-deps]
     if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'rss-stress'
-    runs-on: blacksmith-32vcpu-ubuntu-2404
+    runs-on: ${{ vars.BLOOD_RUNNER_32VCPU || 'ubuntu-latest' }}
     timeout-minutes: 60
     env:
       BLOOD_STD_STORE: '0'
