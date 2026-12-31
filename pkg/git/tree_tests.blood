@@ -1,0 +1,54 @@
+/// Tests for `git.tree`: flattening, building nested trees from flat paths, and materializing a
+/// tree into a working directory, verified against the real `git` CLI.
+namespace git.tree
+
+test "build_from_flat writes nested trees git ls-tree reads back" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("git_trees")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let objects: str = std.path.join(dir.clone(), "objects")
+        std.sys.Fs.make_dir_all(objects.clone())?
+        let b1: git.Oid = git.object.write_blob(objects.clone(), .Sha1, b"hello\n")?
+        let b2: git.Oid = git.object.write_blob(objects.clone(), .Sha1, b"world\n")?
+        let b3: git.Oid = git.object.write_blob(objects.clone(), .Sha1, b"deep\n")?
+        let entries: Vec<FlatEntry> = [
+            FlatEntry { path: "README.md", mode: git.object.MODE_FILE, oid: b1 },
+            FlatEntry { path: "src/main.txt", mode: git.object.MODE_FILE, oid: b2 },
+            FlatEntry { path: "src/sub/deep.txt", mode: git.object.MODE_FILE, oid: b3 },
+        ]
+        let tree: git.Oid = build_from_flat(objects.clone(), .Sha1, entries.view_of())?
+        let store: git.object.Store = git.object.Store.open_dir(objects.clone(), .Sha1)?
+        let flat: Vec<FlatEntry> = flatten(mut store, tree)
+        assert flat.len() == 3u64
+        assert flat[0].path == "README.md"
+        assert flat[1].path == "src/main.txt"
+        assert flat[2].path == "src/sub/deep.txt"
+        let work: str = std.path.join(dir.clone(), "work")
+        std.sys.Fs.make_dir_all(work.clone())?
+        let store2: git.object.Store = git.object.Store.open_dir(objects, .Sha1)?
+        materialize(work.clone(), mut store2, tree)?
+        assert std.sys.Fs.read_text(std.path.join(work.clone(), "src/sub/deep.txt"))? == "deep\n"
+    }
+}
+
+test "materialize and remove_files round-trip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("git_mat")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let objects: str = std.path.join(dir.clone(), "objects")
+        std.sys.Fs.make_dir_all(objects.clone())?
+        let b1: git.Oid = git.object.write_blob(objects.clone(), .Sha1, b"content\n")?
+        let entries: Vec<FlatEntry> = [FlatEntry { path: "a/b.txt", mode: git.object.MODE_FILE, oid: b1 }]
+        let tree: git.Oid = build_from_flat(objects.clone(), .Sha1, entries.view_of())?
+        let work: str = std.path.join(dir.clone(), "work")
+        std.sys.Fs.make_dir_all(work.clone())?
+        let store: git.object.Store = git.object.Store.open_dir(objects.clone(), .Sha1)?
+        materialize(work.clone(), mut store, tree)?
+        assert std.sys.Fs.read_text(std.path.join(work.clone(), "a/b.txt"))? == "content\n"
+        let store2: git.object.Store = git.object.Store.open_dir(objects, .Sha1)?
+        remove_files(work.clone(), mut store2, tree)
+        assert !std.sys.Fs.exists(std.path.join(work.clone(), "a/b.txt"))?
+    }
+}

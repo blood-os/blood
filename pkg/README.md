@@ -129,8 +129,9 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `abi`: C, Metal, WGSL and HLSL headers from Blood structs
 - `binfmt`: ELF, Mach-O, PE, archives and DWARF line tables
 - `blood_core`: shared types for assets, snapshots and caches
-- `git` (early): reads a local Git repository: index, objects, refs, history, diffs and status
-- `git.config` (early): lexes Git config bytes
+- `git` (early): reads and writes local Git repositories plus Git wire protocol and server handlers: index, objects, refs, packs, trees, history, diffs and status
+- `git.config` (early): lexes and edits Git config
+- `git.transport` (early): Git smart-HTTP client transport over `http`
 - `jni` (early): Java Native Interface bindings
 - `log`: where `std.Log` output goes: stderr, files or memory
 - `lua` (early): sandboxed Lua 5.1 interpreter

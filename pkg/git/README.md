@@ -1,18 +1,25 @@
 # git
 
-A modular, read-only local Git library in pure Blood (`caps: [.Env, .Fs]` for `walk` monotonicity; library functions need at most `std.sys.Fs`, no own FFI (`diff` and `walk` declare `ffi` and carry `allow_ffi: true`), zero `unsafe`, zero
-shell-outs). Every filesystem operation declares granular `needs { std.sys.Fs }`, pure decoders
-require no capabilities, and malformed or oversized inputs fail closed with typed errors.
+A modular local Git library in pure Blood (`caps: [.Env, .Fs]` for `walk` monotonicity; library
+functions need at most `std.sys.Fs`, no own FFI (`diff` and `walk` declare `ffi` and carry
+`allow_ffi: true`), zero `unsafe`, zero shell-outs). Covers local repository reading/writing and
+the Git wire protocol (pkt-line, protocol v0/v1/v2, upload-pack/receive-pack handlers). Every
+filesystem operation declares granular `needs { std.sys.Fs }`, pure decoders require no
+capabilities, and malformed or oversized inputs fail closed with typed errors. The smart-HTTP
+client transport is `git.transport` in `pkg/git/transport` (depends on `pkg/http`).
 
 ## Modules
 
 | Namespace | Files | Scope |
 |---|---|---|
-| `git` | `oid.blood`, `repo.blood` | `Oid` (SHA-1 & SHA-256), `ObjectFormat`, `ObjectKind`, `Error`, `Repo`, `discover`, `open`, `open_bare`, `Repo.object_format` |
+| `git` | `oid.blood`, `repo.blood`, `repo_config.blood` | `Oid` (SHA-1 & SHA-256), `ObjectFormat`, `ObjectKind`, `Error`, `Repo`, `discover`, `open`, `open_bare`, `init`, `object_format`, repo config/remote/git-dir file helpers |
 | `git.index` | `index/{format,parse,repo}.blood` | Bounded SIMD `.git/index` v2–v4 reader (SHA-1 & SHA-256, v4 prefix compression, optional OID/`mtime_ns`/`TREE` cache-tree capture, zero extra cost when path-only) |
-| `git.pack` | `pack.blood` | `.idx` v2 + `.pack` v2/v3 reader (`OBJ_OFS_DELTA`, `OBJ_REF_DELTA`), `apply_delta`, bounded depth/cycle checks, sliding read window for large packs, base cache |
-| `git.object` | `object.blood` | Loose + packed `Store`, header probing, blob/tree/commit/tag parsers, abbreviated OID prefix resolution |
-| `git.refs` | `refs.blood` | Loose refs, `packed-refs`, symbolic refs (cycle-bounded), worktree-aware per-worktree vs common refs |
+| `git.pack` | `pack.blood` | `.idx` v2 + `.pack` v2/v3 reader (`OBJ_OFS_DELTA`, `OBJ_REF_DELTA`), delta application, bounded depth/cycle checks, sliding read window and base cache; pack/idx v2 encoding, verification, installation, and thin-pack resolution |
+| `git.object` | `object.blood` | Loose + packed `Store`, header probing, blob/tree/commit/tag parsers, abbreviated OID prefix resolution; tree/commit/tag encoders and atomic loose-object writers (`write_blob`, `write_tree`, `write_commit`, `write_tag`) |
+| `git.refs` | `refs.blood` | Loose refs, `packed-refs`, symbolic refs (cycle-bounded), worktree-aware per-worktree vs common refs; atomic ref/symref writes, packed-ref deletion, branch/remote-tracking helpers |
+| `git.tree` | `tree.blood` | Tree flattening, nested tree building from flat paths, worktree materialization/removal |
+| `git.protocol` | `protocol/*.blood` | pkt-line framing and sideband, protocol v0/v1/v2 request/response codecs, capability parsing, server-side advertisements, `ls-refs`, fetch pack collection (`filter blob:none`), receive-pack unpack/ref updates, fast-forward validation |
+| `git.config` | `config/*.blood` | Fail-closed Git config byte lexer plus decoded `Config` entries, lookups, remotes, and pure value editing |
 | `git.rev` | `rev/lib.blood` | `rev_parse` (`@`, 6-rule ref lookup, OID prefix, `~N`, `^N`, `^{type}`, `rev:path`), `Walk` (`CommitDate`, `Topo`, `--first-parent`, `A..B`, `A...B`), `merge_base` |
 | `git.diff` | `diff.blood`, `diff/lfs.blood` | Tree-to-tree (skipping unchanged subtrees), tree-to-index, index-to-worktree (racy-git safe, pure-Blood `filter=lfs` v1 pointer matching), blob diff & unified patch rendering via `pkg/diff` |
 | `git.status` | `status.blood` | Staged, unstaged, unmerged conflicts, untracked (`-uall` / `-unormal`), and `.gitignore` / `.git/info/exclude` via `pkg/walk`'s pure `walk.Ignore` |
@@ -48,8 +55,10 @@ let entries: Vec<git.status.Entry> = git.status.status(repo, git.status.Options.
 
 ## Limits & non-goals
 
-- Read-only local Git only; no network/transport protocol (a future `pkg/git/transport/package.blood`
-  can layer transport independently when needed).
+- Network transport lives in the separate `git.transport` child package (`pkg/git/transport`), so
+  the core `git` package keeps its `Env`/`Fs` capability ceiling.
+- Server-side protocol handlers operate on a local `git.Repo`; HTTP routing and repository policy
+  stay in the caller.
 - Index extensions: optional uppercase extensions are skipped (with `TREE` cache-tree decoded on demand when `include_oids: true`); mandatory split-index (`link`) and
   sparse-directory (`sdir`) extensions are refused fail-closed with `git.index.Error.UnsupportedExtension`.
 - Pack indexes: `.idx` v2 (32-bit and 64-bit offsets); legacy `.idx` v1 and multi-pack-index

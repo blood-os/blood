@@ -1,0 +1,33 @@
+/// Tests for decoded `git.config.Config` parsing and pure value editing.
+namespace git.config
+
+test "parse decodes sections, subsections, bare keys, escapes and inline comments" {
+    let cfg: Config = parse(
+        "[core]\n\tbare\n\tfilemode = true\n[remote \"origin\"]\n\turl = https://example.com/x.git # comment\n[branch.main]\n\tremote = origin\n"
+    )?
+    assert cfg.get("core", "", "bare") == .Some("true")
+    assert cfg.get("core", "", "filemode") == .Some("true")
+    assert cfg.get_ci("CORE", "", "FileMode") == .Some("true")
+    assert cfg.get("remote", "origin", "url") == .Some("https://example.com/x.git")
+    assert cfg.get("branch", "main", "remote") == .Some("origin")
+    assert remotes(cfg) == [("origin", "https://example.com/x.git")]
+}
+
+test "parse unescapes quoted subsection names" {
+    let cfg: Config = parse("[remote \"a\\\"b\\\\c\"]\n\turl = u\n")?
+    assert cfg.get("remote", "a\"b\\c", "url") == .Some("u")
+}
+
+test "set_value replaces or appends and remove_section drops the block" {
+    let start: str = "[core]\n\tbare = false\n\n[remote \"origin\"]\n\turl = old\n"
+    let updated: str = set_value(start, Key { section: "remote", subsection: "origin", key: "url" }, "new")
+    let cfg1: Config = parse(updated)?
+    assert cfg1.get("remote", "origin", "url") == .Some("new")
+    let added: str = set_value(updated, Key { section: "user", key: "name" }, "Test")
+    let cfg2: Config = parse(added)?
+    assert cfg2.get("user", "", "name") == .Some("Test")
+    let without: str = remove_section(added, "remote", "origin")
+    let cfg3: Config = parse(without)?
+    assert cfg3.get("remote", "origin", "url") is .None
+    assert cfg3.get("user", "", "name") == .Some("Test")
+}

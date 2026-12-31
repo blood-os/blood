@@ -1,0 +1,98 @@
+/// Tests for Git packet-line framing in `git.protocol`.
+namespace git.protocol
+
+test "pkt-line encodes data, flush, delimiter and response-end packets" {
+    let out: Vec<u8> = []
+    pkt_append_line(mut out, "want abc")?
+    pkt_append_flush(mut out)
+    pkt_append_delimiter(mut out)
+    pkt_append_response_end(mut out)
+    assert std.bytes.to_str(out.view_of())? == "000dwant abc\n000000010002"
+}
+
+test "pkt-line round-trips through the decoder" {
+    let out: Vec<u8> = []
+    pkt_append_line(mut out, "command=ls-refs")?
+    pkt_append_delimiter(mut out)
+    pkt_append_line(mut out, "symrefs")?
+    pkt_append_flush(mut out)
+    let packets: Vec<Packet> = pkt_decode_all(out.view_of())?
+    assert packets.len() == 4u64
+    assert packets[0] is Packet.Data { data } && std.bytes.to_str(data)?
+        == "command=ls-refs\n"
+    assert packets[1] is Packet.Delimiter
+    assert packets[2] is Packet.Data { data: _ }
+    assert packets[3] is Packet.Flush
+}
+
+test "pkt-line rejects an empty data packet and overlong payloads" {
+    let out: Vec<u8> = []
+    let empty_refused: bool = try {
+        pkt_append_data(mut out, b"")?
+        false
+    } catch {
+        PktError.BadLength { .. } => true,
+        _ => false,
+    }
+    assert empty_refused
+    let big: Vec<u8> = Vec.filled<u8>(PKT_MAX_DATA_LEN + 1u64, 65u8)
+    let big_refused: bool = try {
+        pkt_append_data(mut out, big.view_of())?
+        false
+    } catch {
+        PktError.BadLength { .. } => true,
+        _ => false,
+    }
+    assert big_refused
+}
+
+test "pkt-line decoder returns none at clean end and fails on bad length" {
+    let dec: PktDecoder = PktDecoder.new()
+    assert dec.next(b"")?
+        is .None
+    let bad: bool = try {
+        let dec2: PktDecoder = PktDecoder.new()
+        let _ = dec2.next(b"zzzz")?
+        false
+    } catch {
+        PktError.BadLength { .. } => true,
+        _ => false,
+    }
+    assert bad
+    let short: bool = try {
+        let dec3: PktDecoder = PktDecoder.new()
+        let _ = dec3.next(b"0008abc")?
+        false
+    } catch {
+        PktError.TooShort { .. } => true,
+        _ => false,
+    }
+    assert short
+}
+
+test "sideband packets decode channel and payload" {
+    let out: Vec<u8> = []
+    pkt_append_sideband(mut out, Channel.PackData, b"PACK")?
+    pkt_append_sideband(mut out, Channel.Progress, b"done\n")?
+    pkt_append_sideband(mut out, Channel.Error, b"boom")?
+    let packets: Vec<Packet> = pkt_decode_all(out.view_of())?
+    assert packets.len() == 3u64
+    let first: Option<(Channel, Vec<u8>)> = packet_sideband(packets[0])
+    assert first is .Some((ch, data)) && ch is Channel.PackData && std.bytes.to_str(data)?
+        == "PACK"
+    let second: Option<(Channel, Vec<u8>)> = packet_sideband(packets[1])
+    assert second is .Some((ch, data)) && ch is Channel.Progress && std.bytes.to_str(data)?
+        == "done\n"
+    let third: Option<(Channel, Vec<u8>)> = packet_sideband(packets[2])
+    assert third is .Some((ch, _)) && ch is Channel.Error
+}
+
+test "ERR packets surface their message" {
+    let out: Vec<u8> = []
+    pkt_append_line(mut out, "ERR repository not found")?
+    let packets: Vec<Packet> = pkt_decode_all(out.view_of())?
+    assert packet_error_text(packets[0]) == .Some("repository not found")
+    let plain: Packet = Packet.Data { data: std.bytes.of_str("hello") }
+    assert packet_error_text(plain)
+        is .None
+}

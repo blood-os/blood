@@ -1,0 +1,114 @@
+/// Repository-level Git config reading/writing and arbitrary `<git_dir>` metadata files.
+namespace git
+
+/// Upper bound on `<common_dir>/config` read for decoded config helpers (1 MiB).
+priv const MAX_DECODED_CONFIG_BYTES: u64 = 1_048_576u64
+
+/// Reads `<common_dir>/config` as a decoded `git.config.Config`; missing or malformed files
+/// yield an empty config.
+pub fn repo_config(repo: Repo) -> git.config.Config needs { std.sys.Fs } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let path: str = std.path.join_in(flavor, repo.common_dir, "config")
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(path, MAX_DECODED_CONFIG_BYTES)?
+    } catch {
+        _ => return git.config.Config { entries: [] },
+    }
+    let text: str = try {
+        std.bytes.to_str(raw.view_of())?
+    } catch {
+        _ => return git.config.Config { entries: [] },
+    }
+    try {
+        git.config.parse(text)?
+    } catch {
+        _ => git.config.Config { entries: [] },
+    }
+}
+
+/// Writes `section.subsection.key = value` into `<common_dir>/config` atomically.
+pub fn set_repo_config(
+    repo: Repo, key: git.config.Key, value: str,
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let path: str = std.path.join_in(flavor, repo.common_dir, "config")
+    let text: str = try {
+        let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, MAX_DECODED_CONFIG_BYTES)?
+        std.bytes.to_str(raw.view_of())?
+    } catch {
+        _ => "",
+    }
+    let next: str = git.config.set_value(text, key, value)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(next).view_of())?
+}
+
+/// Sets (or replaces) the URL of remote `name` in `<common_dir>/config` and returns the old URL
+/// (`""` when newly added).
+pub fn set_remote_url(repo: Repo, name: str, url: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cfg: git.config.Config = repo_config(repo)
+    let old: str = cfg.get_ci("remote", name, "url") ?? ""
+    set_repo_config(repo, git.config.Key { section: "remote", subsection: name.clone(), key: "url" }, url)?
+    old
+}
+
+/// Removes the `[remote "<name>"]` section from `<common_dir>/config`, returning the removed URL
+/// or `.None` when the remote did not exist.
+pub fn remove_remote(repo: Repo, name: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let path: str = std.path.join_in(flavor, repo.common_dir, "config")
+    let raw: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(path, MAX_DECODED_CONFIG_BYTES)?
+    } catch {
+        _ => return .None,
+    }
+    let text: str = try {
+        std.bytes.to_str(raw.view_of())?
+    } catch {
+        _ => return .None,
+    }
+    let old: Option<str> = try {
+        let cfg: git.config.Config = git.config.parse(text)?
+        cfg.get_ci("remote", name, "url")
+    } catch {
+        _ => .None,
+    }
+    let removed: bool = try {
+        let cfg: git.config.Config = git.config.parse(text)?
+        let found: bool = for e in cfg.entries {
+            if std.text.eq_ignore_ascii_case(e.section, "remote") && e.subsection == name { break true }
+        } else { false }
+        found
+    } catch {
+        _ => false,
+    }
+    if !removed {
+        return .None
+    }
+    let next: str = git.config.remove_section(text, "remote", name)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(next).view_of())?
+    old
+}
+
+/// Writes `text` into `path` under `<git_dir>` after making parent directories.
+pub fn write_git_file(repo: Repo, rel: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let path: str = std.path.join_in(flavor, repo.git_dir, rel)
+    let parent: str = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound { .. } => repo.git_dir.clone(),
+    }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+}
+
+/// Reads a text file under `<git_dir>`, or `.None` when missing or not decodable as UTF-8.
+pub fn read_git_file(repo: Repo, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let path: str = std.path.join_in(flavor, repo.git_dir, rel)
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        _ => .None,
+    }
+}

@@ -1,0 +1,167 @@
+/// Git tree helpers: flattening a tree into `(path, mode, oid)` entries, building nested trees
+/// from flat paths, and materializing/removing trees in the working directory. Reading goes
+/// through `git.object.Store`; writes go through `git.object.write_*`.
+namespace git.tree
+
+/// One file-like entry of a tree, relative to the tree root.
+@derive(Eq, Show)
+pub struct FlatEntry {
+    pub path: str
+    pub mode: u32
+    pub oid: git.Oid
+}
+
+/// Flattens the tree `tree_oid` into file entries sorted by path, recursing into subtrees.
+pub fn flatten(mut store: git.object.Store, tree_oid: git.Oid) -> Vec<FlatEntry> needs { std.sys.Fs } {
+    let out: Vec<FlatEntry> = []
+    flatten_rec(mut store, tree_oid, "", mut out)
+    out.sort_by(|a: FlatEntry, b: FlatEntry| -> std.Ordering { a.path.cmp(b.path) })
+    out
+}
+
+priv fn flatten_rec(
+    mut store: git.object.Store, tree_oid: git.Oid, base: str, mut out: Vec<FlatEntry>,
+) needs { std.sys.Fs } {
+    let tree_opt: Option<git.object.Tree> = try {
+        .Some(store.read_tree(tree_oid)?)
+    } catch {
+        _ => .None,
+    }
+    let .Some(tree) = tree_opt else { return }
+    for e in tree.entries {
+        let path: str = if base.len() == 0u64 { e.name.clone() } else { "${base}/${e.name}" }
+        if e.is_dir() {
+            flatten_rec(mut store, e.oid, path, mut out)
+        } else if e.is_file() || e.is_symlink() || e.is_executable() {
+            out.push(FlatEntry { path, mode: e.mode, oid: e.oid })
+        }
+    }
+}
+
+/// Builds nested tree objects from flat entries and returns the root tree OID. Entries need not
+/// be sorted; tree entries are sorted by `git.object.encode_tree`.
+pub fn build_from_flat(
+    objects_dir: str, fmt: git.ObjectFormat, entries: [FlatEntry],
+) -> git.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root: Vec<FlatEntry> = []
+    for e in entries {
+        root.push(e.clone())
+    }
+    build_level(objects_dir, fmt, "", root.view_of())?
+}
+
+priv fn build_level(
+    objects_dir: str, fmt: git.ObjectFormat, dir: str, entries: [FlatEntry],
+) -> git.Oid needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prefix: str = if dir.len() == 0u64 { "" } else { "${dir}/" }
+    let tree_entries: Vec<git.object.TreeEntry> = []
+    let subdirs: Vec<str> = []
+    for e in entries {
+        if !std.text.starts_with(e.path, prefix) {
+            continue
+        }
+        let rest: str = e.path[prefix.len()..e.path.len()]
+        let slash: u64 = std.bytes.find_byte(rest, 0u64, rest.len(), '/')
+        if slash < rest.len() {
+            let sub: str = rest[0u64..slash].clone()
+            if !subdirs.contains(sub) {
+                subdirs.push(sub)
+            }
+        } else {
+            tree_entries.push(git.object.TreeEntry { mode: e.mode, name: rest.clone(), oid: e.oid })
+        }
+    }
+    let sub_oids: Vec<(str, git.Oid)> = []
+    for sub in subdirs {
+        let sub_prefix: str = "${prefix}${sub}"
+        let sub_entries: Vec<FlatEntry> = []
+        for e in entries {
+            if std.text.starts_with(e.path, "${sub_prefix}/") {
+                sub_entries.push(e.clone())
+            }
+        }
+        let sub_oid: git.Oid = build_level(objects_dir, fmt, sub_prefix, sub_entries.view_of())?
+        sub_oids.push((sub.clone(), sub_oid))
+    }
+    for (sub, sub_oid) in sub_oids {
+        tree_entries.push(git.object.TreeEntry { mode: 0o040000u32, name: sub.clone(), oid: sub_oid })
+    }
+    git.object.write_tree(objects_dir, fmt, tree_entries.view_of())?
+}
+
+/// Removes every working-tree file that `tree` tracks from `worktree`. Directories left empty
+/// are not pruned.
+pub fn remove_files(worktree: str, mut store: git.object.Store, tree_oid: git.Oid) needs { std.sys.Fs } {
+    let flat: Vec<FlatEntry> = flatten(mut store, tree_oid)
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    for e in flat {
+        let abs: str = std.path.join_in(flavor, worktree, e.path)
+        let _ = try {
+            std.sys.Fs.remove(abs)?
+            true
+        } catch {
+            _ => false,
+        }
+    }
+}
+
+/// Writes every entry of `tree_oid` under `worktree`, creating parent directories. Directories
+/// left empty after a previous materialization are not removed.
+pub fn materialize(
+    worktree: str, mut store: git.object.Store, tree_oid: git.Oid,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let flat: Vec<FlatEntry> = flatten(mut store, tree_oid)
+    for e in flat {
+        let abs: str = std.path.join_in(flavor, worktree, e.path)
+        match (try std.path.parent(abs)) {
+            .Ok(parent) => std.sys.Fs.make_dir_all(parent)?,
+            .Err { .. } => (),
+        }
+        let data: Vec<u8> = try {
+            store.read_blob(e.oid)?
+        } catch {
+            _ => continue,
+        }
+        if e.mode == git.object.MODE_SYMLINK {
+            let _ = try {
+                std.sys.Fs.remove(abs)?
+                true
+            } catch {
+                _ => false,
+            }
+            let target: str = std.text.from_utf8_lossy(data.view_of())
+            try {
+                std.sys.Fs.symlink(target, abs)?
+            } catch {
+                _ => (),
+            }
+        } else {
+            let _ = try {
+                std.sys.Fs.remove(abs)?
+                true
+            } catch {
+                _ => false,
+            }
+            if e.mode == git.object.MODE_EXEC {
+                let fd: std.os.Fd = try {
+                    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(abs), std.sys.OpenHow.CreateNew, 493u32)?
+                } catch {
+                    _ => continue,
+                }
+                let wrote: bool = try {
+                    std.sys.Fs.write_all(fd, data.view_of())?
+                    true
+                } catch {
+                    _ => false,
+                }
+                std.sys.Fs.close_quiet(move fd)
+                if !wrote {
+                    continue
+                }
+            } else {
+                std.sys.Fs.write_atomic(abs, data.view_of())?
+            }
+        }
+    }
+}

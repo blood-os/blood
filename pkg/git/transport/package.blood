@@ -1,0 +1,13 @@
+/// `git.transport`: Git smart-HTTP client transport over `http.Client` — remote URL parsing,
+/// `info/refs` advertisement and POST RPC helpers, ref listing, fetch, and push. The wire codecs
+/// live in the parent `git` package (`git.protocol`); this child package is the network layer.
+Package {
+    name: "git.transport"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "git", caps: [.Env, .Fs] }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}

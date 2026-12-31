@@ -1,0 +1,848 @@
+/// Git wire protocol (v0/v1/v2) for fetch and push: capability advertisement parsing, `ls-refs`,
+/// `fetch` request/response, and `git-receive-pack` update commands. Pure byte framing over
+/// [[Packet]].
+namespace git.protocol
+
+/// Wire-protocol failure (malformed framing, remote `ERR`, unsupported request, or a wrapped
+/// core `git.Error`).
+@derive(Eq, Show)
+pub enum Error {
+    /// A packet-line or protocol line was malformed.
+    BadPacket
+    /// An input ended before a complete packet or protocol section.
+    Truncated
+    /// The peer sent an `ERR` packet or remote error.
+    Remote { message: str }
+    /// A protocol capability, command, or filter is not supported.
+    Unsupported
+    /// A required object is missing.
+    ObjectNotFound
+    /// A fetch or push was rejected.
+    Rejected { message: str }
+    /// A wrapped core Git storage error.
+    Git { error: git.Error }
+    /// A pack could not be verified or resolved.
+    BadPack
+    /// A ref update or ref name was invalid.
+    BadRef
+    /// The object format did not match the expected format.
+    ObjectFormatMismatch
+    /// A value could not be decoded as UTF-8.
+    Malformed
+    /// A bounded input exceeded its limit.
+    TooLarge
+}
+
+/// One ref advertised by a server (`ls-refs` in v2, or the v0/v1 ref advertisement).
+@derive(Eq, Show)
+pub struct RemoteRef {
+    pub name: str
+    pub oid: git.Oid
+    pub symref_target: Option<str> = .None
+    pub peeled: Option<git.Oid> = .None
+    pub unborn: bool = false
+}
+
+/// Server capability advertisement. `version` is 2 for protocol v2, 1 or 0 otherwise.
+pub struct Capabilities {
+    pub version: u64 = 0u64
+    pub agent: str = ""
+    pub object_format: git.ObjectFormat = git.ObjectFormat.Sha1
+    pub ls_refs: bool = false
+    pub ls_refs_unborn: bool = false
+    pub fetch: bool = false
+    pub fetch_shallow: bool = false
+    pub fetch_filter: bool = false
+    pub fetch_wait_for_done: bool = false
+    pub fetch_sideband_all: bool = false
+    pub shallow: bool = false
+    pub filter: bool = false
+    pub ofs_delta: bool = false
+    pub thin_pack: bool = false
+    pub no_progress: bool = false
+    pub include_tag: bool = false
+    pub multi_ack: bool = false
+    pub multi_ack_detailed: bool = false
+    pub side_band: bool = false
+    pub side_band_64k: bool = false
+    pub report_status: bool = false
+    pub report_status_v2: bool = false
+    pub delete_refs: bool = false
+    pub atomic: bool = false
+    /// Every raw capability token as advertised.
+    pub raw: Vec<str> = []
+}
+
+/// The ref a server's capability line carries for v0/v1 `symref=HEAD:refs/heads/main`.
+pub struct SymrefHint {
+    pub name: str
+    pub target: str
+}
+
+/// Result of a fetch command: the pack bytes plus any refs the server reported.
+pub struct FetchReply {
+    pub pack: Vec<u8> = []
+    pub has_pack: bool = false
+    pub acks: Vec<str> = []
+    pub shallow: Vec<git.Oid> = []
+    pub unshallow: Vec<git.Oid> = []
+    pub wanted_refs: Vec<RemoteRef> = []
+    pub progress: str = ""
+    pub error_text: str = ""
+}
+
+/// One ref update command sent to `git-receive-pack`.
+pub struct PushCommand {
+    pub old_oid: git.Oid
+    pub new_oid: git.Oid
+    pub name: str
+}
+
+/// Result of a push: `unpack_ok` and per-ref status lines.
+pub struct PushReply {
+    pub unpack_ok: bool = true
+    pub unpack_message: str = ""
+    pub ref_status: Vec<(str, bool, str)> = []
+    pub progress: str = ""
+}
+
+/// Default capabilities requested for a v0/v1 fetch.
+pub const FETCH_CAPABILITIES_V1: str = "multi_ack_detailed side-band-64k ofs-delta no-progress include-tag"
+
+/// User-Agent string this implementation announces.
+pub const AGENT: str = "git/blood-0.1.0"
+
+/// Parses a protocol `object-format=<value>` capability token (`sha1`/`sha256`,
+/// case-insensitive), defaulting to `Sha1` when absent.
+pub fn object_format_from_capability(value: Option<str>) -> Option<git.ObjectFormat> {
+    match value {
+        .None => .Some(git.ObjectFormat.Sha1),
+        .Some(v) => {
+            if std.text.eq_ignore_ascii_case(v, "sha1") {
+                .Some(git.ObjectFormat.Sha1)
+            } else if std.text.eq_ignore_ascii_case(v, "sha256") {
+                .Some(git.ObjectFormat.Sha256)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// Capability spelling for `fmt`: `"sha1"` or `"sha256"`.
+pub fn object_format_token(fmt: git.ObjectFormat) -> str {
+    if fmt is git.ObjectFormat.Sha256 { "sha256" } else { "sha1" }
+}
+
+/// Builds an `ls-refs` v2 request body asking for `HEAD` and all refs, with peeling and symrefs.
+pub fn encode_ls_refs_request(fmt: git.ObjectFormat) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = append_opt(mut out, "command=ls-refs")
+    append_obj_format(mut out, fmt)
+    pkt_append_delimiter(mut out)
+    let _ = append_opt(mut out, "peel")
+    let _ = append_opt(mut out, "symrefs")
+    let _ = append_opt(mut out, "unborn")
+    let _ = append_opt(mut out, "ref-prefix HEAD")
+    let _ = append_opt(mut out, "ref-prefix refs/heads/")
+    let _ = append_opt(mut out, "ref-prefix refs/tags/")
+    let _ = append_opt(mut out, "ref-prefix refs/remotes/")
+    pkt_append_flush(mut out)
+    out
+}
+
+/// Builds an `ls-refs` v2 request with caller-supplied prefixes (empty means all refs).
+pub fn encode_ls_refs_request_with_prefixes(fmt: git.ObjectFormat, prefixes: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = append_opt(mut out, "command=ls-refs")
+    append_obj_format(mut out, fmt)
+    pkt_append_delimiter(mut out)
+    let _ = append_opt(mut out, "peel")
+    let _ = append_opt(mut out, "symrefs")
+    let _ = append_opt(mut out, "unborn")
+    for p in prefixes {
+        let _ = append_opt(mut out, "ref-prefix ${p}")
+    }
+    pkt_append_flush(mut out)
+    out
+}
+
+/// Appends a line packet, ignoring the (impossible for protocol lines) length error.
+priv fn append_opt(mut out: Vec<u8>, line: str) -> bool {
+    try {
+        pkt_append_line(mut out, line)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+/// Appends the `object-format=<fmt>` capability line for v2 commands.
+priv fn append_obj_format(mut out: Vec<u8>, fmt: git.ObjectFormat) {
+    let _ = append_opt(mut out, "object-format=${object_format_token(fmt)}")
+}
+
+/// Options for a `fetch` v2 request.
+pub struct FetchRequest {
+    pub wants: Vec<git.Oid> = []
+    pub haves: Vec<git.Oid> = []
+    pub done: bool = true
+    pub filter: str = ""
+    pub ofs_delta: bool = true
+    pub thin_pack: bool = true
+    pub include_tag: bool = false
+    pub no_progress: bool = false
+    pub deepen: Option<u64> = .None
+    pub object_format: git.ObjectFormat = git.ObjectFormat.Sha1
+}
+
+/// Encodes a v2 `fetch` command request.
+pub fn encode_fetch_v2_request(req: FetchRequest) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = append_opt(mut out, "command=fetch")
+    append_obj_format(mut out, req.object_format)
+    pkt_append_delimiter(mut out)
+    if req.thin_pack {
+        let _ = append_opt(mut out, "thin-pack")
+    }
+    if req.ofs_delta {
+        let _ = append_opt(mut out, "ofs-delta")
+    }
+    if req.no_progress {
+        let _ = append_opt(mut out, "no-progress")
+    }
+    if req.include_tag {
+        let _ = append_opt(mut out, "include-tag")
+    }
+    if req.deepen is .Some(d) {
+        let _ = append_opt(mut out, "deepen ${d}")
+    }
+    if req.filter.len() > 0u64 {
+        let _ = append_opt(mut out, "filter ${req.filter}")
+    }
+    for w in req.wants {
+        let _ = append_opt(mut out, "want ${w.to_hex()}")
+    }
+    for h in req.haves {
+        let _ = append_opt(mut out, "have ${h.to_hex()}")
+    }
+    if req.done {
+        let _ = append_opt(mut out, "done")
+    }
+    pkt_append_flush(mut out)
+    out
+}
+
+/// Encodes a v0/v1 fetch request: first want line carries capabilities, then vectors, flush,
+/// haves, and done.
+pub fn encode_fetch_v1_request(
+    req: FetchRequest, capabilities: str, fmt: git.ObjectFormat,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let caps: str = "${capabilities} object-format=${object_format_token(fmt)}"
+    let first: bool = true
+    for w in req.wants {
+        if first {
+            let _ = append_opt(mut out, "want ${w.to_hex()} ${caps}")
+            first = false
+        } else {
+            let _ = append_opt(mut out, "want ${w.to_hex()}")
+        }
+    }
+    if req.deepen is .Some(d) {
+        let _ = append_opt(mut out, "deepen ${d}")
+    }
+    if req.filter.len() > 0u64 {
+        let _ = append_opt(mut out, "filter ${req.filter}")
+    }
+    pkt_append_flush(mut out)
+    for h in req.haves {
+        let _ = append_opt(mut out, "have ${h.to_hex()}")
+    }
+    if req.done {
+        let _ = append_opt(mut out, "done")
+    }
+    out
+}
+
+/// Parses a v2 capability advertisement (the body of `GET info/refs?service=git-upload-pack`).
+/// Returns `.None` when the advertisement is v0/v1. A leading `# service=...` banner (sent by
+/// servers or proxies that always prepend it) and its flush are skipped before `version 2`.
+pub fn parse_v2_capabilities(body: [u8]) -> Option<Capabilities> {
+    let packets: Vec<Packet> = try {
+        pkt_decode_all(body)?
+    } catch {
+        _ => return .None,
+    }
+    if packets.len() == 0u64 {
+        return .None
+    }
+    let version_at: Option<u64> = for i in 0..packets.len() {
+        if packets[i] is Packet.Data { .. } {
+            if packet_text(packets[i]) is .Some(t) {
+                if t.trim() == "version 2" {
+                    break .Some(i)
+                }
+                if !std.text.starts_with(t.trim(), "# service=") {
+                    break .None
+                }
+            }
+        }
+    } else { .None }
+    let .Some(start) = version_at else { return .None }
+    let caps: Capabilities = Capabilities { version: 2u64 }
+    for i in start + 1..packets.len() {
+        if packets[i] is Packet.Data { .. } {
+            if packet_text(packets[i]) is .Some(line) {
+                apply_capability_line(mut caps, line.trim().clone())
+            }
+        }
+    }
+    .Some(caps)
+}
+
+/// Parses a v0/v1 ref advertisement (after any `# service=...` header block). `first_ref` and
+/// `caps` come from the NUL-separated capabilities on the first ref line; remaining refs follow.
+/// Returns `(capabilities, refs, symrefs)`.
+pub struct V1Advertisement {
+    pub caps: Capabilities,
+    pub refs: Vec<RemoteRef>,
+    pub symrefs: Vec<SymrefHint>,
+}
+
+/// Splits an advertisement body into the initial service banner (if any) and packet payloads.
+/// For HTTP smart v0/v1 the body starts with a `# service=...` packet followed by flush.
+pub fn parse_v1_advertisement(body: [u8]) -> V1Advertisement {
+    let packets: Vec<Packet> = try {
+        pkt_decode_all(body)?
+    } catch {
+        _ => return V1Advertisement { caps: Capabilities {}, refs: [], symrefs: [] },
+    }
+    let caps: Capabilities = Capabilities {}
+    let refs: Vec<RemoteRef> = []
+    let symrefs: Vec<SymrefHint> = []
+    let seen_service: bool = false
+    let first_ref: bool = true
+    for p in packets {
+        if p is Packet.Data { data } {
+            if !seen_service && data.len() > 0u64 && data[0u64] == '#' {
+                seen_service = true
+                continue
+            }
+            if data.len() == 0u64 {
+                continue
+            }
+            let maybe_ver: str = trim_line(std.text.from_utf8_lossy(data))
+            if !first_ref && caps.version == 0u64 && std.text.starts_with(maybe_ver, "version ") {
+                caps.version = 1u64
+                continue
+            }
+            let nul: u64 = std.bytes.find_byte(data, 0u64, data.len(), 0u8)
+            let ref_bytes: [u8] = if nul < data.len() { data[0u64..nul] } else { data.view_of() }
+            let cap_text: str = if nul < data.len() {
+                std.text.from_utf8_lossy(data[nul + 1u64..data.len()])
+            } else {
+                ""
+            }
+            let line: str = std.text.from_utf8_lossy(ref_bytes)
+            let trimmed: str = trim_line(line)
+            if trimmed.len() == 0u64 {
+                continue
+            }
+            if std.text.starts_with(trimmed, "shallow ") {
+                continue
+            }
+            let sp: u64 = std.bytes.find_byte(trimmed, 0u64, trimmed.len(), ' ')
+            if sp >= trimmed.len() {
+                continue
+            }
+            let hex: str = trimmed[0u64..sp].clone()
+            let name: str = trimmed[sp + 1u64..trimmed.len()].clone()
+            if first_ref {
+                apply_capability_tokens(mut caps, cap_text)
+                caps.version = 1u64
+                for tok in cap_text.split(" ") {
+                    if std.text.starts_with(tok, "symref=") {
+                        let rest: str = tok[7u64..tok.len()].clone()
+                        if colon_pos(rest) is .Some(ci) {
+                            symrefs.push(SymrefHint { name: rest[0u64..ci].clone(), target: rest[ci + 1u64..rest.len()].clone() })
+                        }
+                    }
+                }
+            }
+            first_ref = false
+            if name == "capabilities^{}" {
+                continue
+            }
+            if std.text.ends_with(name, "^{}") {
+                let base: str = name[0u64..name.len() - 3u64].clone()
+                if refs.len() > 0u64 {
+                    let last: u64 = refs.len() - 1u64
+                    if refs[last].name == base && git.Oid.try_from_hex(hex) is .Some(peeled) {
+                        refs[last].peeled = .Some(peeled)
+                    }
+                }
+                continue
+            }
+            if git.Oid.try_from_hex(hex) is .Some(oid) {
+                refs.push(RemoteRef { name, oid, symref_target: .None, peeled: .None, unborn: false })
+            }
+        }
+    }
+    for s in symrefs {
+        for i in 0..refs.len() {
+            if refs[i].name == s.name {
+                refs[i].symref_target = .Some(s.target.clone())
+            }
+        }
+    }
+    V1Advertisement { caps, refs, symrefs }
+}
+
+priv fn colon_pos(s: str) -> Option<u64> {
+    try {
+        .Some(std.text.find(s, ":")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+/// Parses one v2 capability line (`key` or `key=value` or `cmd=feature feature`).
+priv fn apply_capability_line(mut caps: Capabilities, line: str) -> bool {
+    caps.raw.push(line.clone())
+    let eq: u64 = std.bytes.find_byte(line, 0u64, line.len(), '=')
+    let key: str = if eq < line.len() { line[0u64..eq].clone() } else { line.clone() }
+    let value: str = if eq < line.len() { line[eq + 1u64..line.len()].clone() } else { "" }
+    match key {
+        "agent" => caps.agent = value,
+        "object-format" => {
+            if object_format_from_capability(.Some(value.clone())) is .Some(f) {
+                caps.object_format = f
+            }
+        },
+        "ls-refs" => {
+            caps.ls_refs = true
+            caps.ls_refs_unborn = feature_list_contains(value, "unborn")
+        },
+        "fetch" => {
+            caps.fetch = true
+            caps.fetch_shallow = feature_list_contains(value, "shallow")
+            caps.fetch_filter = feature_list_contains(value, "filter")
+            caps.fetch_wait_for_done = feature_list_contains(value, "wait-for-done")
+            caps.fetch_sideband_all = feature_list_contains(value, "sideband-all")
+        },
+        "receive-pack" => (),
+        "shallow" => caps.shallow = true,
+        "filter" => caps.filter = true,
+        "ofs-delta" => caps.ofs_delta = true,
+        "thin-pack" => caps.thin_pack = true,
+        "no-progress" => caps.no_progress = true,
+        "include-tag" => caps.include_tag = true,
+        "multi_ack" => caps.multi_ack = true,
+        "multi_ack_detailed" => caps.multi_ack_detailed = true,
+        "side-band" => caps.side_band = true,
+        "side-band-64k" => caps.side_band_64k = true,
+        "report-status" => caps.report_status = true,
+        "report-status-v2" => caps.report_status_v2 = true,
+        "delete-refs" => caps.delete_refs = true,
+        "atomic" => caps.atomic = true,
+        _ => (),
+    }
+    true
+}
+
+/// Applies space-separated v0/v1 capability tokens to `caps`.
+priv fn apply_capability_tokens(mut caps: Capabilities, text: str) -> bool {
+    for tok in text.split(" ") {
+        let t: str = tok.trim().clone()
+        if t.len() == 0u64 {
+            continue
+        }
+        let _ = apply_capability_line(mut caps, t)
+    }
+    true
+}
+
+/// Whether a space-separated feature list contains `word`.
+pub fn feature_list_contains(list: str, word: str) -> bool {
+    for part in list.split(" ") {
+        if part.trim() == word {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the UTF-8 text of a data packet (trailing LF stripped), or `.None` for control packets.
+pub fn packet_text(p: Packet) -> Option<str> {
+    if p is Packet.Data { data } {
+        return .Some(trim_line(std.text.from_utf8_lossy(data)))
+    }
+    .None
+}
+
+/// Strips trailing CR/LF from a protocol line.
+pub fn trim_line(line: str) -> str {
+    let end: u64 = line.len()
+    while end > 0u64 && (line.byte(end - 1u64) == '\n' || line.byte(end - 1u64) == '\r') {
+        end -= 1u64
+    }
+    if end == line.len() {
+        line.clone()
+    } else {
+        line[0u64..end].clone()
+    }
+}
+
+/// Parses an `ls-refs` v2 response into refs. Fails `Error.BadPacket` on malformed lines.
+pub fn parse_ls_refs_response(fmt: git.ObjectFormat, body: [u8]) -> Vec<RemoteRef> fails { Error } {
+    let packets: Vec<Packet> = try {
+        pkt_decode_all(body)?
+    } catch {
+        _ => fail Error.BadPacket,
+    }
+    let refs: Vec<RemoteRef> = []
+    for p in packets {
+        if p is Packet.Data { data } {
+            if data.len() == 0u64 {
+                continue
+            }
+            let text: str = trim_line(std.text.from_utf8_lossy(data))
+            if std.text.starts_with(text, "ERR ") {
+                fail Error.Remote { message: text[4u64..text.len()].clone() }
+            }
+            let sp: u64 = std.bytes.find_byte(text, 0u64, text.len(), ' ')
+            if sp >= text.len() {
+                fail Error.BadPacket
+            }
+            let id_text: str = text[0u64..sp].clone()
+            let rest_0: str = text[sp + 1u64..text.len()].clone()
+            let sp2: u64 = std.bytes.find_byte(rest_0, 0u64, rest_0.len(), ' ')
+            let name: str = if sp2 < rest_0.len() { rest_0[0u64..sp2].clone() } else { rest_0.clone() }
+            let attrs: str = if sp2 < rest_0.len() { rest_0[sp2 + 1u64..rest_0.len()].clone() } else { "" }
+            let mut_ref: RemoteRef = RemoteRef {
+                name,
+                oid: git.Oid.zero(fmt),
+                symref_target: .None,
+                peeled: .None,
+                unborn: false,
+            }
+            if id_text == "unborn" {
+                mut_ref.unborn = true
+                mut_ref.oid = git.Oid.zero(fmt)
+            } else {
+                let .Some(oid) = git.Oid.try_from_hex(id_text) else {
+                    fail Error.BadPacket
+                }
+                mut_ref.oid = oid
+            }
+            for attr in attrs.split(" ") {
+                if std.text.starts_with(attr, "symref-target:") {
+                    mut_ref.symref_target = .Some(attr[14u64..attr.len()].clone())
+                } else if std.text.starts_with(attr, "peeled:") {
+                    if git.Oid.try_from_hex(attr[7u64..attr.len()]) is .Some(peeled) {
+                        mut_ref.peeled = .Some(peeled)
+                    }
+                }
+            }
+            refs.push(mut_ref)
+        }
+    }
+    refs
+}
+
+/// Parses a v2 `fetch` response body into acknowledgements, shallow updates, wanted refs and the
+/// pack bytes (demultiplexing sideband channel 1 into `pack`, collecting channel 2 progress and
+/// failing on channel 3 errors).
+pub fn parse_fetch_v2_response(fmt: git.ObjectFormat, body: [u8]) -> FetchReply fails { Error } {
+    let packets: Vec<Packet> = try {
+        pkt_decode_all(body)?
+    } catch {
+        _ => fail Error.BadPacket,
+    }
+    let reply: FetchReply = FetchReply {}
+    let section: u64 = 0u64 // 0 = header, 1 = acks, 2 = shallow, 3 = wanted-refs, 4 = packfile
+    let pack_raw: Vec<u8> = []
+    for p in packets {
+        match p {
+            Packet.Flush => (),
+            Packet.Delimiter => (),
+            Packet.ResponseEnd => (),
+            Packet.Data { data } => {
+                if data.len() == 0u64 {
+                    continue
+                }
+                if section == 0u64 {
+                    let text: str = trim_line(std.text.from_utf8_lossy(data))
+                    if text == "acknowledgments" {
+                        section = 1u64
+                        continue
+                    } else if text == "shallow-info" {
+                        section = 2u64
+                        continue
+                    } else if text == "wanted-refs" {
+                        section = 3u64
+                        continue
+                    } else if text == "packfile" {
+                        section = 4u64
+                        reply.has_pack = true
+                        continue
+                    } else if std.text.starts_with(text, "ERR ") {
+                        reply.error_text = text[4u64..text.len()].clone()
+                        fail Error.Remote { message: reply.error_text.clone() }
+                    } else {
+                        handle_fetch_line(mut reply, fmt, text)?
+                        continue
+                    }
+                }
+                if section == 1u64 || section == 2u64 || section == 3u64 {
+                    let text: str = trim_line(std.text.from_utf8_lossy(data))
+                    handle_fetch_line(mut reply, fmt, text)?
+                } else if section == 4u64 {
+                    if data.len() > 0u64 && (data[0u64] == 1u8 || data[0u64] == 2u8 || data[0u64] == 3u8) {
+                        match data[0u64] {
+                            1u8 => pack_raw.push_bytes(data[1u64..data.len()]),
+                            2u8 => reply.progress.push(std.text.from_utf8_lossy(data[1u64..data.len()])),
+                            3u8 => reply.error_text = std.text.from_utf8_lossy(data[1u64..data.len()]),
+                            _ => (),
+                        }
+                    } else {
+                        pack_raw.push_bytes(data.view_of())
+                    }
+                }
+            },
+        }
+    }
+    if section == 4u64 {
+        reply.pack = move pack_raw
+    }
+    if reply.error_text.len() > 0u64 && reply.pack.len() == 0u64 {
+        fail Error.Remote { message: reply.error_text.clone() }
+    }
+    reply
+}
+
+/// Parses one response line in a non-packfile fetch section.
+priv fn handle_fetch_line(mut reply: FetchReply, fmt: git.ObjectFormat, text: str) -> () fails { Error } {
+    if text.len() == 0u64 {
+        return
+    }
+    if std.text.starts_with(text, "ACK ") {
+        reply.acks.push(text.clone())
+        return
+    }
+    if text == "NAK" || text == "ready" {
+        reply.acks.push(text.clone())
+        return
+    }
+    if std.text.starts_with(text, "shallow ") {
+        if git.Oid.try_from_hex(text[8u64..text.len()]) is .Some(oid) {
+            reply.shallow.push(oid)
+        }
+        return
+    }
+    if std.text.starts_with(text, "unshallow ") {
+        if git.Oid.try_from_hex(text[10u64..text.len()]) is .Some(oid) {
+            reply.unshallow.push(oid)
+        }
+        return
+    }
+    if std.text.starts_with(text, "ERR ") {
+        fail Error.Remote { message: text[4u64..text.len()].clone() }
+    }
+    let sp: u64 = std.bytes.find_byte(text, 0u64, text.len(), ' ')
+    if sp < text.len() && sp == fmt.hex_len() {
+        if git.Oid.try_from_hex(text[0u64..sp]) is .Some(oid) {
+            reply.wanted_refs.push(RemoteRef {
+                name: text[sp + 1u64..text.len()].clone(),
+                oid,
+                symref_target: .None,
+                peeled: .None,
+                unborn: false,
+            })
+            return
+        }
+    }
+    ()
+}
+
+/// Parses a v0/v1 fetch response: ACK/NAK lines, shallow updates, then sideband pack data.
+pub fn parse_fetch_v1_response(fmt: git.ObjectFormat, body: [u8]) -> FetchReply fails { Error } {
+    let packets: Vec<Packet> = try {
+        pkt_decode_all(body)?
+    } catch {
+        _ => fail Error.BadPacket,
+    }
+    let reply: FetchReply = FetchReply {}
+    let pack_raw: Vec<u8> = []
+    let in_pack: bool = false
+    for p in packets {
+        match p {
+            Packet.Data { data } => {
+                if data.len() == 0u64 {
+                    continue
+                }
+                if !in_pack && (data[0u64] == 1u8 || data[0u64] == 2u8 || data[0u64] == 3u8) {
+                    let sideband: bool = is_v1_sideband_byte(data[0u64])
+                    if sideband {
+                        in_pack = true
+                    }
+                }
+                if in_pack {
+                    if data[0u64] == 1u8 {
+                        pack_raw.push_bytes(data[1u64..data.len()])
+                    } else if data[0u64] == 2u8 {
+                        reply.progress.push(std.text.from_utf8_lossy(data[1u64..data.len()]))
+                    } else if data[0u64] == 3u8 {
+                        reply.error_text = std.text.from_utf8_lossy(data[1u64..data.len()])
+                    } else {
+                        pack_raw.push_bytes(data.view_of())
+                    }
+                } else {
+                    let text: str = trim_line(std.text.from_utf8_lossy(data))
+                    if text == "ACK" || std.text.starts_with(text, "ACK ") || text == "NAK"
+                        || std.text.starts_with(text, "shallow ") || std.text.starts_with(text, "unshallow ")
+                    {
+                        handle_fetch_line(mut reply, fmt, text)?
+                    } else {
+                        if std.bytes.starts_with(data.view_of(), b"PACK") {
+                            in_pack = true
+                            reply.has_pack = true
+                            pack_raw.push_bytes(data.view_of())
+                        } else if std.text.starts_with(text, "ERR ") {
+                            fail Error.Remote { message: text[4u64..text.len()].clone() }
+                        }
+                    }
+                }
+            },
+            Packet.Flush => (),
+            Packet.Delimiter => (),
+            Packet.ResponseEnd => (),
+        }
+    }
+    if in_pack || pack_raw.len() > 0u64 {
+        reply.has_pack = true
+        reply.pack = move pack_raw
+    }
+    if reply.error_text.len() > 0u64 && reply.pack.len() == 0u64 {
+        fail Error.Remote { message: reply.error_text.clone() }
+    }
+    reply
+}
+
+priv fn is_v1_sideband_byte(b: u8) -> bool {
+    b == 1u8 || b == 2u8 || b == 3u8
+}
+
+/// Encodes a v0/v1 `git-receive-pack` request: update command lines (capabilities on the first),
+/// flush, then the raw pack bytes.
+pub fn encode_push_v1(
+    fmt: git.ObjectFormat, commands: [PushCommand], pack: [u8], caps: str,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(pack.len() + 256u64)
+    let full_caps: str = "${caps} object-format=${object_format_token(fmt)}"
+    let first: bool = true
+    for c in commands {
+        let line: str = if first {
+            "${c.old_oid.to_hex()} ${c.new_oid.to_hex()} ${c.name}\u{0}${full_caps}"
+        } else {
+            "${c.old_oid.to_hex()} ${c.new_oid.to_hex()} ${c.name}"
+        }
+        let _ = append_opt(mut out, line)
+        first = false
+    }
+    pkt_append_flush(mut out)
+    out.push_bytes(pack)
+    out
+}
+
+/// Parses a `git-receive-pack` report-status response (possibly wrapped in side-band-64k).
+pub fn parse_push_response(body: [u8]) -> PushReply fails { Error } {
+    let packets: Vec<Packet> = try {
+        pkt_decode_all(body)?
+    } catch {
+        _ => fail Error.BadPacket,
+    }
+    let reply: PushReply = PushReply {}
+    let sidebanded: bool = false
+    for p in packets {
+        if p is Packet.Data { data } {
+            if data.len() > 0u64 {
+                sidebanded = data[0u64] == 1u8 || data[0u64] == 2u8 || data[0u64] == 3u8
+                break
+            }
+        }
+    }
+    let inner: Vec<u8> = []
+    if sidebanded {
+        for p in packets {
+            if p is Packet.Data { data } {
+                if data.len() == 0u64 {
+                    continue
+                }
+                if data[0u64] == 1u8 {
+                    inner.push_bytes(data[1u64..data.len()])
+                } else if data[0u64] == 2u8 {
+                    reply.progress.push(std.text.from_utf8_lossy(data[1u64..data.len()]))
+                }
+            }
+        }
+        let status_packets: Vec<Packet> = try {
+            pkt_decode_all(inner.view_of())?
+        } catch {
+            _ => fail Error.BadPacket,
+        }
+        for p in status_packets {
+            apply_push_status_line(mut reply, p)
+        }
+    } else {
+        for p in packets {
+            apply_push_status_line(mut reply, p)
+        }
+    }
+    reply
+}
+
+/// Applies one report-status packet (`unpack ...`, `ok <ref>`, `ng <ref> <reason>`).
+priv fn apply_push_status_line(mut reply: PushReply, p: Packet) -> () {
+    if p is Packet.Data { data } {
+        if data.len() == 0u64 {
+            return
+        }
+        let text: str = trim_line(std.text.from_utf8_lossy(data))
+        if std.text.starts_with(text, "unpack ") {
+            let msg: str = text[7u64..text.len()].clone()
+            if msg == "ok" {
+                reply.unpack_ok = true
+            } else {
+                reply.unpack_ok = false
+                reply.unpack_message = msg
+            }
+        } else if std.text.starts_with(text, "ok ") {
+            reply.ref_status.push((text[3u64..text.len()].clone(), true, ""))
+        } else if std.text.starts_with(text, "ng ") {
+            let rest: str = text[3u64..text.len()].clone()
+            let sp: u64 = std.bytes.find_byte(rest, 0u64, rest.len(), ' ')
+            if sp < rest.len() {
+                reply.ref_status.push((rest[0u64..sp].clone(), false, rest[sp + 1u64..rest.len()].clone()))
+            } else {
+                reply.ref_status.push((rest, false, ""))
+            }
+        }
+    }
+}
+
+/// Finds a ref by exact name in `refs`.
+pub fn find_remote_ref(refs: [RemoteRef], name: str) -> Option<RemoteRef> {
+    for r in refs {
+        if r.name == name {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+/// Builds an empty `Capabilities` value (used when a server advertises no capabilities).
+pub fn empty_capabilities() -> Capabilities {
+    Capabilities {}
+}

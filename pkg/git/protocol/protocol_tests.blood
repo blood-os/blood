@@ -1,0 +1,318 @@
+/// Tests for `git.protocol` codecs against bytes produced by real `git`.
+namespace git.protocol
+
+/// A command with stdout captured (unlike `argv_command`, which drops stdout).
+priv fn proto_cmd(argv: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd: std.sys.Command = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.env = .Some(proto_env(""))
+    cmd
+}
+
+/// Isolated git environment (no global/system config, no commit signing, fixed identity) plus
+/// `GIT_PROTOCOL=version=<protocol>` when `protocol` is non-empty.
+priv fn proto_env(protocol: str) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if k == "GIT_CONFIG_GLOBAL" || k == "GIT_CONFIG_SYSTEM" || k == "GIT_CONFIG_NOSYSTEM"
+            || k == "GIT_AUTHOR_NAME" || k == "GIT_AUTHOR_EMAIL" || k == "GIT_COMMITTER_NAME"
+            || k == "GIT_COMMITTER_EMAIL" || k == "GIT_PROTOCOL" {
+            continue
+        }
+        env.push("${k}=${v}")
+    }
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    env.push("GIT_AUTHOR_NAME=Test")
+    env.push("GIT_AUTHOR_EMAIL=t@e")
+    env.push("GIT_COMMITTER_NAME=Test")
+    env.push("GIT_COMMITTER_EMAIL=t@e")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    if protocol.len() > 0u64 {
+        env.push("GIT_PROTOCOL=version=${protocol}")
+    }
+    env
+}
+
+/// Runs `git upload-pack --stateless-rpc` feeding `body` on stdin and returning raw stdout bytes.
+/// Output is redirected to a temporary file because `std.sys.Output.stdout` is lossy UTF-8 and
+/// pack bytes are binary.
+priv fn run_upload_pack(
+    repo: str, body: [u8], protocol: str, sink: str,
+) -> Vec<u8> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = proto_cmd(["git", "-C", repo.clone(), "upload-pack", "--stateless-rpc", "."])
+    cmd.stdout = std.sys.Stream.File { path: sink.clone() }
+    cmd.env = .Some(proto_env(protocol))
+    let child: std.sys.PipeChild = std.sys.spawn_stdin(cmd)?
+    let wr: Option<std.sys.IoError> = try {
+        child.write_all(body)?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    if wr is .Some(e) {
+        child.abort()
+        fail e
+    }
+    let _ = child.close()?
+    std.sys.Fs.read(sink)?
+}
+
+test "ls-refs v2 request encodes command, object-format, delimiter and arguments" {
+    let req: Vec<u8> = encode_ls_refs_request(.Sha1)
+    let text: str = std.bytes.to_str(req.view_of())?
+    assert std.text.starts_with(text, "0014command=ls-refs\n")
+    assert std.text.contains(text, "0001")
+    assert std.text.contains(text, "0017object-format=sha1\n")
+    assert std.text.contains(text, "0009peel\n")
+    assert std.text.contains(text, "000csymrefs\n")
+    assert std.text.ends_with(text, "0000")
+    let req256: Vec<u8> = encode_ls_refs_request(.Sha256)
+    assert std.text.contains(std.bytes.to_str(req256.view_of())?, "0019object-format=sha256\n")
+}
+
+test "parse_v2_capabilities reads a real Git upload-pack advertisement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("git_proto")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo: str = std.r#test.TempDir.path(tmp)
+        let _ = std.sys.Process.run(proto_cmd(["git", "init", "-q", "-b", "main", repo.clone()]))?
+        let cmd: std.sys.Command = proto_cmd(["git", "-C", repo.clone(), "upload-pack", "--advertise-refs", "."])
+        cmd.env = .Some(proto_env("2"))
+        let o: std.sys.Output = std.sys.Process.run_status(cmd)?
+        let raw: Vec<u8> = std.bytes.of_str(o.stdout)
+        let .Some(caps) = parse_v2_capabilities(raw.view_of()) else {
+            assert false
+            return
+        }
+        assert caps.version == 2u64
+        assert caps.ls_refs
+        assert caps.fetch
+        assert caps.object_format is git.ObjectFormat.Sha1
+        assert caps.agent.len() > 0u64
+    }
+}
+
+test "v2 fetch request encodes wants, haves, filter, done and flush" {
+    let oid: git.Oid = git.Oid.from_sha1([0x11u8; 20])
+    let have: git.Oid = git.Oid.from_sha1([0x22u8; 20])
+    let req: Vec<u8> = encode_fetch_v2_request(FetchRequest {
+        wants: [oid],
+        haves: [have],
+        done: true,
+        filter: "blob:none",
+        ofs_delta: true,
+        thin_pack: true,
+        include_tag: false,
+        no_progress: true,
+        deepen: .None,
+        object_format: .Sha1,
+    })
+    let text: str = std.bytes.to_str(req.view_of())?
+    assert std.text.contains(text, "0012command=fetch\n")
+    assert std.text.contains(text, "0017object-format=sha1\n")
+    assert std.text.contains(text, "0001")
+    assert std.text.contains(text, "000ethin-pack\n")
+    assert std.text.contains(text, "000eofs-delta\n")
+    assert std.text.contains(text, "0010no-progress\n")
+    assert std.text.contains(text, "0015filter blob:none\n")
+    assert std.text.contains(text, "0032want 1111111111111111111111111111111111111111\n")
+    assert std.text.contains(text, "0032have 2222222222222222222222222222222222222222\n")
+    assert std.text.contains(text, "0009done\n")
+    assert std.text.ends_with(text, "0000")
+}
+
+test "parse_fetch_v2_response parses a real Git upload-pack response including sideband pack" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("git_fetch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo: str = std.r#test.TempDir.path(tmp)
+        let _ = std.sys.Process.run(proto_cmd(["git", "init", "-q", "-b", "main", repo.clone()]))?
+        let _ = std.sys.Process.run(proto_cmd(["git", "-C", repo.clone(), "-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-qm", "empty tree"]))?
+        let rev: std.sys.Output = std.sys.Process.run(proto_cmd(["git", "-C", repo.clone(), "rev-parse", "HEAD"]))?
+        let oid: git.Oid = git.Oid.parse(std.text.trim(rev.stdout))?
+        let req: Vec<u8> = encode_fetch_v2_request(FetchRequest {
+            wants: [oid],
+            haves: [],
+            done: true,
+            filter: "",
+            ofs_delta: true,
+            thin_pack: true,
+            include_tag: false,
+            no_progress: true,
+            deepen: .None,
+            object_format: .Sha1,
+        })
+        let sink: str = std.path.join(repo, "fetch.out")
+        let raw: Vec<u8> = run_upload_pack(repo, req, "2", sink)?
+        let reply: FetchReply = parse_fetch_v2_response(.Sha1, raw.view_of())?
+        assert reply.has_pack
+        assert reply.pack.len() > 12u64
+        assert std.bytes.eq(reply.pack.view_of()[0u64..4u64], b"PACK")
+        let objs: Vec<git.pack.ResolvedObject> = git.pack.resolve_pack(.Sha1, reply.pack.view_of())?
+        let found: bool = false
+        for o in objs {
+            if o.oid == oid {
+                found = true
+            }
+        }
+        assert found
+    }
+}
+
+test "parse_fetch_v2_response parses a filter blob:none response from real Git" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("git_filter")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo: str = std.r#test.TempDir.path(tmp)
+        let _ = std.sys.Process.run(proto_cmd(["git", "init", "-q", "-b", "main", repo.clone()]))?
+        std.sys.Fs.write_atomic(std.path.join(repo, "a.txt"), std.bytes.of_str("hello\n").view_of())?
+        let _ = std.sys.Process.run(proto_cmd(["git", "-C", repo.clone(), "add", "a.txt"]))?
+        let _ = std.sys.Process.run(proto_cmd(["git", "-C", repo.clone(), "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "one"]))?
+        let _ = std.sys.Process.run(proto_cmd(["git", "-C", repo.clone(), "config", "uploadpack.allowFilter", "true"]))?
+        let rev: std.sys.Output = std.sys.Process.run(proto_cmd(["git", "-C", repo.clone(), "rev-parse", "HEAD"]))?
+        let oid: git.Oid = git.Oid.parse(std.text.trim(rev.stdout))?
+        let blob_rev: std.sys.Output = std.sys.Process.run(proto_cmd(["git", "-C", repo.clone(), "rev-parse", "HEAD:a.txt"]))?
+        let blob: git.Oid = git.Oid.parse(std.text.trim(blob_rev.stdout))?
+        let req: Vec<u8> = encode_fetch_v2_request(FetchRequest {
+            wants: [oid, blob],
+            haves: [],
+            done: true,
+            filter: "blob:none",
+            ofs_delta: true,
+            thin_pack: true,
+            include_tag: false,
+            no_progress: true,
+            deepen: .None,
+            object_format: .Sha1,
+        })
+        let sink: str = std.path.join(repo, "fetch.out")
+        let raw: Vec<u8> = run_upload_pack(repo, req, "2", sink)?
+        let reply: FetchReply = parse_fetch_v2_response(.Sha1, raw.view_of())?
+        assert reply.has_pack
+        let objs: Vec<git.pack.ResolvedObject> = git.pack.resolve_pack(.Sha1, reply.pack.view_of())?
+        let saw_blob: bool = false
+        for o in objs {
+            if o.oid == blob && o.kind is git.ObjectKind.Blob {
+                saw_blob = true
+            }
+        }
+        assert saw_blob
+    }
+}
+
+test "parse_v1_advertisement reads a real Git v0 advertisement with symref and object-format" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("git_v1")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo: str = std.r#test.TempDir.path(tmp)
+        let _ = std.sys.Process.run(proto_cmd(["git", "init", "-q", "-b", "main", repo.clone()]))?
+        let _ = std.sys.Process.run(proto_cmd(["git", "-C", repo.clone(), "-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-qm", "init"]))?
+        let cmd: std.sys.Command = proto_cmd(["git", "-C", repo.clone(), "upload-pack", "--advertise-refs", "."])
+        cmd.env = .Some(proto_env("0"))
+        let o: std.sys.Output = std.sys.Process.run_status(cmd)?
+        let raw: Vec<u8> = std.bytes.of_str(o.stdout)
+        let banner: Vec<u8> = []
+        pkt_append_line(mut banner, "# service=git-upload-pack")?
+        pkt_append_flush(mut banner)
+        banner.push_bytes(raw.view_of())
+        let adv: V1Advertisement = parse_v1_advertisement(banner.view_of())
+        assert adv.caps.version == 1u64
+        assert adv.caps.object_format is git.ObjectFormat.Sha1
+        assert adv.caps.side_band_64k
+        assert adv.caps.ofs_delta
+        assert adv.refs.len() >= 1u64
+        assert adv.symrefs.len() >= 1u64 && adv.symrefs[0].name == "HEAD" && adv.symrefs[0].target == "refs/heads/main"
+    }
+}
+
+test "parse_v1_advertisement reads a real Git SHA-256 advertisement" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("git_v1_256")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo: str = std.r#test.TempDir.path(tmp)
+        let _ = std.sys.Process.run(proto_cmd(["git", "init", "-q", "--object-format=sha256", "-b", "main", repo.clone()]))?
+        let _ = std.sys.Process.run(proto_cmd(["git", "-C", repo.clone(), "-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-qm", "init"]))?
+        let cmd: std.sys.Command = proto_cmd(["git", "-C", repo.clone(), "upload-pack", "--advertise-refs", "."])
+        cmd.env = .Some(proto_env("0"))
+        let o: std.sys.Output = std.sys.Process.run_status(cmd)?
+        let adv: V1Advertisement = parse_v1_advertisement(std.bytes.of_str(o.stdout).view_of())
+        assert adv.caps.object_format is git.ObjectFormat.Sha256
+        assert adv.refs.len() >= 1u64
+        assert adv.refs[0].oid.format() is git.ObjectFormat.Sha256
+    }
+}
+
+test "parse_fetch_v1_response extracts a sideband pack from a real Git v0 fetch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("git_v1_fetch")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo: str = std.r#test.TempDir.path(tmp)
+        let _ = std.sys.Process.run(proto_cmd(["git", "init", "-q", "-b", "main", repo.clone()]))?
+        let _ = std.sys.Process.run(proto_cmd(["git", "-C", repo.clone(), "-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-qm", "init"]))?
+        let rev: std.sys.Output = std.sys.Process.run(proto_cmd(["git", "-C", repo.clone(), "rev-parse", "HEAD"]))?
+        let oid: git.Oid = git.Oid.parse(std.text.trim(rev.stdout))?
+        let req: Vec<u8> = encode_fetch_v1_request(FetchRequest {
+            wants: [oid],
+            haves: [],
+            done: true,
+            filter: "",
+            ofs_delta: true,
+            thin_pack: true,
+            include_tag: true,
+            no_progress: true,
+            deepen: .None,
+            object_format: .Sha1,
+        }, FETCH_CAPABILITIES_V1, .Sha1)
+        let sink: str = std.path.join(repo, "fetch_v1.out")
+        let raw_v1: Vec<u8> = run_upload_pack(repo, req, "0", sink)?
+        let reply: FetchReply = parse_fetch_v1_response(.Sha1, raw_v1.view_of())?
+        assert reply.has_pack
+        let objs: Vec<git.pack.ResolvedObject> = git.pack.resolve_pack(.Sha1, reply.pack.view_of())?
+        assert objs.len() >= 1u64
+    }
+}
+
+test "encode_push_v1 writes command lines with capabilities, flush and raw pack" {
+    let old: git.Oid = git.Oid.zero(.Sha1)
+    let new: git.Oid = git.Oid.from_sha1([1u8; 20])
+    let commands: Vec<PushCommand> = [PushCommand { old_oid: old, new_oid: new, name: "refs/heads/main" }]
+    let pack: Vec<u8> = std.bytes.of_str("PACKdata")
+    let body: Vec<u8> = encode_push_v1(.Sha1, commands.view_of(), pack.view_of(), "report-status side-band-64k")
+    let _ = body.len()
+    let dec: PktDecoder = PktDecoder.new()
+    let first_pkt: Option<Packet> = dec.next(body.view_of())?
+    let second_pkt: Option<Packet> = dec.next(body.view_of())?
+    assert first_pkt is .Some(_) && second_pkt is .Some(_)
+    let first: str = packet_text(first_pkt ?? Packet.Flush) ?? ""
+    assert std.text.starts_with(first, "0000000000000000000000000000000000000000 0101010101010101010101010101010101010101 refs/heads/main")
+    assert std.text.contains(first, "report-status side-band-64k object-format=sha1")
+    assert second_pkt is .Some(Packet.Flush)
+    let tail: u64 = body.len() - pack.len()
+    assert std.bytes.eq(body.view_of()[tail..body.len()], b"PACKdata")
+}
+
+test "parse_push_response reads report-status lines, plain and sidebanded" {
+    let inner: Vec<u8> = []
+    pkt_append_line(mut inner, "unpack ok")?
+    pkt_append_line(mut inner, "ok refs/heads/main")?
+    pkt_append_line(mut inner, "ng refs/heads/other non-fast-forward")?
+    pkt_append_flush(mut inner)
+    let plain: PushReply = parse_push_response(inner.view_of())?
+    assert plain.unpack_ok
+    assert plain.ref_status.len() == 2u64
+    assert plain.ref_status[0] == ("refs/heads/main", true, "")
+    assert plain.ref_status[1] == ("refs/heads/other", false, "non-fast-forward")
+    let outer: Vec<u8> = []
+    pkt_append_sideband(mut outer, Channel.PackData, inner.view_of())?
+    pkt_append_sideband(mut outer, Channel.Progress, b"counting\n")?
+    pkt_append_flush(mut outer)
+    let sb: PushReply = parse_push_response(outer.view_of())?
+    assert sb.unpack_ok
+    assert sb.ref_status.len() == 2u64
+    assert sb.progress == "counting\n"
+    let bad: Vec<u8> = []
+    pkt_append_line(mut bad, "unpack index-pack failed")?
+    let bad_reply: PushReply = parse_push_response(bad.view_of())?
+    assert !bad_reply.unpack_ok && bad_reply.unpack_message == "index-pack failed"
+}

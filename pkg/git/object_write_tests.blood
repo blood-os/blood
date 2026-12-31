@@ -1,0 +1,112 @@
+/// Tests for object encoding, hashing, loose object writes, and tree writes in `git.object`.
+namespace git.object
+
+test "git object header and empty blob OIDs match Git for SHA-1 and SHA-256" {
+    assert std.bytes.to_str(object_header_bytes(.Blob, 0u64))?
+        == "blob 0\0"
+    let sha1: git.Oid = git.Oid.hash_object(.Sha1, .Blob, b"")
+    assert sha1.to_hex() == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    let sha256: git.Oid = git.Oid.hash_object(.Sha256, .Blob, b"")
+    assert sha256.to_hex() == "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"
+    assert git.ObjectFormat.Sha1.hex_len() == 40u64 && git.ObjectFormat.Sha256.hex_len() == 64u64
+    assert git.ObjectFormat.Sha1.hash_len() == 20u64 && git.ObjectFormat.Sha256.hash_len() == 32u64
+    assert git.Oid.zero(.Sha1).is_zero()
+    assert !sha1.is_zero()
+}
+
+test "tree encoding sorts directories as if named with a trailing slash" {
+    let entries: Vec<git.object.TreeEntry> = [
+        git.object.TreeEntry { mode: 0x81A4u32, name: "a.txt", oid: git.Oid.from_sha1([1u8; 20]) },
+        git.object.TreeEntry { mode: 0x4000u32, name: "a", oid: git.Oid.from_sha1([2u8; 20]) },
+    ]
+    let raw: Vec<u8> = encode_tree(.Sha1, entries.view_of())
+    let first_nul: u64 = std.bytes.find_byte(raw.view_of(), 0u64, raw.len(), 0u8)
+    assert first_nul == 12u64
+    assert std.bytes.eq(raw.view_of()[0u64..6u64], b"100644")
+    assert std.bytes.eq(raw.view_of()[7u64..12u64], b"a.txt")
+    let second_entry: u64 = first_nul + 1u64 + 20u64
+    assert std.bytes.eq(raw.view_of()[second_entry..second_entry + 5u64], b"40000")
+    assert std.bytes.to_str(raw.view_of()[second_entry + 6u64..second_entry + 7u64])?
+        == "a"
+    assert tree_mode_text(0x4000u32) == "40000"
+    assert tree_mode_text(0x81A4u32) == "100644"
+    assert tree_mode_text(0x81EDu32) == "100755"
+    assert tree_mode_text(0xA000u32) == "120000"
+}
+
+test "commit encoding has canonical headers and round-trips through parse_commit" {
+    let tree: git.Oid = git.Oid.from_sha1([3u8; 20])
+    let parent: git.Oid = git.Oid.from_sha1([4u8; 20])
+    let sig: git.object.Signature = git.object.Signature {
+        name: "Test User",
+        email: "test@example.com",
+        timestamp: 1700000000i64,
+        tz_offset_min: 60i32,
+    }
+    let raw: Vec<u8> = encode_commit(tree, [parent], sig, sig, ["change-id zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"],
+        "initial commit\n")
+    let text: str = std.bytes.to_str(raw.view_of())?
+    assert std.text.starts_with(text, "tree 0303030303030303030303030303030303030303\n")
+    assert std.text.contains(text, "parent 0404040404040404040404040404040404040404\n")
+    assert std.text.contains(text, "author Test User <test@example.com> 1700000000 +0100\n")
+    assert std.text.contains(text, "change-id zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n")
+    let parsed: git.object.Commit = git.object.parse_commit(.Sha1, raw.view_of())?
+    assert parsed.tree == tree
+    assert parsed.parents.len() == 1u64 && parsed.parents[0] == parent
+    assert parsed.message == "initial commit\n"
+    assert parsed.summary == "initial commit"
+    assert parsed.author.tz_offset_min == 60i32
+}
+
+test "write_loose_object stores a blob readable by git.object.Store" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("git_obj")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let objects_dir: str = std.path.join(dir, "objects")
+        std.sys.Fs.make_dir_all(objects_dir)?
+        let oid: git.Oid = write_blob(objects_dir, .Sha1, b"hello\n")?
+        assert oid.to_hex() == "ce013625030ba8dba906f756967f9e9ca394464a"
+        let expected_path: str = loose_object_path(objects_dir, oid)
+        assert std.text.ends_with(expected_path, "ce/013625030ba8dba906f756967f9e9ca394464a")
+        let store: git.object.Store = git.object.Store.open_dir(objects_dir, .Sha1)?
+        let data: Vec<u8> = store.read_blob(oid)?
+        assert std.bytes.to_str(data.view_of())?
+            == "hello\n"
+    }
+}
+
+test "write_commit and write_tree create objects readable by git.object.Store" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("git_tree")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let objects_dir: str = std.path.join(dir, "objects")
+        std.sys.Fs.make_dir_all(objects_dir)?
+        let blob: git.Oid = write_blob(objects_dir, .Sha256, b"content\n")?
+        let tree: git.Oid = write_tree(objects_dir, .Sha256, [
+            git.object.TreeEntry { mode: 0x81A4u32, name: "file.txt", oid: blob },
+        ])?
+        let sig: git.object.Signature = git.object.Signature {
+            name: "A",
+            email: "a@b",
+            timestamp: 1i64,
+            tz_offset_min: 0i32,
+        }
+        let commit: git.Oid = write_commit(objects_dir, .Sha256, tree, [], sig, sig, [], "msg\n")?
+        let store: git.object.Store = git.object.Store.open_dir(objects_dir, .Sha256)?
+        let c: git.object.Commit = store.read_commit(commit)?
+        assert c.tree == tree
+        let t: git.object.Tree = store.read_tree(tree)?
+        assert t.entries.len() == 1u64 && t.entries[0].name == "file.txt"
+    }
+}
+
+test "object format capability parsing accepts sha1 and sha256 and refuses others" {
+    assert git.protocol.object_format_from_capability(.None) == .Some(git.ObjectFormat.Sha1)
+    assert git.protocol.object_format_from_capability(.Some("sha256")) == .Some(git.ObjectFormat.Sha256)
+    assert git.protocol.object_format_from_capability(.Some("SHA1")) == .Some(git.ObjectFormat.Sha1)
+    assert git.protocol.object_format_from_capability(.Some("md5")) is .None
+    assert git.protocol.object_format_token(.Sha256) == "sha256"
+    assert git.protocol.object_format_token(.Sha1) == "sha1"
+}

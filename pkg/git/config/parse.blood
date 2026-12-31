@@ -1,0 +1,231 @@
+/// Decoded Git config entries, lookup, remotes, and pure value editing layered on the byte
+/// lexer in `lex.blood`.
+namespace git.config
+
+/// One decoded config value with section, optional subsection (`""` for none), key and value.
+@derive(Eq, Show)
+pub struct Entry {
+    pub section: str
+    pub subsection: str
+    pub key: str
+    pub value: str
+}
+
+/// Key coordinates for one config entry (`subsection` is `""` when absent).
+@derive(Eq, Show)
+pub struct Key {
+    pub section: str
+    pub subsection: str = ""
+    pub key: str
+}
+
+/// Decoded Git config file contents in file order (last matching entry wins).
+pub struct Config {
+    pub entries: Vec<Entry> = []
+}
+
+/// Decodes one quoted-subsection byte span, removing escapes.
+priv fn decode_subsection(data: [u8], sec: Section) -> str fails { std.Malformed } {
+    if !sec.has_subsection {
+        return ""
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(sec.sub_to - sec.sub_from)
+    let at: u64 = sec.sub_from
+    while at < sec.sub_to {
+        let c: u8 = data[at]
+        if c == '\\' && at + 1u64 < sec.sub_to {
+            at += 1u64
+            out.push_byte(data[at])
+        } else {
+            out.push_byte(c)
+        }
+        at += 1u64
+    }
+    std.bytes.to_str(out.view_of())?
+}
+
+/// Parses Git config text into ordered decoded entries. Uses the fail-closed byte lexer
+/// (`next_item`, `scan_value_into`), including BOM handling, quoted subsections, escapes, and
+/// `#`/`;` comments.
+pub fn parse(text: str) -> Config fails { std.Malformed } {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let data: [u8] = raw.view_of()
+    let entries: Vec<Entry> = []
+    let section: str = ""
+    let subsection: str = ""
+    let at: u64 = 0u64
+    loop {
+        let item: Option<Item> = next_item(data, mut at)?
+        if item is .None {
+            break
+        }
+        if item is .Some(it) {
+            match it {
+                .Section(sec) => {
+                    section = std.bytes.to_str(data[sec.from..sec.to])?
+                    subsection = decode_subsection(data, sec)?
+                },
+                .BareKey { from, to } => {
+                    let key: str = std.bytes.to_str(data[from..to])?
+                    entries.push(Entry { section: section.clone(), subsection: subsection.clone(), key, value: "true" })
+                },
+                .Key { from, to } => {
+                    let key: str = std.bytes.to_str(data[from..to])?
+                    let value_bytes: Vec<u8> = []
+                    scan_value_into(data, mut at, mut value_bytes)?
+                    let value: str = std.bytes.to_str(value_bytes.view_of())?
+                    entries.push(Entry { section: section.clone(), subsection: subsection.clone(), key, value })
+                },
+            }
+        }
+    }
+    Config { entries }
+}
+
+/// Looks up a config value by exact section, subsection (`""` for none) and key. Last entry wins.
+pub fn Config.get(config: Config, section: str, subsection: str, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for e in config.entries {
+        if e.section == section && e.subsection == subsection && e.key == key {
+            found = .Some(e.value.clone())
+        }
+    }
+    found
+}
+
+/// Looks up a config value case-insensitively on section and key, exact on subsection.
+pub fn Config.get_ci(config: Config, section: str, subsection: str, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for e in config.entries {
+        if std.text.eq_ignore_ascii_case(e.section, section)
+            && e.subsection == subsection
+            && std.text.eq_ignore_ascii_case(e.key, key)
+        {
+            found = .Some(e.value.clone())
+        }
+    }
+    found
+}
+
+/// All remotes as `(name, url)` from `[remote "<name>"] url = ...` entries, preserving order.
+pub fn remotes(config: Config) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let seen: Map<str, u64> = Map.new()
+    for e in config.entries {
+        if std.text.eq_ignore_ascii_case(e.section, "remote") && std.text.eq_ignore_ascii_case(e.key, "url") {
+            let existing: Option<view u64> = seen.get_view_str(e.subsection)
+            if existing is .Some(idx) {
+                out[idx].1 = e.value.clone()
+            } else {
+                seen.insert(e.subsection.clone(), out.len())
+                out.push((e.subsection.clone(), e.value.clone()))
+            }
+        }
+    }
+    out
+}
+
+/// Parses a `[section]` or `[section "subsection"]` header line into `(section, subsection)`.
+priv fn parse_section_header(trimmed: str) -> Option<(str, str)> {
+    let inner: str = trimmed[1u64..trimmed.len() - 1u64].clone()
+    let quote: Option<u64> = try {
+        .Some(std.text.find(inner, "\"")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    match quote {
+        .None => {
+            let dot: u64 = std.bytes.find_byte(inner, 0u64, inner.len(), '.')
+            if dot < inner.len() {
+                .Some((inner[0u64..dot].trim().clone(), inner[dot + 1u64..inner.len()].trim().clone()))
+            } else {
+                .Some((inner.trim().clone(), ""))
+            }
+        },
+        .Some(q) => .Some((inner[0u64..q].clone().trim().clone(), inner[q + 1u64..inner.len() - 1u64].clone())),
+    }
+}
+
+/// Whether `line` is an assignment to `key` (ignoring leading whitespace).
+priv fn line_starts_key(line: str, key: str) -> bool {
+    let i: u64 = 0u64
+    while i < line.len && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1u64
+    }
+    let rest: str = line[i..line.len].clone()
+    if !std.text.starts_with(rest, key) {
+        return false
+    }
+    let after: u64 = i + key.len
+    if after >= line.len {
+        return false
+    }
+    let c: u8 = line.byte(after)
+    c == ' ' || c == '\t' || c == '='
+}
+
+/// Removes the `[section]` / `[section "subsection"]` block from config text. Pure: returns the
+/// new config text.
+pub fn remove_section(text: str, section: str, subsection: str) -> str {
+    let lines: Vec<str> = text.split("\n")
+    let out: str = ""
+    let skipping: bool = false
+    for line in lines {
+        let trimmed: str = line.trim()
+        if trimmed.len() > 0u64 && trimmed.byte(0u64) == '[' && trimmed.byte(trimmed.len() - 1u64) == ']' {
+            let parsed: Option<(str, str)> = parse_section_header(trimmed)
+            if parsed is .Some((sec, sub)) {
+                skipping = sec == section && sub == subsection
+            }
+        }
+        if skipping {
+            continue
+        }
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+/// Sets `section.subsection.key = value`, replacing an existing line in place or appending a new
+/// `[section "subsection"]` block at the end. Pure: returns the new config text.
+pub fn set_value(text: str, key: Key, value: str) -> str {
+    let lines: Vec<str> = text.split("\n")
+    let out: str = ""
+    let cur_section: str = ""
+    let cur_sub: str = ""
+    let replaced: bool = false
+    for line in lines {
+        let trimmed: str = line.trim()
+        if trimmed.len() > 0u64 && trimmed.byte(0u64) == '[' && trimmed.byte(trimmed.len() - 1u64) == ']'
+            && (trimmed.len() < 2u64 || trimmed.byte(trimmed.len() - 2u64) != '\\')
+        {
+            let parsed: Option<(str, str)> = parse_section_header(trimmed)
+            if parsed is .Some((sec, sub)) {
+                cur_section = sec
+                cur_sub = sub
+            }
+        } else if !replaced && cur_section == key.section && cur_sub == key.subsection && line_starts_key(line, key.key) {
+            out.push("${key.key} = ${value}")
+            out.push("\n")
+            replaced = true
+            continue
+        }
+        out.push(line)
+        out.push("\n")
+    }
+    if !replaced {
+        if out.len() > 0u64 && out.byte(out.len() - 1u64) != '\n' {
+            out.push("\n")
+        }
+        if key.section != cur_section || key.subsection != cur_sub {
+            if key.subsection.len() > 0u64 {
+                out.push("[${key.section} \"${key.subsection}\"]\n")
+            } else {
+                out.push("[${key.section}]\n")
+            }
+        }
+        out.push("${key.key} = ${value}\n")
+    }
+    out
+}

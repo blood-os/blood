@@ -1,0 +1,878 @@
+/// Server-side Git smart-protocol logic for `git-upload-pack` and `git-receive-pack`: capability
+/// advertisements, `ls-refs`, fetch pack construction, push unpack/ref updates, and fast-forward
+/// validation. HTTP routing and repository policy stay in the calling server.
+namespace git.protocol
+
+/// Behavior options for server-side `git-receive-pack`.
+@derive(Copy)
+pub struct Options {
+    /// Refuse pushes that are not fast-forward updates.
+    pub require_fast_forward: bool = true
+}
+
+/// The advertised pkt-line response body for a v2 upload-pack advertisement.
+pub fn advertisement(fmt: git.ObjectFormat) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = server_append_line(mut out, "version 2")
+    let _ = server_append_line(mut out, "agent=${AGENT}")
+    let _ = server_append_line(mut out, "ls-refs=unborn")
+    let _ = server_append_line(mut out, "fetch=shallow wait-for-done filter")
+    let _ = server_append_line(mut out, "server-option")
+    let _ = server_append_line(mut out, "object-format=${object_format_token(fmt)}")
+    pkt_append_flush(mut out)
+    out
+}
+
+priv fn server_append_line(mut out: Vec<u8>, line: str) -> bool {
+    try {
+        pkt_append_line(mut out, line)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+/// The advertised pkt-line response body for a v0/v1 upload-pack advertisement.
+pub fn advertisement_v1_upload(
+    fmt: git.ObjectFormat, refs: [RemoteRef], head_branch: Option<str>,
+) -> Vec<u8> {
+    let caps: str = "multi_ack multi_ack_detailed thin-pack side-band side-band-64k ofs-delta shallow deepen-since deepen-not deepen-relative no-progress include-tag filter object-format=${object_format_token(fmt)} agent=${AGENT}"
+    let with_symref: str = if head_branch is .Some(branch) {
+        "${caps} symref=HEAD:refs/heads/${branch}"
+    } else {
+        caps
+    }
+    encode_v1_refs(fmt, refs, with_symref)
+}
+
+/// The advertised pkt-line response body for a v0/v1 receive-pack advertisement.
+pub fn advertisement_v1_receive(fmt: git.ObjectFormat, refs: [RemoteRef]) -> Vec<u8> {
+    let caps: str = "report-status report-status-v2 delete-refs side-band-64k quiet atomic ofs-delta object-format=${object_format_token(fmt)} agent=${AGENT}"
+    encode_v1_refs(fmt, refs, caps)
+}
+
+/// Encodes refs in v0/v1 advertisement form, putting capabilities after a NUL on the first line.
+/// An empty repository emits the `capabilities^{}` placeholder line.
+pub fn encode_v1_refs(fmt: git.ObjectFormat, refs: [RemoteRef], caps: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if refs.len() == 0u64 {
+        let zero: git.Oid = git.Oid.zero(fmt)
+        let line: str = "${zero.to_hex()} capabilities^{}\u{0}${caps}"
+        let _ = server_append_line(mut out, line)
+        pkt_append_flush(mut out)
+        return out
+    }
+    let first: bool = true
+    for r in refs {
+        if first {
+            let line: str = "${r.oid.to_hex()} ${r.name}\u{0}${caps}"
+            let _ = server_append_line(mut out, line)
+            first = false
+        } else {
+            let _ = server_append_line(mut out, "${r.oid.to_hex()} ${r.name}")
+        }
+        if r.peeled is .Some(peeled) {
+            let _ = server_append_line(mut out, "${peeled.to_hex()} ${r.name}^{}")
+        }
+    }
+    pkt_append_flush(mut out)
+    out
+}
+
+/// Collects every ref of `repo` (HEAD first, then refs sorted by name).
+pub fn repo_refs_for_advert(repo: git.Repo) -> Vec<RemoteRef> needs { std.sys.Fs } {
+    let out: Vec<RemoteRef> = []
+    let head_oid: Option<git.Oid> = try {
+        git.refs.resolve_head(repo)?
+    } catch {
+        _ => .None,
+    }
+    let head_branch_opt: Option<str> = try {
+        git.refs.head_branch(repo)?
+    } catch {
+        _ => .None,
+    }
+    let head_target: Option<str> = if head_branch_opt is .Some(b) {
+        .Some("refs/heads/${b}")
+    } else {
+        .None
+    }
+    if head_oid is .Some(oid) {
+        out.push(RemoteRef {
+            name: "HEAD",
+            oid,
+            symref_target: head_target,
+            peeled: .None,
+            unborn: false,
+        })
+    }
+    let all: Vec<git.refs.Ref> = try {
+        git.refs.list_refs(repo, "refs/")?
+    } catch {
+        _ => [],
+    }
+    let store: git.object.Store = git.object.Store.open(repo) catch {
+        _ => return out_without_store(all, move out),
+    }
+    for r in all {
+        if r.target is git.refs.RefTarget.Direct { oid: target_oid } {
+            let peeled: Option<git.Oid> = if r.peeled is .Some(_) {
+                r.peeled
+            } else if std.text.starts_with(r.name, "refs/tags/") {
+                peel_tag_oid(mut store, target_oid)
+            } else {
+                .None
+            }
+            out.push(RemoteRef {
+                name: r.name.clone(),
+                oid: target_oid,
+                symref_target: .None,
+                peeled,
+                unborn: false,
+            })
+        }
+    }
+    out
+}
+
+/// Builds advertisement refs without tag peeling when the object store cannot be opened.
+priv fn out_without_store(all: Vec<git.refs.Ref>, move out: Vec<RemoteRef>) -> Vec<RemoteRef> {
+    for r in all {
+        if r.target is git.refs.RefTarget.Direct { oid: target_oid } {
+            out.push(RemoteRef {
+                name: r.name.clone(),
+                oid: target_oid,
+                symref_target: .None,
+                peeled: r.peeled,
+                unborn: false,
+            })
+        }
+    }
+    out
+}
+
+/// Follows annotated tag objects from `oid`, returning the first non-tag object's OID, or
+/// `.None` when `oid` is not a tag (or cannot be read).
+pub fn peel_tag_oid(mut store: git.object.Store, oid: git.Oid) -> Option<git.Oid> needs { std.sys.Fs } {
+    let hdr: Option<git.object.Header> = try {
+        .Some(store.read_header(oid)?)
+    } catch {
+        _ => .None,
+    }
+    if hdr is .None {
+        return .None
+    }
+    if !(hdr is .Some(h) && h.kind is git.ObjectKind.Tag) {
+        return .None
+    }
+    try {
+        let (target, _kind): (git.Oid, git.ObjectKind) = store.peel_non_tag(oid)?
+        .Some(target)
+    } catch {
+        _ => .None,
+    }
+}
+
+/// The subset of repo refs used for upload-pack ls-refs filtering.
+priv fn repo_ls_refs(repo: git.Repo, prefixes: [str], include_symrefs: bool, include_peel: bool) -> Vec<RemoteRef> needs { std.sys.Fs } {
+    let all: Vec<RemoteRef> = repo_refs_for_advert(repo)
+    let out: Vec<RemoteRef> = []
+    for r in all {
+        if r.name == "HEAD" {
+            let head_match: bool = if prefixes.len() == 0u64 {
+                include_symrefs && r.symref_target is .Some(_)
+            } else {
+                let hit: bool = false
+                if r.symref_target is .Some(t) {
+                    for p in prefixes {
+                        if std.text.starts_with(t, p) {
+                            hit = true
+                            break
+                        }
+                    }
+                }
+                hit
+            }
+            if head_match {
+                out.push(r.clone())
+            }
+            continue
+        }
+        let matched: bool = if prefixes.len() == 0u64 {
+            true
+        } else {
+            let hit: bool = false
+            for p in prefixes {
+                if std.text.starts_with(r.name, p) {
+                    hit = true
+                    break
+                }
+            }
+            hit
+        }
+        if matched {
+            if include_peel {
+                out.push(r.clone())
+            } else {
+                out.push(RemoteRef {
+                    name: r.name.clone(),
+                    oid: r.oid,
+                    symref_target: r.symref_target.clone(),
+                    peeled: .None,
+                    unborn: r.unborn,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Encodes an `ls-refs` v2 response body.
+pub fn encode_ls_refs_response(refs: [RemoteRef]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for r in refs {
+        let id_text: str = if r.unborn { "unborn" } else { r.oid.to_hex() }
+        let line: str = "${id_text} ${r.name}"
+        if r.symref_target is .Some(t) {
+            line.push(" symref-target:${t}")
+        }
+        if r.peeled is .Some(p) {
+            line.push(" peeled:${p.to_hex()}")
+        }
+        let _ = server_append_line(mut out, line)
+    }
+    pkt_append_flush(mut out)
+    out
+}
+
+/// Handles a v2 `ls-refs` command body and returns the response bytes (ref lines + flush).
+pub fn handle_v2_ls_refs(repo: git.Repo, args: [str]) -> Vec<u8> needs { std.sys.Fs } {
+    let prefixes: Vec<str> = []
+    let include_symrefs: bool = false
+    let include_peel: bool = false
+    for a in args {
+        if a == "symrefs" {
+            include_symrefs = true
+        } else if a == "peel" {
+            include_peel = true
+        } else if std.text.starts_with(a, "ref-prefix ") {
+            prefixes.push(a[11u64..a.len].clone())
+        }
+    }
+    let refs: Vec<RemoteRef> = repo_ls_refs(repo, prefixes, include_symrefs, include_peel)
+    encode_ls_refs_response(refs)
+}
+
+/// Parses a v2 command request body into `(command, capabilities_lines, arguments)`.
+pub fn parse_v2_command(body: [u8]) -> (str, Vec<str>, Vec<str>) {
+    let packets: Vec<Packet> = try {
+        pkt_decode_all(body)?
+    } catch {
+        _ => [],
+    }
+    let command: str = ""
+    let caps: Vec<str> = []
+    let args: Vec<str> = []
+    let in_args: bool = false
+    for p in packets {
+        if p is Packet.Delimiter {
+            in_args = true
+            continue
+        }
+        let .Some(text) = packet_text(p) else { continue }
+        if text.len() == 0u64 { continue }
+        if !in_args {
+            if std.text.starts_with(text, "command=") {
+                command = text[8u64..text.len].clone()
+            } else {
+                caps.push(text)
+            }
+        } else {
+            args.push(text)
+        }
+    }
+    (command, caps, args)
+}
+
+/// Reads the `command=` value from a v2 request body if present.
+pub fn peek_v2_command(body: [u8]) -> str {
+    let dec: PktDecoder = PktDecoder.new()
+    let pkt: Option<Packet> = try {
+        dec.next(body)?
+    } catch {
+        _ => .None,
+    }
+    if pkt is .Some(p) {
+        if packet_text(p) is .Some(text) {
+            if std.text.starts_with(text, "command=") {
+                return text[8u64..text.len].clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Handles a v2 `fetch` command: collects wants, optional filter, encodes a pack from the
+/// repository's reachable objects (or the requested objects), and writes a v2 packfile section.
+/// Supports `filter blob:none` by omitting blobs unless explicitly wanted.
+pub fn handle_v2_fetch(
+    repo: git.Repo, fmt: git.ObjectFormat, args: [str],
+) -> Vec<u8> needs { std.sys.Fs } {
+    let wants: Vec<git.Oid> = []
+    let haves: Vec<git.Oid> = []
+    let filter: str = ""
+    let include_tag: bool = false
+    let done: bool = false
+    let wait_for_done: bool = false
+    for a in args {
+        if std.text.starts_with(a, "want ") {
+            if git.Oid.try_from_hex(a[5u64..a.len]) is .Some(id) {
+                wants.push(id)
+            }
+        } else if std.text.starts_with(a, "have ") {
+            if git.Oid.try_from_hex(a[5u64..a.len]) is .Some(id) {
+                haves.push(id)
+            }
+        } else if std.text.starts_with(a, "filter ") {
+            filter = a[7u64..a.len].clone()
+        } else if a == "include-tag" {
+            include_tag = true
+        } else if a == "done" {
+            done = true
+        } else if a == "wait-for-done" {
+            wait_for_done = true
+        }
+    }
+    if filter.len() > 0u64 && filter != "blob:none" {
+        let out: Vec<u8> = []
+        let _ = server_append_line(mut out, "ERR unsupported filter '${filter}' (only blob:none is supported)")
+        pkt_append_flush(mut out)
+        return out
+    }
+    let blob_none: bool = filter == "blob:none"
+    let objects: Vec<git.pack.PackInput> = collect_objects_for_fetch(repo, fmt, wants.view_of(), haves.view_of(), blob_none)
+    let (pack, _idx, _count): (Vec<u8>, Vec<u8>, u32) = git.pack.encode_pack_with_index(fmt, objects.view_of())
+    let out: Vec<u8> = Vec.with_capacity(pack.len() + 64u64)
+    if !done {
+        let _ = server_append_line(mut out, "acknowledgments")
+        let _ = wait_for_done
+        if haves.len() == 0u64 {
+            let _ = server_append_line(mut out, "NAK")
+        } else {
+            for h in haves {
+                let _ = server_append_line(mut out, "ACK ${h.to_hex()}")
+            }
+        }
+        let _ = server_append_line(mut out, "ready")
+        pkt_append_delimiter(mut out)
+    }
+    let _ = server_append_line(mut out, "packfile")
+    let mut_at: u64 = 0u64
+    while mut_at < pack.len() {
+        let end: u64 = if mut_at + 65_515u64 < pack.len() { mut_at + 65_515u64 } else { pack.len() }
+        let _ = try {
+            pkt_append_sideband(mut out, Channel.PackData, pack.view_of()[mut_at..end])?
+            true
+        } catch {
+            _ => false,
+        }
+        mut_at = end
+    }
+    pkt_append_flush(mut out)
+    let _ = include_tag
+    out
+}
+
+/// Handles a v0/v1 `upload-pack` request: parses `want`/`have`/`filter`/`done`, and returns
+/// `NAK\n` followed by sideband pack data (or a non-sideband pack if not requested).
+pub fn handle_v1_fetch(
+    repo: git.Repo, fmt: git.ObjectFormat, body: [u8],
+) -> Vec<u8> needs { std.sys.Fs } {
+    let packets: Vec<Packet> = try {
+        pkt_decode_all(body)?
+    } catch {
+        _ => [],
+    }
+    let wants: Vec<git.Oid> = []
+    let haves: Vec<git.Oid> = []
+    let filter: str = ""
+    let sideband: bool = false
+    let first: bool = true
+    for p in packets {
+        let .Some(text) = packet_text(p) else { continue }
+        if std.text.starts_with(text, "want ") {
+            let rest: str = text[5u64..text.len].clone()
+            let sp: u64 = std.bytes.find_byte(rest, 0u64, rest.len(), ' ')
+            let hex: str = if sp < rest.len() { rest[0u64..sp].clone() } else { rest.clone() }
+            if first {
+                let caps: str = if sp < rest.len() { rest[sp + 1u64..rest.len].clone() } else { "" }
+                if std.text.contains(caps, "side-band-64k") || std.text.contains(caps, "side-band") {
+                    sideband = true
+                }
+                first = false
+            }
+            if git.Oid.try_from_hex(hex) is .Some(id) {
+                wants.push(id)
+            }
+        } else if std.text.starts_with(text, "have ") {
+            if git.Oid.try_from_hex(text[5u64..text.len]) is .Some(id) {
+                haves.push(id)
+            }
+        } else if std.text.starts_with(text, "filter ") {
+            filter = text[7u64..text.len].clone()
+        }
+    }
+    if filter.len() > 0u64 && filter != "blob:none" {
+        let out: Vec<u8> = []
+        let _ = server_append_line(mut out, "ERR unsupported filter '${filter}' (only blob:none is supported)")
+        return out
+    }
+    let blob_none: bool = filter == "blob:none"
+    let objects: Vec<git.pack.PackInput> = collect_objects_for_fetch(repo, fmt, wants.view_of(), haves.view_of(), blob_none)
+    let (pack, _idx, _count): (Vec<u8>, Vec<u8>, u32) = git.pack.encode_pack_with_index(fmt, objects.view_of())
+    let out: Vec<u8> = []
+    let _ = server_append_line(mut out, "NAK")
+    if sideband {
+        let mut_at: u64 = 0u64
+        while mut_at < pack.len() {
+            let end: u64 = if mut_at + 65_515u64 < pack.len() { mut_at + 65_515u64 } else { pack.len() }
+            let _ = try {
+                pkt_append_sideband(mut out, Channel.PackData, pack.view_of()[mut_at..end])?
+                true
+            } catch {
+                _ => false,
+            }
+            mut_at = end
+        }
+        pkt_append_flush(mut out)
+    } else {
+        out.push_bytes(pack.view_of())
+    }
+    out
+}
+
+/// Collects the objects reachable from `wants` and not reachable from `haves`, walking commits,
+/// trees and (unless `blob_none`) blobs. Explicitly wanted objects are always included.
+pub fn collect_objects_for_fetch(
+    repo: git.Repo, fmt: git.ObjectFormat, wants: [git.Oid], haves: [git.Oid], blob_none: bool,
+) -> Vec<git.pack.PackInput> needs { std.sys.Fs } {
+    let store: git.object.Store = try {
+        git.object.Store.open(repo)?
+    } catch {
+        _ => return [],
+    }
+    let out: Vec<git.pack.PackInput> = []
+    let seen: Set<git.Oid> = Set.new()
+    let excluded: Set<git.Oid> = Set.new()
+    let have_work: Vec<git.Oid> = []
+    for h in haves {
+        have_work.push(h)
+    }
+    collect_reachable(mut store, mut have_work, mut excluded, true)
+    let work: Vec<git.Oid> = []
+    let want_set: Set<git.Oid> = Set.new()
+    for w in wants {
+        want_set.insert(w)
+        work.push(w)
+    }
+    let commits: Vec<git.Oid> = []
+    while work.len() > 0u64 {
+        let oid: git.Oid = work[work.len() - 1u64]
+        work.truncate(work.len() - 1u64)
+        if !seen.insert(oid) {
+            continue
+        }
+        if excluded.contains(oid) {
+            continue
+        }
+        let header: git.object.Header = try {
+            store.read_header(oid)?
+        } catch {
+            _ => continue,
+        }
+        if header.kind is git.ObjectKind.Commit {
+            commits.push(oid)
+            let commit: git.object.Commit = try {
+                store.read_commit(oid)?
+            } catch {
+                _ => continue,
+            }
+            out.push(git.pack.PackInput {
+                kind: git.ObjectKind.Commit,
+                data: read_raw_object(mut store, oid),
+            })
+            for parent in commit.parents {
+                if !excluded.contains(parent) {
+                    work.push(parent)
+                }
+            }
+        } else if header.kind is git.ObjectKind.Tag {
+            out.push(git.pack.PackInput { kind: git.ObjectKind.Tag, data: read_raw_object(mut store, oid) })
+            let raw: Vec<u8> = read_raw_object(mut store, oid)
+            let parsed_tag: Option<git.object.Tag> = try {
+                .Some(git.object.parse_tag(fmt, raw.view_of())?)
+            } catch {
+                _ => .None,
+            }
+            if parsed_tag is .Some(tag) {
+                work.push(tag.target)
+            }
+        }
+    }
+    let expanded: Set<git.Oid> = Set.new()
+    for c in commits {
+        expanded.insert(c)
+    }
+    for oid in wants {
+        include_object_and_tree(mut store, fmt, oid, blob_none, excluded, mut expanded, mut out)
+    }
+    for w in wants {
+        let included: bool = for item in out {
+            if git.Oid.hash_object(fmt, item.kind, item.data.view_of()) == w {
+                break true
+            }
+        } else { false }
+        if !included && !excluded.contains(w) {
+            let hdr_w: Option<git.object.Header> = try {
+                .Some(store.read_header(w)?)
+            } catch {
+                _ => .None,
+            }
+            if hdr_w is .Some(hdr) {
+                out.push(git.pack.PackInput { kind: hdr.kind, data: read_raw_object(mut store, w) })
+            }
+        }
+    }
+    out
+}
+
+priv fn read_raw_object(mut store: git.object.Store, oid: git.Oid) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        let obj: git.object.Object = store.read(oid)?
+        obj.data
+    } catch {
+        _ => [],
+    }
+}
+
+/// Includes an object's tree closure: for a wanted commit, walks its tree; for a wanted tree,
+/// walks it; for a wanted blob, includes it unless `blob_none` (the caller re-adds explicit
+/// wants). Skips objects in `excluded` and already in `expanded`.
+priv fn include_object_and_tree(
+    mut store: git.object.Store,
+    fmt: git.ObjectFormat,
+    oid: git.Oid,
+    blob_none: bool,
+    excluded: Set<git.Oid>,
+    mut expanded: Set<git.Oid>,
+    mut out: Vec<git.pack.PackInput>,
+) -> () needs { std.sys.Fs } {
+    let hdr: git.object.Header = try {
+        store.read_header(oid)?
+    } catch {
+        _ => return,
+    }
+    if hdr.kind is git.ObjectKind.Tag {
+        return
+    }
+    if hdr.kind is git.ObjectKind.Blob {
+        if blob_none || excluded.contains(oid) || !expanded.insert(oid) {
+            return
+        }
+        out.push(git.pack.PackInput { kind: git.ObjectKind.Blob, data: read_raw_object(mut store, oid) })
+        return
+    }
+    let twork: Vec<git.Oid> = []
+    if hdr.kind is git.ObjectKind.Commit {
+        let commit: git.object.Commit = try {
+            store.read_commit(oid)?
+        } catch {
+            _ => return,
+        }
+        twork.push(commit.tree)
+    } else {
+        twork.push(oid)
+    }
+    while twork.len() > 0u64 {
+        let t: git.Oid = twork[twork.len() - 1u64]
+        twork.truncate(twork.len() - 1u64)
+        if excluded.contains(t) || !expanded.insert(t) {
+            continue
+        }
+        let thdr: git.object.Header = try {
+            store.read_header(t)?
+        } catch {
+            _ => continue,
+        }
+        if thdr.kind is git.ObjectKind.Tree {
+            out.push(git.pack.PackInput { kind: git.ObjectKind.Tree, data: read_raw_object(mut store, t) })
+            let tree: git.object.Tree = try {
+                store.read_tree(t)?
+            } catch {
+                _ => continue,
+            }
+            for e in tree.entries {
+                if e.is_dir() {
+                    twork.push(e.oid)
+                } else if e.is_file() || e.is_symlink() {
+                    if !blob_none && !excluded.contains(e.oid) && expanded.insert(e.oid) {
+                        out.push(git.pack.PackInput { kind: git.ObjectKind.Blob, data: read_raw_object(mut store, e.oid) })
+                    }
+                }
+            }
+        }
+    }
+    let _ = fmt
+}
+
+/// Collects all objects reachable from `seeds` into `out` (commit -> parents + tree closure).
+priv fn collect_reachable(
+    mut store: git.object.Store, mut work: Vec<git.Oid>, mut out: Set<git.Oid>, include_blobs: bool,
+) -> () needs { std.sys.Fs } {
+    while work.len() > 0u64 {
+        let oid: git.Oid = work[work.len() - 1u64]
+        work.truncate(work.len() - 1u64)
+        if !out.insert(oid) {
+            continue
+        }
+        let hdr: git.object.Header = try {
+            store.read_header(oid)?
+        } catch {
+            _ => continue,
+        }
+        if hdr.kind is git.ObjectKind.Commit {
+            let commit: git.object.Commit = try {
+                store.read_commit(oid)?
+            } catch {
+                _ => continue,
+            }
+            for p in commit.parents {
+                work.push(p)
+            }
+            work.push(commit.tree)
+        } else if hdr.kind is git.ObjectKind.Tag {
+            let parsed_tag: Option<git.object.Tag> = try {
+                .Some(store.read_tag(oid)?)
+            } catch {
+                _ => .None,
+            }
+            if parsed_tag is .Some(tag) {
+                work.push(tag.target)
+            }
+        } else if hdr.kind is git.ObjectKind.Tree {
+            let tree: git.object.Tree = try {
+                store.read_tree(oid)?
+            } catch {
+                _ => continue,
+            }
+            for e in tree.entries {
+                if e.is_dir() || include_blobs {
+                    work.push(e.oid)
+                }
+            }
+        }
+    }
+}
+
+/// Handles `git-upload-pack` for v2 and v0/v1 and returns the raw response body.
+pub fn serve_upload_pack(repo: git.Repo, body: [u8]) -> Vec<u8> needs { std.sys.Fs } {
+    let fmt: git.ObjectFormat = try {
+        repo.object_format()?
+    } catch {
+        _ => git.ObjectFormat.Sha1,
+    }
+    let first_cmd: str = peek_v2_command(body)
+    if first_cmd == "ls-refs" {
+        let (_cmd, _caps, args): (str, Vec<str>, Vec<str>) = parse_v2_command(body)
+        return handle_v2_ls_refs(repo, args.view_of())
+    }
+    if first_cmd == "fetch" {
+        let (_cmd, _caps, args): (str, Vec<str>, Vec<str>) = parse_v2_command(body)
+        return handle_v2_fetch(repo, fmt, args.view_of())
+    }
+    handle_v1_fetch(repo, fmt, body)
+}
+
+/// Handles `git-receive-pack`: parses update commands and the pack, writes objects, validates
+/// fast-forward updates when configured, updates refs, and returns the `report-status` body.
+pub fn serve_receive_pack(repo: git.Repo, body: [u8], options: Options) -> Vec<u8> needs { std.sys.Fs } {
+    let fmt: git.ObjectFormat = try {
+        repo.object_format()?
+    } catch {
+        _ => git.ObjectFormat.Sha1,
+    }
+    let dec: PktDecoder = PktDecoder.new()
+    let commands: Vec<PushCommand> = []
+    let caps: str = ""
+    let pack_start: u64 = 0u64
+    let first: bool = true
+    loop {
+        let pkt: Option<Packet> = try {
+            dec.next(body)?
+        } catch {
+            _ => .None,
+        }
+        if pkt is .None {
+            pack_start = dec.pos
+            break
+        }
+        if pkt is .Some(p) {
+            if p is Packet.Flush {
+                pack_start = dec.pos
+                break
+            }
+            if p is Packet.Data { data } {
+                let nul: u64 = std.bytes.find_byte(data, 0u64, data.len(), 0u8)
+                let line: [u8] = if nul < data.len() { data[0u64..nul] } else { data.view_of() }
+                if first && nul < data.len() {
+                    caps = std.text.from_utf8_lossy(data[nul + 1u64..data.len()])
+                    first = false
+                }
+                let text: str = std.text.from_utf8_lossy(line)
+                let sp1: u64 = std.bytes.find_byte(text, 0u64, text.len(), ' ')
+                let rest: str = if sp1 < text.len() { text[sp1 + 1u64..text.len].clone() } else { "" }
+                let sp2: u64 = std.bytes.find_byte(rest, 0u64, rest.len(), ' ')
+                if sp1 < text.len() && sp2 < rest.len() {
+                    let old_hex: str = text[0u64..sp1].clone()
+                    let new_hex: str = rest[0u64..sp2].clone()
+                    let name: str = rest[sp2 + 1u64..rest.len].clone()
+                    if git.Oid.try_from_hex(old_hex) is .Some(old_oid)
+                        && git.Oid.try_from_hex(new_hex) is .Some(new_oid)
+                    {
+                        commands.push(PushCommand { old_oid, new_oid, name })
+                    }
+                }
+            }
+        }
+    }
+    let pack: [u8] = if pack_start < body.len { body[pack_start..body.len] } else { body[0u64..0u64] }
+    let objects_dir: str = repo.objects_dir()
+    let unpack_result: Option<str> = install_pushed_objects(fmt, objects_dir, pack)
+    let sideband: bool = std.text.contains(caps, "side-band-64k") || std.text.contains(caps, "side-band")
+    let report_status: bool = std.text.contains(caps, "report-status")
+    let delete_refs: bool = std.text.contains(caps, "delete-refs")
+    let inner: Vec<u8> = []
+    if unpack_result is .None {
+        let _ = server_append_line(mut inner, "unpack ok")
+        for cmd in commands {
+            let ok: bool = apply_push_command(options, repo, fmt, cmd, delete_refs)
+            if ok {
+                let _ = server_append_line(mut inner, "ok ${cmd.name}")
+            } else {
+                let _ = server_append_line(mut inner, "ng ${cmd.name} failed to update ref")
+            }
+        }
+    } else {
+        let msg: str = unpack_result ?? ""
+        let _ = server_append_line(mut inner, "unpack ${msg}")
+        for cmd in commands {
+            let _ = server_append_line(mut inner, "ng ${cmd.name} unpacker error")
+        }
+    }
+    pkt_append_flush(mut inner)
+    let out: Vec<u8> = Vec.with_capacity(inner.len() + 16u64)
+    if sideband && report_status {
+        let mut_at: u64 = 0u64
+        while mut_at < inner.len() {
+            let end: u64 = if mut_at + 65_515u64 < inner.len() { mut_at + 65_515u64 } else { inner.len() }
+            try {
+                pkt_append_sideband(mut out, Channel.PackData, inner.view_of()[mut_at..end])?
+            } catch {
+                _ => (),
+            }
+            mut_at = end
+        }
+        pkt_append_flush(mut out)
+    } else if report_status {
+        out.push_bytes(inner.view_of())
+    }
+    out
+}
+
+/// Decodes and stores every object of a pushed pack as loose objects. Returns `.None` on
+/// success or `.Some(message)` on failure.
+priv fn install_pushed_objects(
+    fmt: git.ObjectFormat, objects_dir: str, pack: [u8],
+) -> Option<str> needs { std.sys.Fs } {
+    if pack.len() == 0u64 {
+        return .None
+    }
+    let objs: Vec<git.pack.ResolvedObject> = try {
+        git.pack.resolve_pack_with_store(fmt, pack, objects_dir)?
+    } catch {
+        _ => return .Some("index-pack failed"),
+    }
+    for o in objs {
+        try {
+            let _: git.Oid = git.object.write_loose_object(objects_dir, fmt, o.kind, o.data.view_of())?
+        } catch {
+            _ => return .Some("failed to write object"),
+        }
+    }
+    .None
+}
+
+/// Applies one push command: validates fast-forward (when configured), writes the new ref or
+/// deletes it, returning `true` on success.
+priv fn apply_push_command(
+    options: Options, repo: git.Repo, fmt: git.ObjectFormat, cmd: PushCommand, delete_refs: bool,
+) -> bool needs { std.sys.Fs } {
+    if cmd.new_oid.is_zero() {
+        if !delete_refs {
+            return false
+        }
+        try {
+            let _ = git.refs.delete_ref(repo, cmd.name)?
+            true
+        } catch {
+            _ => false,
+        }
+    } else {
+        if options.require_fast_forward && !(cmd.old_oid.is_zero()) {
+            let store: git.object.Store = try {
+                git.object.Store.open(repo)?
+            } catch {
+                _ => return false,
+            }
+            let ok: bool = is_fast_forward(mut store, cmd.old_oid, cmd.new_oid)
+            if !ok {
+                return false
+            }
+        }
+        let _ = fmt
+        try {
+            let _: () = git.refs.write_ref(repo, cmd.name, cmd.new_oid)?
+            true
+        } catch {
+            _ => false,
+        }
+    }
+}
+
+/// Whether `new_oid` has `old_oid` as an ancestor (or equal), walking commit parents.
+pub fn is_fast_forward(mut store: git.object.Store, old_oid: git.Oid, new_oid: git.Oid) -> bool needs { std.sys.Fs } {
+    if old_oid == new_oid {
+        return true
+    }
+    let work: Vec<git.Oid> = [new_oid]
+    let seen: Set<git.Oid> = Set.new()
+    while work.len() > 0u64 {
+        let cur: git.Oid = work[work.len() - 1u64]
+        work.truncate(work.len() - 1u64)
+        if cur == old_oid {
+            return true
+        }
+        if !seen.insert(cur) {
+            continue
+        }
+        let commit: git.object.Commit = try {
+            store.read_commit(cur)?
+        } catch {
+            _ => continue,
+        }
+        for p in commit.parents {
+            work.push(p)
+        }
+    }
+    false
+}

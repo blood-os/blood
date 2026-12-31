@@ -1,0 +1,227 @@
+/// Git packet-line framing (pkt-line): 4 lowercase hex digits of total length including the
+/// prefix, plus the payload; `0000` flush, `0001` delimiter, `0002` response-end.
+/// Sideband channel 1 is pack data, 2 is progress, 3 is fatal error.
+namespace git.protocol
+
+/// Maximum payload bytes in one data packet (65516).
+pub const PKT_MAX_DATA_LEN: u64 = 65_516
+
+/// Maximum total data packet length including the 4-byte prefix (65520).
+pub const PKT_MAX_LINE_LEN: u64 = 65_520
+
+/// Payload bytes of a flush packet (`0000`).
+pub const PKT_FLUSH: str = "0000"
+
+/// Payload bytes of a delimiter packet (`0001`).
+pub const PKT_DELIMITER: str = "0001"
+
+/// Payload bytes of a response-end packet (`0002`).
+pub const PKT_RESPONSE_END: str = "0002"
+
+/// One decoded packet-line item.
+@derive(Eq, Show)
+pub enum Packet {
+    Data { data: Vec<u8> }
+    Flush
+    Delimiter
+    ResponseEnd
+}
+
+/// A packet-line framing failure with the byte offset where decoding stopped.
+@derive(Eq, Show, Copy)
+pub enum PktError {
+    BadLength { at: u64 }
+    TooShort { at: u64 }
+    TrailingBytes { at: u64 }
+}
+
+/// Sideband channel carried as the first payload byte of a multiplexed packet.
+@derive(Eq, Show, Copy)
+pub enum Channel {
+    PackData
+    Progress
+    Error
+}
+
+/// Maps the sideband channel byte (`1`, `2`, `3`) to its role.
+pub fn sideband_channel(code: u8) -> Option<Channel> {
+    match code {
+        1u8 => .Some(Channel.PackData),
+        2u8 => .Some(Channel.Progress),
+        3u8 => .Some(Channel.Error),
+        _ => .None,
+    }
+}
+
+/// Appends one data packet holding `data` (1..=65516 bytes) to `out`.
+pub fn pkt_append_data(mut out: Vec<u8>, data: [u8]) fails { PktError } {
+    let n: u64 = data.len
+    if n == 0u64 || n > PKT_MAX_DATA_LEN {
+        fail PktError.BadLength { at: 0u64 }
+    }
+    let total: u64 = n + 4u64
+    let prefix: str = pkt_prefix(total)
+    out.push_bytes(std.bytes.of_str(prefix).view_of())
+    out.push_bytes(data)
+}
+
+/// Appends `text` as one data packet without adding a line terminator.
+pub fn pkt_append_text(mut out: Vec<u8>, text: str) fails { PktError } {
+    pkt_append_data(mut out, std.bytes.of_str(text).view_of())?
+}
+
+/// Appends `line` as one data packet terminated by `\n` (as Git protocol lines are written).
+pub fn pkt_append_line(mut out: Vec<u8>, line: str) fails { PktError } {
+    let text: str = "${line}\n"
+    pkt_append_data(mut out, std.bytes.of_str(text).view_of())?
+}
+
+/// Appends a flush packet (`0000`).
+pub fn pkt_append_flush(mut out: Vec<u8>) {
+    out.push_byte(48u8)
+    out.push_byte(48u8)
+    out.push_byte(48u8)
+    out.push_byte(48u8)
+}
+
+/// Appends a delimiter packet (`0001`).
+pub fn pkt_append_delimiter(mut out: Vec<u8>) {
+    out.push_byte(48u8)
+    out.push_byte(48u8)
+    out.push_byte(48u8)
+    out.push_byte(49u8)
+}
+
+/// Appends a response-end packet (`0002`).
+pub fn pkt_append_response_end(mut out: Vec<u8>) {
+    out.push_byte(48u8)
+    out.push_byte(48u8)
+    out.push_byte(48u8)
+    out.push_byte(50u8)
+}
+
+/// Parses one hexadecimal digit, accepting lowercase or uppercase.
+priv fn pkt_hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10u8)
+    } else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10u8) } else { .None }
+}
+
+/// A cursor over a packet-line byte stream.
+@derive(Copy)
+pub struct PktDecoder {
+    pub pos: u64 = 0u64
+}
+
+/// Starts a decoder at byte offset 0.
+pub fn PktDecoder.new() -> PktDecoder {
+    PktDecoder { pos: 0u64 }
+}
+
+/// Decodes the next packet from `bytes` starting at `dec.pos`. Returns `.None` at clean end of
+/// input; fails `PktError` on a malformed prefix.
+pub fn PktDecoder.next(mut dec: PktDecoder, bytes: [u8]) -> Option<Packet> fails { PktError } {
+    let n: u64 = bytes.len
+    if dec.pos >= n {
+        return .None
+    }
+    if dec.pos + 4u64 > n {
+        fail PktError.TooShort { at: dec.pos }
+    }
+    let start: u64 = dec.pos
+    let length: u64 = 0u64
+    for i in 0..4u64 {
+        let .Some(d) = pkt_hex_digit(bytes[start + i]) else {
+            fail PktError.BadLength { at: start }
+        }
+        length = (length << 4u64) | d.to_u64()
+    }
+    if length == 0u64 {
+        dec.pos = start + 4u64
+        return .Some(Packet.Flush)
+    }
+    if length == 1u64 {
+        dec.pos = start + 4u64
+        return .Some(Packet.Delimiter)
+    }
+    if length == 2u64 {
+        dec.pos = start + 4u64
+        return .Some(Packet.ResponseEnd)
+    }
+    if length < 4u64 || length > PKT_MAX_LINE_LEN {
+        fail PktError.BadLength { at: start }
+    }
+    if start + length > n {
+        fail PktError.TooShort { at: start }
+    }
+    let payload_len: u64 = length - 4u64
+    let data: Vec<u8> = Vec.with_capacity_u8(payload_len)
+    data.push_bytes(bytes[start + 4u64..start + length])
+    dec.pos = start + length
+    .Some(Packet.Data { data: data })
+}
+
+/// Decodes every packet in `bytes`; fails if any packet is malformed.
+pub fn pkt_decode_all(bytes: [u8]) -> Vec<Packet> fails { PktError } {
+    let out: Vec<Packet> = []
+    let dec: PktDecoder = PktDecoder.new()
+    loop {
+        let next: Option<Packet> = dec.next(bytes)?
+        if next is .None { break }
+        if next is .Some(p) { out.push(move p) }
+    }
+    out
+}
+
+/// Returns the text after an `"ERR "` prefix on a data packet, or `.None`.
+pub fn packet_error_text(p: Packet) -> Option<str> {
+    if p is Packet.Data { data } {
+        if data.len() >= 4u64 && std.bytes.eq(data[0u64..4u64], b"ERR ") {
+            let text: str = std.text.from_utf8_lossy(data[4u64..data.len()])
+            let trimmed: str = text
+            if trimmed.len > 0u64 && trimmed.byte(trimmed.len - 1u64) == '\n' {
+                return .Some(trimmed[0u64..trimmed.len - 1u64].clone())
+            }
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+/// Splits a sideband data packet into `(channel, payload)`; fails when the channel byte is
+/// unknown or absent.
+pub fn packet_sideband(p: Packet) -> Option<(Channel, Vec<u8>)> {
+    if p is Packet.Data { data } {
+        if data.len() == 0u64 {
+            return .None
+        }
+        let .Some(ch) = sideband_channel(data[0u64]) else { return .None }
+        let payload: Vec<u8> = Vec.with_capacity_u8(data.len() - 1u64)
+        payload.push_bytes(data[1u64..data.len()])
+        return .Some((ch, payload))
+    }
+    .None
+}
+
+/// Wraps `payload` (at most 65515 bytes) in a sideband data packet on `channel`.
+pub fn pkt_append_sideband(mut out: Vec<u8>, channel: Channel, payload: [u8]) fails { PktError } {
+    if payload.len > PKT_MAX_DATA_LEN - 1u64 {
+        fail PktError.BadLength { at: 0u64 }
+    }
+    let code: u8 = match channel {
+        Channel.PackData => 1u8,
+        Channel.Progress => 2u8,
+        Channel.Error => 3u8,
+    }
+    let framed: Vec<u8> = Vec.with_capacity_u8(payload.len + 1u64)
+    framed.push(code)
+    framed.push_bytes(payload)
+    pkt_append_data(mut out, framed.view_of())?
+}
+
+/// Four-character lowercase hexadecimal prefix for a payload length (including the prefix).
+pub fn pkt_prefix(length: u64) -> str {
+    let hex: str = ""
+    std.enc.push_hex(mut hex, [(length >> 8u64).to_u8(), (length & 255u64).to_u8()], 2u64)
+    hex
+}

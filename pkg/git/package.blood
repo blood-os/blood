@@ -1,8 +1,12 @@
-/// `git`: a modular, read-only local Git library in pure Blood (no own FFI, zero `unsafe`, zero
-/// shell-outs). Covers repository discovery, `.git/index` v2–v4 (`git.index`), loose and packed
-/// objects (`git.object`, `git.pack`), worktree-aware refs (`git.refs`), revision parsing and
-/// commit DAG traversal (`git.rev`), tree/index/worktree diffs via `pkg/diff` (`git.diff`), and
-/// working-tree status with `.gitignore` via `walk.Ignore` (`git.status`).
+/// `git`: a modular local Git library in pure Blood (no own FFI, zero `unsafe`, zero
+/// shell-outs). Covers repository discovery and init, `.git/index` v2–v4 (`git.index`), loose
+/// and packed object reading/writing and pack construction (`git.object`, `git.pack`),
+/// worktree-aware refs and ref updates (`git.refs`), tree flatten/build/materialize (`git.tree`),
+/// revision parsing and commit DAG traversal (`git.rev`), tree/index/worktree diffs via
+/// `pkg/diff` (`git.diff`), working-tree status with `.gitignore` via `walk.Ignore`
+/// (`git.status`), and Git wire protocol v0/v1/v2 codecs plus server-side upload-pack /
+/// receive-pack handlers (`git.protocol`). The smart-HTTP client transport is the separate
+/// `git.transport` child package (over `http`); repository config parsing lives in `git.config`.
 ///
 /// `caps` includes `.Env` solely to satisfy workspace manifest monotonicity for `Dep { name: "walk" }`
 /// (`pkg/walk` declares `caps: [.Env, .Fs]`); no `git.*` library function declares `needs { std.sys.Env }`

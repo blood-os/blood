@@ -945,3 +945,445 @@ pub fn Set.read_header(mut ps: Set, oid: git.Oid) -> (git.ObjectKind, u64) needs
     let obj: git.object.Object = ps.read(oid)?
     (obj.kind, obj.data.len())
 }
+
+// ---------------------------------------------------------------------------------------------
+// Packfile writing, verification, and installation
+// ---------------------------------------------------------------------------------------------
+
+/// Packfile header magic.
+pub const PACK_MAGIC: str = "PACK"
+
+/// Pack version written (v2).
+pub const PACK_VERSION: u32 = 2u32
+
+/// One object to include in a written pack.
+pub struct PackInput {
+    pub kind: git.ObjectKind
+    pub data: Vec<u8>
+}
+
+/// One resolved object decoded from a pack.
+pub struct ResolvedObject {
+    pub oid: git.Oid
+    pub kind: git.ObjectKind
+    pub data: Vec<u8>
+}
+
+/// The 3-bit pack type code for a base object kind.
+pub fn pack_type_code(kind: git.ObjectKind) -> u8 {
+    match kind {
+        git.ObjectKind.Commit => 1u8,
+        git.ObjectKind.Tree => 2u8,
+        git.ObjectKind.Blob => 3u8,
+        git.ObjectKind.Tag => 4u8,
+    }
+}
+
+/// Appends the variable-length `(type, size)` pack entry header to `out`.
+pub fn append_entry_header(mut out: Vec<u8>, type_code: u8, size: u64) {
+    let c: u8 = (type_code << 4u8) | (size & 0x0fu64).to_u8()
+    let remaining: u64 = size >> 4u64
+    if remaining == 0u64 {
+        out.push_byte(c)
+        return
+    }
+    out.push_byte(c | 0x80u8)
+    let rest: u64 = remaining
+    while rest > 0u64 {
+        let b: u8 = (rest & 0x7fu64).to_u8()
+        let next: u64 = rest >> 7u64
+        if next > 0u64 {
+            out.push_byte(b | 0x80u8)
+        } else {
+            out.push_byte(b)
+        }
+        rest = next
+    }
+}
+
+/// Computes the pack trailer hash over `body` for `fmt`.
+pub fn pack_checksum(fmt: git.ObjectFormat, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if fmt is git.ObjectFormat.Sha256 {
+        let d: [u8; 32] = std.crypto.sha256(body)
+        out.push_bytes(d)
+    } else {
+        let d: [u8; 20] = std.crypto.sha1(body)
+        out.push_bytes(d)
+    }
+    out
+}
+
+/// Whether raw OID `a` sorts after `b` bytewise.
+priv fn oid_greater(a: git.Oid, b: git.Oid) -> bool {
+    let n: u64 = a.raw_len()
+    for i in 0..n {
+        let ab: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ab != bb {
+            return ab > bb
+        }
+    }
+    false
+}
+
+/// Encodes a full pack v2 (no deltas) and its `.idx` v2 for `inputs` under `fmt`. Returns
+/// `(pack_bytes, idx_bytes, object_count)`. Duplicate OIDs are dropped.
+pub fn encode_pack_with_index(fmt: git.ObjectFormat, inputs: [PackInput]) -> (Vec<u8>, Vec<u8>, u32) {
+    let body: Vec<u8> = Vec.with_capacity(1024u64)
+    body.push_bytes(std.bytes.of_str(PACK_MAGIC).view_of())
+    body.push_u32_be(PACK_VERSION)
+    body.push_u32_be(0u32)
+    let oids: Vec<git.Oid> = []
+    let crcs: Vec<u32> = []
+    let offsets: Vec<u64> = []
+    let seen: std.Set<git.Oid> = std.Set.new()
+    for item in inputs {
+        let oid: git.Oid = git.Oid.hash_object(fmt, item.kind, item.data.view_of())
+        if !seen.insert(oid) {
+            continue
+        }
+        let offset: u64 = body.len()
+        let before: u64 = body.len()
+        append_entry_header(mut body, pack_type_code(item.kind), item.data.len())
+        let compressed: Vec<u8> = std.compress.deflate.deflate_zlib(item.data.view_of())
+        body.push_bytes(compressed.view_of())
+        let crc: u32 = std.hash.crc32(body.view_of()[before..body.len()])
+        oids.push(oid)
+        crcs.push(crc)
+        offsets.push(offset)
+    }
+    let count: u64 = oids.len()
+    body[8] = ((count >> 24u64) & 255u64).to_u8()
+    body[9] = ((count >> 16u64) & 255u64).to_u8()
+    body[10] = ((count >> 8u64) & 255u64).to_u8()
+    body[11] = (count & 255u64).to_u8()
+    let checksum: Vec<u8> = pack_checksum(fmt, body.view_of())
+    body.push_bytes(checksum.view_of())
+    let order: Vec<u64> = []
+    for i in 0..count {
+        order.push(i)
+    }
+    for i in 1..count {
+        let cur: u64 = order[i]
+        let j: u64 = i
+        while j > 0u64 && oid_greater(oids[order[j - 1u64]], oids[cur]) {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = cur
+    }
+    let idx: Vec<u8> = Vec.with_capacity(2048u64)
+    idx.push_byte(0xffu8)
+    idx.push_byte(116u8) // 't'
+    idx.push_byte(79u8)  // 'O'
+    idx.push_byte(99u8)  // 'c'
+    idx.push_u32_be(2u32)
+    let fan: [u32; 256] = [0u32; 256]
+    for i in 0..count {
+        let first: u8 = oids[order[i]].byte(0u64)
+        fan[first.to_u64()] = fan[first.to_u64()] + 1u32
+    }
+    let running: u32 = 0u32
+    for i in 0..256u64 {
+        running = running + fan[i]
+        idx.push_u32_be(running)
+    }
+    let raw_len: u64 = fmt.hash_len()
+    for i in 0..count {
+        let oid: git.Oid = oids[order[i]]
+        for k in 0..raw_len {
+            idx.push_byte(oid.byte(k))
+        }
+    }
+    for i in 0..count {
+        idx.push_u32_be(crcs[order[i]])
+    }
+    let large: Vec<u64> = []
+    for i in 0..count {
+        let off: u64 = offsets[order[i]]
+        if off > 0x7fff_ffffu64 {
+            let idx64: u32 = large.len().to_u32()
+            large.push(off)
+            idx.push_u32_be(0x8000_0000u32 | idx64)
+        } else {
+            idx.push_u32_be(off.to_u32())
+        }
+    }
+    for off in large {
+        idx.push_u64_be(off)
+    }
+    idx.push_bytes(checksum.view_of())
+    let idx_sum: Vec<u8> = pack_checksum(fmt, idx.view_of())
+    idx.push_bytes(idx_sum.view_of())
+    (body, idx, count.to_u32())
+}
+
+/// The checksum stored at the end of a pack buffer, or empty when too short.
+pub fn pack_stored_checksum(fmt: git.ObjectFormat, pack: [u8]) -> Vec<u8> {
+    let hlen: u64 = fmt.hash_len()
+    if pack.len() < hlen {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(hlen)
+    out.push_bytes(pack[pack.len() - hlen..pack.len()])
+    out
+}
+
+/// Verifies a pack's magic, version and trailing checksum. Returns the object count or fails
+/// `git.Error.BadPack` / `git.Error.UnsupportedFormat`.
+pub fn verify_pack(fmt: git.ObjectFormat, pack: [u8]) -> u64 fails { git.Error } {
+    let hlen: u64 = fmt.hash_len()
+    let count: u64 = validate_pack_header(fmt, pack, pack.len())?.to_u64()
+    let body: [u8] = pack[0u64..pack.len() - hlen]
+    let want: [u8] = pack[pack.len() - hlen..pack.len()]
+    if !digest_matches(fmt, body, want) {
+        fail git.Error.BadPack { at: 0u64 }
+    }
+    count
+}
+
+/// Installs `pack` + `idx` into `<objects_dir>/pack/pack-<checksum>.{pack,idx}` atomically.
+/// Returns the pack base name (without extension).
+pub fn install_pack_bytes(
+    objects_dir: str, fmt: git.ObjectFormat, pack: [u8], idx: [u8],
+) -> str needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let _ = verify_pack(fmt, pack)?
+    let checksum: str = std.enc.hex_str(pack_stored_checksum(fmt, pack).view_of())
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let pack_dir: str = std.path.join_in(flavor, objects_dir, "pack")
+    std.sys.Fs.make_dir_all(pack_dir.clone())?
+    let name: str = "pack-${checksum}"
+    std.sys.Fs.write_atomic(std.path.join_in(flavor, pack_dir.clone(), "${name}.pack"), pack)?
+    std.sys.Fs.write_atomic(std.path.join_in(flavor, pack_dir, "${name}.idx"), idx)?
+    name
+}
+
+/// Decodes one pack v2 entry header at `offset` in `pack`, returning
+/// `(kind_code, size, body_offset, ofs_delta_distance)`.
+pub fn parse_pack_entry_header(pack: [u8], offset: u64) -> Option<(u8, u64, u64, u64)> {
+    if offset >= pack.len() {
+        return .None
+    }
+    let c: u8 = pack[offset]
+    let kind: u8 = (c >> 4u8) & 7u8
+    let size: u64 = (c & 15u8).to_u64()
+    let shift: u64 = 4u64
+    let at: u64 = offset + 1u64
+    let byte: u8 = c
+    while (byte & 0x80u8) != 0u8 {
+        if at >= pack.len() || shift >= 64u64 {
+            return .None
+        }
+        byte = pack[at]
+        size = size | ((byte & 0x7fu8).to_u64() << shift)
+        shift += 7u64
+        at += 1u64
+    }
+    let neg: u64 = 0u64
+    if kind == 6u8 {
+        if at >= pack.len() {
+            return .None
+        }
+        let b: u8 = pack[at]
+        at += 1u64
+        neg = (b & 0x7fu8).to_u64()
+        let cont: u8 = b
+        while (cont & 0x80u8) != 0u8 {
+            if at >= pack.len() {
+                return .None
+            }
+            let nb: u8 = pack[at]
+            at += 1u64
+            neg = ((neg + 1u64) << 7u64) | (nb & 0x7fu8).to_u64()
+            cont = nb
+        }
+    }
+    .Some((kind, size, at, neg))
+}
+
+priv struct PackPending {
+    priv at: u64
+    priv kind_code: u8
+    priv size: u64
+    priv neg: u64
+    priv base_oid: git.Oid
+    priv data: Vec<u8>
+    priv done: bool
+}
+
+/// Decodes and resolves every object in `pack`, resolving deltas against each other. Does not
+/// resolve external (thin-pack) bases: use [[git.pack.resolve_pack_with_store]] for received packs.
+pub fn resolve_pack(
+    fmt: git.ObjectFormat, pack: [u8],
+) -> Vec<ResolvedObject> needs { std.sys.Fs } fails { git.Error } {
+    resolve_pack_with(fmt, pack, .None)?
+}
+
+/// Decodes and resolves every object in `pack`, using the existing object store at
+/// `existing_objects_dir` (when provided) to resolve thin-pack external delta bases.
+pub fn resolve_pack_with_store(
+    fmt: git.ObjectFormat, pack: [u8], existing_objects_dir: str,
+) -> Vec<ResolvedObject> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let resolved: Vec<ResolvedObject> = resolve_pack_with(fmt, pack, .Some(existing_objects_dir.clone()))?
+    resolved
+}
+
+priv fn resolve_pack_with(
+    fmt: git.ObjectFormat, pack: [u8], existing_objects_dir: Option<str>,
+) -> Vec<ResolvedObject> needs { std.sys.Fs } fails { git.Error } {
+    let hlen: u64 = fmt.hash_len()
+    let count: u64 = verify_pack(fmt, pack)?
+    let end: u64 = pack.len() - hlen
+    let at: u64 = 12u64
+    let objs: Vec<ResolvedObject> = []
+    let obj_offsets: Vec<u64> = []
+    let pending: Vec<PackPending> = []
+    let scratch = std.compress.deflate.InflateScratch.new()
+    for _ in 0..count {
+        if at >= end {
+            fail git.Error.BadPack { at }
+        }
+        let .Some((kind_code, size, body_off, neg)) = parse_pack_entry_header(pack, at) else {
+            fail git.Error.BadPack { at }
+        }
+        let data: Vec<u8> = Vec.with_capacity_u8(size)
+        let base_oid: git.Oid = git.Oid.zero(fmt)
+        let mut_data_off: u64 = body_off
+        if kind_code == 7u8 {
+            if body_off + hlen > end {
+                fail git.Error.BadPack { at: body_off }
+            }
+            let .Some(bo) = git.Oid.try_from_bytes(fmt, pack[body_off..body_off + hlen]) else {
+                fail git.Error.BadPack { at: body_off }
+            }
+            base_oid = bo
+            mut_data_off = body_off + hlen
+        }
+        let opts: std.compress.deflate.Options = std.compress.deflate.Options {
+            max_out: size,
+            size_hint: size,
+        }
+        let res: std.compress.deflate.InflatedInto = try {
+            std.compress.deflate.inflate_zlib_consumed_with_scratch_into(
+                pack[mut_data_off..end], opts, mut scratch, mut data,
+            )?
+        } catch {
+            _ => fail git.Error.BadPack { at: mut_data_off },
+        }
+        if res.written != size {
+            fail git.Error.BadPack { at: mut_data_off }
+        }
+        let next: u64 = mut_data_off + res.consumed
+        if kind_code >= 1u8 && kind_code <= 4u8 {
+            let kind: git.ObjectKind = match git.ObjectKind.from_pack_type(kind_code) {
+                .Some(k) => k,
+                .None => fail git.Error.BadPack { at },
+            }
+            let oid: git.Oid = git.Oid.hash_object(fmt, kind, data.view_of())
+            objs.push(ResolvedObject { oid, kind, data })
+            obj_offsets.push(at)
+        } else if kind_code == 6u8 || kind_code == 7u8 {
+            pending.push(PackPending {
+                at,
+                kind_code,
+                size,
+                neg,
+                base_oid,
+                data,
+                done: false,
+            })
+        } else {
+            fail git.Error.BadPack { at }
+        }
+        at = next
+    }
+    let by_offset = Map.new<u64, u64>()
+    let by_oid = Map.new<git.Oid, u64>()
+    for i in 0..objs.len() {
+        by_offset.insert(obj_offsets[i], i)
+        by_oid.insert(objs[i].oid, i)
+    }
+    let n: u64 = pending.len()
+    let done_count: u64 = 0u64
+    loop {
+        let progressed: bool = false
+        for i in 0..n {
+            if pending[i].done {
+                continue
+            }
+            let base_idx: Option<u64> = if pending[i].kind_code == 6u8 {
+                if pending[i].at > pending[i].neg {
+                    by_offset.get_cloned(pending[i].at - pending[i].neg)
+                } else {
+                    .None
+                }
+            } else {
+                by_oid.get_cloned(pending[i].base_oid)
+            }
+            if base_idx is .Some(bi) {
+                let base_data: [u8] = objs[bi].data.view_of()
+                let delta: [u8] = pending[i].data.view_of()
+                let result: Vec<u8> = try {
+                    apply_delta(base_data, delta, DEFAULT_MAX_OBJECT_BYTES)?
+                } catch {
+                    _ => fail git.Error.BadPack { at: pending[i].at },
+                }
+                let kind: git.ObjectKind = objs[bi].kind
+                let oid: git.Oid = git.Oid.hash_object(fmt, kind, result.view_of())
+                let new_idx: u64 = objs.len()
+                objs.push(ResolvedObject { oid, kind, data: result })
+                obj_offsets.push(pending[i].at)
+                by_offset.insert(pending[i].at, new_idx)
+                by_oid.insert(oid, new_idx)
+                pending[i].done = true
+                done_count += 1u64
+                progressed = true
+            } else if pending[i].kind_code == 7u8 {
+                if existing_objects_dir is .Some(dir) {
+                    let found: Option<git.object.Object> = try {
+                        let store: git.object.Store = git.object.Store.open_dir(dir, fmt)?
+                        .Some(store.read(pending[i].base_oid)?)
+                    } catch {
+                        _ => .None,
+                    }
+                    if found is .Some(obj) {
+                        let result: Vec<u8> = try {
+                            apply_delta(obj.data.view_of(), pending[i].data.view_of(), DEFAULT_MAX_OBJECT_BYTES)?
+                        } catch {
+                            _ => fail git.Error.BadPack { at: pending[i].at },
+                        }
+                        let kind: git.ObjectKind = obj.kind
+                        let oid: git.Oid = git.Oid.hash_object(fmt, kind, result.view_of())
+                        let new_idx: u64 = objs.len()
+                        objs.push(ResolvedObject { oid, kind, data: result })
+                        obj_offsets.push(pending[i].at)
+                        by_offset.insert(pending[i].at, new_idx)
+                        by_oid.insert(oid, new_idx)
+                        pending[i].done = true
+                        done_count += 1u64
+                        progressed = true
+                    }
+                }
+            }
+        }
+        if done_count == n {
+            break
+        }
+        if !progressed {
+            fail git.Error.ObjectNotFound
+        }
+    }
+    objs
+}
+
+/// Encodes a pack + idx from resolved objects for `fmt`.
+pub fn encode_pack_from_resolved(fmt: git.ObjectFormat, objects: [PackInput]) -> (Vec<u8>, Vec<u8>) {
+    let (pack, idx, _) = encode_pack_with_index(fmt, objects)
+    (pack, idx)
+}
+
+/// Builds a `PackInput` from a `git.object.Object`.
+pub fn pack_input_from_object(obj: git.object.Object) -> PackInput {
+    PackInput { kind: obj.kind, data: obj.data.clone() }
+}

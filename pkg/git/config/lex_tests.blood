@@ -81,17 +81,17 @@ test "next_item lexes sections, subsections, inline items, comments, and bare ke
     assert data[at - 1] == '='
     skip_no_alloc(data, mut at)?
     assert next_item(data, mut at)? == .Some(.Section(Section {
-        from: 33, to: 37, has_subsection: true,
+        from: 33, to: 37, has_subsection: true, sub_from: 38, sub_to: 41,
     }))
     assert next_item(data, mut at)? is .None
 
     let quoted = std.bytes.of_str("[rem\r\"a\\\"b\\\\c\\x]d\"]\n[.sub]\nb1 \t\nb2\r\nb3")
     at = 0
     assert next_item(quoted, mut at)? == .Some(.Section(Section {
-        from: 1, to: 4, has_subsection: true,
+        from: 1, to: 4, has_subsection: true, sub_from: 6, sub_to: 17,
     }))
     assert next_item(quoted, mut at)? == .Some(.Section(Section {
-        from: 21, to: 21, has_subsection: true,
+        from: 21, to: 21, has_subsection: true, sub_from: 22, sub_to: 25,
     }))
     assert next_item(quoted, mut at)? == .Some(.BareKey { from: 27, to: 29 })
     assert next_item(quoted, mut at)? == .Some(.BareKey { from: 32, to: 34 })

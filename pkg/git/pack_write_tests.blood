@@ -1,0 +1,141 @@
+/// Tests for pack encoding, indexing, verification, delta resolution, and installation against
+/// the real `git` binary.
+namespace git.pack
+
+priv fn pack_test_inputs() -> Vec<PackInput> {
+    [
+        PackInput { kind: .Blob, data: std.bytes.of_str("hello pack\n") },
+        PackInput { kind: .Blob, data: std.bytes.of_str("second blob\n") },
+    ]
+}
+
+test "encode_pack_with_index produces a pack git index-pack accepts (SHA-1)" {
+    provide { std.sys.Host } {
+        let inputs: Vec<PackInput> = pack_test_inputs()
+        let (pack, idx, count): (Vec<u8>, Vec<u8>, u32) = encode_pack_with_index(.Sha1, inputs.view_of())
+        assert count == 2u32
+        assert verify_pack(.Sha1, pack.view_of())?
+            == 2u64
+        let tmp = std.r#test.TempDir.with_prefix("git_pack")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let pack_path: str = std.path.join(dir, "test.pack")
+        std.sys.Fs.write_atomic(pack_path, pack.view_of())?
+        let cmd: std.sys.Command = std.sys.command("git")
+        std.sys.arg(mut cmd, "index-pack")
+        std.sys.arg(mut cmd, "-v")
+        std.sys.arg(mut cmd, pack_path)
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        assert out.status
+            is .Code(0u8)
+        let objs: Vec<ResolvedObject> = resolve_pack(.Sha1, pack.view_of())?
+        assert objs.len() == 2u64
+        let _ = idx
+    }
+}
+
+test "encode_pack_with_index produces a pack git index-pack accepts (SHA-256)" {
+    provide { std.sys.Host } {
+        let inputs: Vec<PackInput> = pack_test_inputs()
+        let (pack, _idx, count): (Vec<u8>, Vec<u8>, u32) = encode_pack_with_index(.Sha256, inputs.view_of())
+        assert count == 2u32
+        assert verify_pack(.Sha256, pack.view_of())?
+            == 2u64
+        let tmp = std.r#test.TempDir.with_prefix("git_pack256")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let pack_path: str = std.path.join(dir, "test.pack")
+        std.sys.Fs.write_atomic(pack_path, pack.view_of())?
+        let cmd: std.sys.Command = std.sys.command("git")
+        std.sys.arg(mut cmd, "index-pack")
+        std.sys.arg(mut cmd, "-v")
+        std.sys.arg(mut cmd, "--object-format=sha256")
+        std.sys.arg(mut cmd, pack_path)
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        assert out.status
+            is .Code(0u8)
+        let objs: Vec<ResolvedObject> = resolve_pack(.Sha256, pack.view_of())?
+        assert objs.len() == 2u64
+    }
+}
+
+test "verify_pack rejects a corrupted checksum" {
+    let inputs: Vec<PackInput> = pack_test_inputs()
+    let (pack, _, _): (Vec<u8>, Vec<u8>, u32) = encode_pack_with_index(.Sha1, inputs.view_of())
+    let last: u64 = pack.len() - 1u64
+    pack[last] = pack[last] ^ 0xffu8
+    let bad: bool = try {
+        let _ = verify_pack(.Sha1, pack.view_of())?
+        false
+    } catch {
+        git.Error.BadPack { .. } => true,
+        _ => false,
+    }
+    assert bad
+    let bad_magic: bool = try {
+        let _ = verify_pack(.Sha1, b"XXXX")?
+        false
+    } catch {
+        git.Error.BadPack { .. } => true,
+        _ => false,
+    }
+    assert bad_magic
+}
+
+test "resolve_pack reads a pack Git wrote, including delta chains" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("git_pack_ro")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo: str = std.r#test.TempDir.path(tmp)
+        let repo_c: str = repo.clone()
+        let init: std.sys.Command = std.sys.argv_command(["git", "init", "-q", repo.clone()])
+        let _ = std.sys.Process.run(init)?
+        let _ = std.sys.Process.run(std.sys.argv_command(["git", "-C", repo.clone(), "config", "commit.gpgsign", "false"]))?
+        let body: str = "line one\nline two\nline three\nline four\nline five\nline six\nline seven\n"
+        for n in 0..4u64 {
+            let content: str = "${body}variant ${n}\n"
+            std.sys.Fs.write_atomic(std.path.join(repo.clone(), "f${n}.txt"), std.bytes.of_str(content).view_of())?
+        }
+        let add: std.sys.Command = std.sys.argv_command(["git", "-C", repo.clone(), "add", "."])
+        let _ = std.sys.Process.run(add)?
+        let commit: std.sys.Command = std.sys.argv_command(["git", "-C", repo.clone(), "-c", "user.name=T", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "commit", "-qm", "init"])
+        let _ = std.sys.Process.run(commit)?
+        let repack: std.sys.Command = std.sys.argv_command(["git", "-C", repo.clone(), "repack", "-a", "-d", "-q"])
+        let _ = std.sys.Process.run(repack)?
+        let pack_dir: str = std.path.join(repo_c.clone(), ".git/objects/pack")
+        let dir = std.sys.Fs.list(pack_dir)?
+        let pack_file: str = ""
+        for de in dir {
+            if std.text.ends_with(de.name, ".pack") {
+                pack_file = std.path.join(pack_dir.clone(), de.name.clone())
+            }
+        }
+        assert pack_file.len() > 0u64
+        let pack: Vec<u8> = std.sys.Fs.read(pack_file)?
+        let objs: Vec<ResolvedObject> = resolve_pack(.Sha1, pack.view_of())?
+        assert objs.len() >= 6u64
+        for o in objs {
+            assert git.Oid.hash_object(.Sha1, o.kind, o.data.view_of())
+                == o.oid
+        }
+    }
+}
+
+test "install_pack_bytes places a readable pack under objects/pack" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("git_install")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let objects_dir: str = std.path.join(dir, "objects")
+        std.sys.Fs.make_dir_all(objects_dir)?
+        let inputs: Vec<PackInput> = pack_test_inputs()
+        let (pack, idx, _): (Vec<u8>, Vec<u8>, u32) = encode_pack_with_index(.Sha1, inputs.view_of())
+        let name: str = install_pack_bytes(objects_dir, .Sha1, pack.view_of(), idx.view_of())?
+        assert std.text.starts_with(name, "pack-")
+        let store: git.object.Store = git.object.Store.open_dir(objects_dir, .Sha1)?
+        let oid: git.Oid = git.Oid.hash_object(.Sha1, .Blob, b"hello pack\n")
+        let data: Vec<u8> = store.read_blob(oid)?
+        assert std.bytes.to_str(data.view_of())?
+            == "hello pack\n"
+    }
+}

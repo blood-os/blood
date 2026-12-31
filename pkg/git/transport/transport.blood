@@ -1,0 +1,425 @@
+/// Git smart HTTP transport (client side) over Blood's `http.Client`: `GET info/refs?service=...`
+/// capability advertisement, `POST git-upload-pack` fetch, and `POST git-receive-pack` push.
+/// HTTPS is the supported remote transport (SSH is deferred).
+namespace git.transport
+
+/// Transport-layer failure: URL validation, HTTP status, or a wrapped wire-protocol error.
+@derive(Eq, Show)
+pub enum Error {
+    BadUrl
+    Http { status: u16 }
+    Protocol { error: git.protocol.Error }
+}
+
+/// Endpoint split from a remote URL: `base` is the repository URL without a trailing slash.
+pub struct RemoteUrl {
+    pub raw: str
+    pub base: str
+    pub username: str = ""
+    pub password: str = ""
+    pub scheme: str = ""
+}
+
+/// Maximum bytes accepted for a smart HTTP advertisement (64 MiB).
+pub const MAX_ADVERTISEMENT_BYTES: u64 = 67_108_864u64
+
+/// Maximum bytes accepted for a fetch/push response (512 MiB).
+pub const MAX_RPC_RESPONSE_BYTES: u64 = 536_870_912u64
+
+/// Parses a repository URL, stripping a trailing slash and extracting optional `user:pass@`
+/// credentials from the authority.
+pub fn parse_remote_url(url: str) -> RemoteUrl fails { Error } {
+    let scheme_end: u64 = try {
+        std.text.find(url, "://")?
+    } catch {
+        std.NotFound { .. } => fail Error.BadUrl,
+    }
+    let scheme: str = url[0u64..scheme_end].clone()
+    if !(std.text.eq_ignore_ascii_case(scheme, "https") || std.text.eq_ignore_ascii_case(scheme, "http")) {
+        fail Error.BadUrl
+    }
+    let rest: str = url[scheme_end + 3u64..url.len()].clone()
+    let slash: u64 = std.bytes.find_byte(rest, 0u64, rest.len(), '/')
+    let authority: str = if slash < rest.len() { rest[0u64..slash].clone() } else { rest.clone() }
+    let path_rest: str = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "" }
+    let at: u64 = std.bytes.find_byte(authority, 0u64, authority.len(), '@')
+    let username: str = ""
+    let password: str = ""
+    let hostport: str = authority.clone()
+    if at < authority.len() {
+        let userinfo: str = authority[0u64..at].clone()
+        hostport = authority[at + 1u64..authority.len()].clone()
+        let colon: u64 = std.bytes.find_byte(userinfo, 0u64, userinfo.len(), ':')
+        if colon < userinfo.len() {
+            username = userinfo[0u64..colon].clone()
+            password = userinfo[colon + 1u64..userinfo.len()].clone()
+        } else {
+            username = userinfo
+        }
+    }
+    if hostport.len() == 0u64 {
+        fail Error.BadUrl
+    }
+    let base_text: str = "${scheme}://${hostport}${path_rest}"
+    let len: u64 = base_text.len()
+    while len > 0u64 && base_text.byte(len - 1u64) == '/' {
+        len = len - 1u64
+    }
+    let base: str = base_text[0u64..len].clone()
+    RemoteUrl { raw: url.clone(), base, username, password, scheme }
+}
+
+/// Whether this URL uses `https`.
+pub fn RemoteUrl.is_https(u: RemoteUrl) -> bool {
+    std.text.eq_ignore_ascii_case(u.scheme, "https")
+}
+
+/// Builds the `Authorization: Basic ...` header value for `u`, or `.None` when no credentials
+/// are present.
+pub fn RemoteUrl.basic_auth(u: RemoteUrl) -> Option<str> {
+    if u.username.len() == 0u64 {
+        return .None
+    }
+    let cred: str = "${u.username}:${u.password}"
+    let encoded: str = std.enc.base64_str(std.bytes.of_str(cred).view_of(), .Standard)
+    .Some("Basic ${encoded}")
+}
+
+/// Appends `(name, value)` to a `ClientHeaders` builder, failing `Error.BadUrl` if invalid.
+priv fn transport_headers_set(
+    mut headers: http.ClientHeaders, name: str, value: str,
+) fails { Error } {
+    try {
+        headers.set(name, value)?
+    } catch {
+        _ => fail Error.BadUrl,
+    }
+}
+
+/// Builds the `GET <base>/info/refs?service=<service>` request.
+pub fn smart_info_refs_request(u: RemoteUrl, service: str, want_v2: bool) -> http.ClientRequest fails { Error } {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    transport_headers_set(mut headers, "User-Agent", git.protocol.AGENT)?
+    if want_v2 {
+        transport_headers_set(mut headers, "Git-Protocol", "version=2")?
+    }
+    if u.basic_auth() is .Some(auth) {
+        transport_headers_set(mut headers, "Authorization", auth)?
+    }
+    http.ClientRequest {
+        method: http.Method.Get,
+        url: "${u.base}/info/refs?service=${service}",
+        headers,
+        body: http.ClientBody.Empty,
+        timeout: http.ClientTimeout.default(),
+        max_response_bytes: MAX_ADVERTISEMENT_BYTES,
+    }
+}
+
+/// Builds a `POST <base>/<service>` request with the given binary body.
+pub fn smart_rpc_request(
+    u: RemoteUrl, service: str, move body: Vec<u8>, want_v2: bool,
+) -> http.ClientRequest fails { Error } {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    transport_headers_set(mut headers, "User-Agent", git.protocol.AGENT)?
+    transport_headers_set(mut headers, "Content-Type", "application/x-${service}-request")?
+    transport_headers_set(mut headers, "Accept", "application/x-${service}-result")?
+    if want_v2 {
+        transport_headers_set(mut headers, "Git-Protocol", "version=2")?
+    }
+    if u.basic_auth() is .Some(auth) {
+        transport_headers_set(mut headers, "Authorization", auth)?
+    }
+    http.ClientRequest {
+        method: http.Method.Post,
+        url: "${u.base}/${service}",
+        headers,
+        body: http.ClientBody.Bytes { data: body },
+        timeout: http.ClientTimeout.default(),
+        max_response_bytes: MAX_RPC_RESPONSE_BYTES,
+    }
+}
+
+/// One remote reference plus the request/response smart-HTTP state for a repository.
+pub struct RemoteSession {
+    pub url: RemoteUrl
+    pub service: str
+    pub want_v2: bool = true
+    pub last_status: u16 = 0u16
+}
+
+/// Starts a session for a remote repository URL and service (normally `git-upload-pack`).
+pub fn RemoteSession.new(url: str, service: str) -> RemoteSession fails { Error } {
+    RemoteSession { url: parse_remote_url(url)?, service: service.clone(), want_v2: true, last_status: 0u16 }
+}
+
+/// Updates `s.url.base` from a final response URL, stripping the endpoint suffix that follows the
+/// repository base (`/info/refs?...` or `/<service>`), so redirects keep later requests on the
+/// same repository.
+priv fn adopt_response_base(mut s: RemoteSession, resp_url: str) {
+    let info_pos: u64 = try {
+        std.text.find(resp_url, "/info/refs")?
+    } catch {
+        std.NotFound { .. } => resp_url.len(),
+    }
+    let svc_pos: u64 = try {
+        std.text.find(resp_url, "/${s.service}")?
+    } catch {
+        std.NotFound { .. } => resp_url.len(),
+    }
+    let cut: u64 = if info_pos < svc_pos { info_pos } else { svc_pos }
+    if cut < resp_url.len() {
+        let base: str = resp_url[0u64..cut].clone()
+        if base.len() > 0u64 && std.text.starts_with(base, "http") {
+            s.url.base = base
+        }
+    }
+}
+
+/// Fetches the raw `info/refs?service=<service>` response body. Follows redirects, fails
+/// `Error.Http` on non-200 and `Error.Protocol` if the content type is not the smart-protocol
+/// advertisement.
+pub fn RemoteSession.advertise(mut s: RemoteSession) -> Vec<u8> needs { http.Client } fails { Error } {
+    let req: http.ClientRequest = smart_info_refs_request(s.url, s.service, s.want_v2)?
+    let resp: http.ClientResponse = try {
+        http.execute_with_redirects(req, http.RedirectConfig {})?
+    } catch {
+        _ => fail Error.Http { status: 0u16 },
+    }
+    let final_url: str = resp.url.clone()
+    s.last_status = resp.status
+    if resp.status != 200u16 {
+        fail Error.Http { status: resp.status }
+    }
+    adopt_response_base(mut s, final_url)
+    let ct: str = resp.header("Content-Type") ?? ""
+    if !std.text.starts_with(ct, "application/x-${s.service}-advertisement") {
+        fail Error.Protocol { error: git.protocol.Error.Unsupported }
+    }
+    let bytes: Vec<u8> = Vec.with_capacity_u8(resp.body.len())
+    bytes.push_bytes(resp.bytes())
+    bytes
+}
+
+/// Sends a POST RPC body to `<base>/<service>` and returns the response bytes. Follows redirects
+/// and fails `Error.Http` on non-200.
+pub fn RemoteSession.rpc(mut s: RemoteSession, move body: Vec<u8>) -> Vec<u8> needs { http.Client } fails { Error } {
+    let req: http.ClientRequest = smart_rpc_request(s.url, s.service, move body, s.want_v2)?
+    let resp: http.ClientResponse = try {
+        http.execute_with_redirects(req, http.RedirectConfig {})?
+    } catch {
+        _ => fail Error.Http { status: 0u16 },
+    }
+    let final_url: str = resp.url.clone()
+    s.last_status = resp.status
+    if resp.status != 200u16 {
+        fail Error.Http { status: resp.status }
+    }
+    adopt_response_base(mut s, final_url)
+    let ct: str = resp.header("Content-Type") ?? ""
+    if ct.len() > 0u64 && !std.text.starts_with(ct, "application/x-${s.service}-result") {
+        fail Error.Protocol { error: git.protocol.Error.Unsupported }
+    }
+    let bytes: Vec<u8> = Vec.with_capacity_u8(resp.body.len())
+    bytes.push_bytes(resp.bytes())
+    bytes
+}
+
+/// Fetches the initial advertisement for `session`, retrying without protocol v2 when a server
+/// answers 403 to the v2 request.
+priv fn advertise_with_fallback(mut session: RemoteSession) -> Vec<u8> needs { http.Client } fails { Error } {
+    let advert: Vec<u8> = try {
+        session.advertise()?
+    } catch {
+        Error.Http { status } => {
+            if status == 403u16 && session.want_v2 {
+                session.want_v2 = false
+                session.advertise()?
+            } else {
+                fail Error.Http { status }
+            }
+        },
+        e => fail e,
+    }
+    advert
+}
+
+/// Lists remote refs over smart HTTP, negotiating protocol v2 when the server offers it and
+/// falling back to the v0/v1 advertisement otherwise.
+pub fn list_remote_refs(url: str) -> Vec<git.protocol.RemoteRef> needs { http.Client } fails { Error } {
+    let session: RemoteSession = RemoteSession.new(url, "git-upload-pack")?
+    let advert: Vec<u8> = advertise_with_fallback(mut session)?
+    let caps: Option<git.protocol.Capabilities> = git.protocol.parse_v2_capabilities(advert.view_of())
+    if caps is .Some(c) {
+        let c: git.protocol.Capabilities = caps ?? git.protocol.empty_capabilities()
+        let req: Vec<u8> = git.protocol.encode_ls_refs_request(c.object_format)
+        let resp: Vec<u8> = session.rpc(move req)?
+        let parsed: Vec<git.protocol.RemoteRef> = try {
+            git.protocol.parse_ls_refs_response(c.object_format, resp.view_of())?
+        } catch {
+            e => fail Error.Protocol { error: e },
+        }
+        return parsed
+    }
+    let adv: git.protocol.V1Advertisement = git.protocol.parse_v1_advertisement(advert.view_of())
+    adv.refs
+}
+
+/// Converts a slice of OIDs into an owned `Vec`.
+pub fn oid_vec(ids: [git.Oid]) -> Vec<git.Oid> {
+    let out: Vec<git.Oid> = Vec.with_capacity(ids.len())
+    for id in ids {
+        out.push(id)
+    }
+    out
+}
+
+/// Result of `fetch` over smart HTTP: the negotiated protocol version and the fetch reply.
+pub struct HttpFetchResult {
+    pub protocol_version: u64
+    pub object_format: git.ObjectFormat
+    pub reply: git.protocol.FetchReply
+}
+
+/// Requests objects for `wants` with optional `haves` and filter over smart HTTP, returning the
+/// pack and protocol metadata. Prefers protocol v2; falls back to v0/v1.
+pub fn fetch_objects(
+    url: str, wants: [git.Oid], haves: [git.Oid], filter: str,
+) -> HttpFetchResult needs { http.Client } fails { Error } {
+    let session: RemoteSession = RemoteSession.new(url, "git-upload-pack")?
+    let advert: Vec<u8> = advertise_with_fallback(mut session)?
+    let caps: Option<git.protocol.Capabilities> = git.protocol.parse_v2_capabilities(advert.view_of())
+    if caps is .Some(_) {
+        let c: git.protocol.Capabilities = caps ?? git.protocol.empty_capabilities()
+        let eff_filter: str = if c.fetch_filter { filter.clone() } else { "" }
+        if filter.len() > 0u64 && !c.fetch_filter {
+            fail Error.Protocol { error: git.protocol.Error.Unsupported }
+        }
+        let req: Vec<u8> = git.protocol.encode_fetch_v2_request(git.protocol.FetchRequest {
+            wants: oid_vec(wants),
+            haves: oid_vec(haves),
+            done: true,
+            filter: eff_filter,
+            ofs_delta: true,
+            thin_pack: true,
+            include_tag: true,
+            no_progress: false,
+            deepen: .None,
+            object_format: c.object_format,
+        })
+        let resp: Vec<u8> = session.rpc(move req)?
+        let reply: git.protocol.FetchReply = try {
+            git.protocol.parse_fetch_v2_response(c.object_format, resp.view_of())?
+        } catch {
+            e => fail Error.Protocol { error: e },
+        }
+        return HttpFetchResult { protocol_version: 2u64, object_format: c.object_format, reply }
+    }
+    let adv: git.protocol.V1Advertisement = git.protocol.parse_v1_advertisement(advert.view_of())
+    let v1_filter: str = if adv.caps.filter { filter.clone() } else { "" }
+    if filter.len() > 0u64 && !adv.caps.filter {
+        fail Error.Protocol { error: git.protocol.Error.Unsupported }
+    }
+    let v1_caps: str = v1_fetch_caps(adv.caps)
+    let req: Vec<u8> = git.protocol.encode_fetch_v1_request(git.protocol.FetchRequest {
+        wants: oid_vec(wants),
+        haves: oid_vec(haves),
+        done: true,
+        filter: v1_filter,
+        ofs_delta: true,
+        thin_pack: true,
+        include_tag: true,
+        no_progress: false,
+        deepen: .None,
+        object_format: adv.caps.object_format,
+    }, v1_caps, adv.caps.object_format)
+    session.want_v2 = false
+    let resp: Vec<u8> = session.rpc(move req)?
+    let reply: git.protocol.FetchReply = try {
+        git.protocol.parse_fetch_v1_response(adv.caps.object_format, resp.view_of())?
+    } catch {
+        e => fail Error.Protocol { error: e },
+    }
+    HttpFetchResult { protocol_version: 1u64, object_format: adv.caps.object_format, reply }
+}
+
+/// Chooses the v0/v1 fetch capability string from what the server advertises.
+pub fn v1_fetch_caps(caps: git.protocol.Capabilities) -> str {
+    let out: str = ""
+    if caps.multi_ack_detailed {
+        out.push("multi_ack_detailed ")
+    } else if caps.multi_ack {
+        out.push("multi_ack ")
+    }
+    if caps.side_band_64k {
+        out.push("side-band-64k ")
+    } else if caps.side_band {
+        out.push("side-band ")
+    }
+    if caps.ofs_delta {
+        out.push("ofs-delta ")
+    }
+    if caps.no_progress {
+        out.push("no-progress ")
+    }
+    if caps.include_tag {
+        out.push("include-tag ")
+    }
+    out.trim().clone()
+}
+
+/// Chooses receive-pack capabilities from what the server advertises: `report-status` is
+/// required (so ref rejections are observed), the others only when offered.
+pub fn v1_push_caps(caps: git.protocol.Capabilities) -> str fails { Error } {
+    if !caps.report_status && !caps.report_status_v2 {
+        fail Error.Protocol { error: git.protocol.Error.Unsupported }
+    }
+    let out: str = "report-status "
+    if caps.report_status_v2 {
+        out.push("report-status-v2 ")
+    }
+    if caps.side_band_64k {
+        out.push("side-band-64k ")
+    }
+    if caps.delete_refs {
+        out.push("delete-refs ")
+    }
+    if caps.atomic {
+        out.push("atomic ")
+    }
+    if caps.ofs_delta {
+        out.push("ofs-delta ")
+    }
+    out.trim().clone()
+}
+
+/// Pushes `commands` with `pack` bytes to `git-receive-pack` over smart HTTP (v0/v1 framing,
+/// which Git's receive-pack always uses over HTTP). The `caps` argument, when non-empty, is
+/// appended to the capabilities negotiated from the advertisement.
+pub fn push_objects(
+    url: str, commands: [git.protocol.PushCommand], pack: [u8], caps: str,
+) needs { http.Client } fails { Error } {
+    let session: RemoteSession = RemoteSession.new(url, "git-receive-pack")?
+    session.want_v2 = false
+    let advert: Vec<u8> = session.advertise()?
+    let adv: git.protocol.V1Advertisement = git.protocol.parse_v1_advertisement(advert.view_of())
+    let fmt: git.ObjectFormat = adv.caps.object_format
+    let negotiated: str = v1_push_caps(adv.caps)?
+    let used_caps: str = if caps.len() > 0u64 { "${negotiated} ${caps}" } else { negotiated.clone() }
+    let body: Vec<u8> = git.protocol.encode_push_v1(fmt, commands, pack, used_caps)
+    let resp: Vec<u8> = session.rpc(move body)?
+    let reply: git.protocol.PushReply = try {
+        git.protocol.parse_push_response(resp.view_of())?
+    } catch {
+        e => fail Error.Protocol { error: e },
+    }
+    if !reply.unpack_ok {
+        fail Error.Protocol { error: git.protocol.Error.Rejected { message: "unpack failed: ${reply.unpack_message}" } }
+    }
+    for (name, ok, reason) in reply.ref_status {
+        if !ok {
+            fail Error.Protocol { error: git.protocol.Error.Rejected { message: "${name}: ${reason}" } }
+        }
+    }
+    ()
+}
