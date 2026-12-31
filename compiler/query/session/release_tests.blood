@@ -1602,7 +1602,7 @@ test "trim_for_close evicts non-close and persisted bulk outputs while preservin
             cs.trim_for_close()
 
             for p in cs.reader.wave.computed.keys_view() {
-                assert !(p.phase is .Expand | .Emit | .Behavior | .Members | .Check | .Access | .Test)
+                assert !(p.phase is .Expand | .Emit | .Behavior | .Members | .Check | .Access | .Test | .Unit | .CountedUnit | .Link)
             }
             assert cs.reader.cache.objects.len() == 0u64
             assert cs.reader.cache.blocks.len() == 0u64
@@ -1613,8 +1613,21 @@ test "trim_for_close evicts non-close and persisted bulk outputs while preservin
             assert_closed_bundle_exact(got_bundle, want_bundle)
             assert cs.complete_selection()
             assert cs.binding(main_id) is .Some(_)
+            // Decoded `.Instance` payloads were dropped during `closed_with_link`.
+            for p in cs.reader.wave.computed.keys_view() {
+                assert !(p.phase is .Instance)
+            }
 
-            let (got_obs, got_count, got_bindings) = cs.replay_evidence()?
+            // Fresh build with retain_evidence_on_release() preserves .Link/.Unit/.Instance so
+            // replay_evidence matches the untrimmed session.
+            let cs_ev = real_check(src, req)?
+            defer cs_ev.close()
+            cs_ev.retain_evidence_on_release()
+            let ev_link = cs_ev.selected_link(root)?
+            cs_ev.trim_for_close()
+            let ev_bundle = cs_ev.closed_with_link(root, ev_link)?
+            assert_closed_bundle_exact(ev_bundle, want_bundle)
+            let (got_obs, got_count, got_bindings) = cs_ev.replay_evidence()?
             assert got_obs == want_obs && got_count == want_count
             assert got_bindings.bindings == want_bindings.bindings && got_bindings.packages == want_bindings.packages
 

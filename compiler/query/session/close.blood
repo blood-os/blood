@@ -4,6 +4,7 @@ priv fn close_link_inputs_cached(
     mut r: PinnedQuery, link: blood_core.Product, inputs: LinkInputs,
     plan: CloseCachePlan, index_kind: IndexKind, replayed_from: Option<CacheStamp>,
     body_mode: CloseBodyMode = .Eager,
+    drop_resident_checked: bool = false,
 ) -> (ClosedBundle, Option<PendingCloseWrite>) needs { std.sys.Fs } fails { QueryFault } {
     let pin = r.cache.pin.fence
     // The wave travels as its own value for this pass, so an admission can extend the input memo it
@@ -12,11 +13,11 @@ priv fn close_link_inputs_cached(
     let closed = match plan {
         .Bypass => try close_link_cached(
             mut r.owner, mut r.cache, pin, mut wave, link, inputs,
-            "", false, index_kind, replayed_from, .Eager,
+            "", false, index_kind, replayed_from, .Eager, drop_resident_checked,
         )
         .Store { disk_dir, writable } => try close_link_cached(
             mut r.owner, mut r.cache, pin, mut wave, link, inputs,
-            disk_dir, writable, index_kind, replayed_from, body_mode,
+            disk_dir, writable, index_kind, replayed_from, body_mode, drop_resident_checked,
         )
     }
     r.wave = wave
@@ -375,11 +376,47 @@ priv fn close_output_digest(wave: Wave, key: blood_core.OutputKey, out: blood_co
     wave.memo.digests.get_cloned(key) ?? blood_core.projection(out).digest
 }
 
+/// Remove `.Instance` payloads from `wave.computed` once `predecode_close_units` has decoded them
+/// into `slots`, keeping `wave.lazy_facets` and `FailedReads` epoch accounting consistent.
+priv fn drop_predecoded_instances(
+    mut wave: Wave,
+    keys: [DevKey],
+    slots: [Option<PredecodedUnit>],
+) {
+    let dropped: Vec<Vec<blood_core.Output>> = []
+    for k in 0..keys.len() {
+        if k < slots.len() && slots[k] is .Some(_) {
+            if wave.computed.remove(keys[k].instance()) is .Some(outs) {
+                dropped.push(move outs)
+            }
+        }
+    }
+    if dropped.len() == 0 { return }
+    if dropped.len() >= RELEASE_PAR_MIN {
+        let width = dag_pool_width()
+        if width >= 2 {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                release_vec<Vec<blood_core.Output>>(mut dropped, width)
+            }
+        }
+    }
+    if wave.lazy_facets.len() != 0 {
+        let old_lazy = std.mem.replace<Set<blood_core.OutputKey>>(mut wave.lazy_facets, Set.new<blood_core.OutputKey>())
+        for key in old_lazy.items_view() {
+            if wave.computed.contains(key.provider) {
+                let _ = wave.lazy_facets.insert(key)
+            }
+        }
+    }
+    note_computed_removed(mut wave)
+    if release_should_trim(std.perf.rss_bytes()) { let _ = std.rt.trim_heap() }
+}
+
 /// Replay every unit's `.Instance` memo, decode resident units via `predecode_close_units`, and
 /// stream lazy `.CheckedUnit` blobs in `(block, start)` order without inserting duplicate copies
 /// into `cache.objects` or `wave.computed` (preventing block-LRU thrash). Corrupt or non-`Ready`
 /// payloads are left `.None` so `close_step` reports the exact canonical fault.
-priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRow], mut seeds: Vec<blood_core.DefId>, track_reads: bool) -> (ClosePredecoded, ClosePredecodedReads) needs { std.sys.Fs } fails { QueryFault } {
+priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRow], mut seeds: Vec<blood_core.DefId>, track_reads: bool, drop_resident_checked: bool = false) -> (ClosePredecoded, ClosePredecodedReads) needs { std.sys.Fs } fails { QueryFault } {
     let n = units.len()
     let reads = if track_reads {
         ClosePredecodedReads {
@@ -498,6 +535,9 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
     }
     if lazy_jobs.len() == 0 && raw_batch.len() == 0 && resident_indices.len() == n {
         let pre = predecode_close_units(mut wave, resident_keys.view_of())?
+        if drop_resident_checked {
+            drop_predecoded_instances(mut wave, resident_keys.view_of(), pre.slots.view_of())
+        }
         pre.track_reads = track_reads
         return (move pre, move reads)
     }
@@ -505,6 +545,9 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
     index = Map.with_capacity<DevKey, u32>(n)
     if resident_keys.len() != 0 {
         let res_pre = predecode_close_units(mut wave, resident_keys.view_of())?
+        if drop_resident_checked {
+            drop_predecoded_instances(mut wave, resident_keys.view_of(), res_pre.slots.view_of())
+        }
         let ri: u64 = 0
         for slot in move res_pre.slots {
             let target = resident_indices[ri]
@@ -623,7 +666,7 @@ priv fn close_set_miss(mut cache: Cache, reason: blood.drive_core.CloseProfile.R
     cache.stats.close = .Some(cur)
 }
 
-priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, pin: blood_core.PublishFence, mut wave: Wave, link: blood_core.Product, inputs: LinkInputs, disk_dir: str, writable: bool, index_kind: IndexKind, replayed_from: Option<CacheStamp>, body_mode: CloseBodyMode = .Eager) -> (ClosedBundle, Option<PendingCloseWrite>) needs { std.sys.Fs } fails { QueryFault } {
+priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, pin: blood_core.PublishFence, mut wave: Wave, link: blood_core.Product, inputs: LinkInputs, disk_dir: str, writable: bool, index_kind: IndexKind, replayed_from: Option<CacheStamp>, body_mode: CloseBodyMode = .Eager, drop_resident_checked: bool = false) -> (ClosedBundle, Option<PendingCloseWrite>) needs { std.sys.Fs } fails { QueryFault } {
     wave_sync_admitted_fence(mut wave, pin)
     let prior_close = cache.stats.close
     let preopened_before = cache.stats.work.close_preopened
@@ -658,7 +701,7 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
     let seeds: Vec<blood_core.DefId> = []
     let track_reads = writable && close_snapshot_eligible(disk_dir, cache, wave, link)
     let record_reads = track_reads || prior_units.len() != 0
-    let (pre, pre_reads) = prepare_close_predecoded(mut cache, mut wave, inputs.units.view_of(), mut seeds, record_reads)?
+    let (pre, pre_reads) = prepare_close_predecoded(mut cache, mut wave, inputs.units.view_of(), mut seeds, record_reads, drop_resident_checked)?
     let known_digests = collect_verified_unit_digests(prior_units.view_of(), inputs.units.view_of(), pre, pre_reads, mut saw_corrupt)
     prior_units = []
     if !track_reads {
@@ -795,6 +838,11 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
         match result {
             .Ok((value, nominal_key_digests, stubs)) => {
                 known_digests = Map.new()
+                pre.slots = []
+                if drop_resident_checked {
+                    wave.shared_front = SharedFrontCache {}
+                    if release_should_trim(std.perf.rss_bytes()) { let _ = std.rt.trim_heap() }
+                }
                 let pending: Option<PendingCloseWrite> = if track_reads {
                     close_replay_predecoded_reads(mut recorder, pre, pre_reads)
                     pre = ClosePredecoded {}
@@ -985,6 +1033,7 @@ priv fn closed_with_link_mode(
     }
     let got = try close_link_inputs_cached(
         mut cs.reader, link, inputs, plan, cs.index_kind, cs.result.replayed_from, body_mode,
+        cs.trimmed_for_close && !cs.retain_evidence,
     )
     let (program, pending) = unwrap_session_read(mut cs, move got)?
     closed_finish(mut cs, link, plan, move program, move pending)?

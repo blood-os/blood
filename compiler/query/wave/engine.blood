@@ -55,16 +55,22 @@ pub fn PinnedQuery.release_heap(mut r: PinnedQuery) {
     r.released = true
 }
 
-priv fn trim_computed_evict(phase: blood_core.Phase, evict_non_close: bool, persisted_in_cache: bool) -> bool {
+priv fn trim_computed_evict(
+    phase: blood_core.Phase,
+    evict_non_close: bool,
+    evict_unit_link: bool,
+    evict_instance: bool,
+) -> bool {
     match phase {
         .Expand | .Emit | .Behavior | .Members | .Check | .Access | .Test => evict_non_close
-        .Unit | .CountedUnit | .Instance | .Link => persisted_in_cache
+        .Unit | .CountedUnit | .Link => evict_unit_link
+        .Instance => evict_instance
         .Contract | .Bake | .Verify => false
     }
 }
 
-/// Evicts non-close (and, when cleanly persisted in the incremental cache, bulk
-/// `.Unit`/`.CountedUnit`/`.Instance`/`.Link`) `wave.computed` entries, transient
+/// Evicts non-close (and, when not retaining evidence, `.Unit`/`.CountedUnit`/`.Link`; plus
+/// `.Instance` when cleanly persisted with an empty wave delta) `wave.computed` entries, transient
 /// `wave.memo.inputs`, `cache.objects`/`cache.blocks`, and committed `owner` object pages ahead
 /// of single-root `.Close`. Preserves `.Contract`, `.Bake`, `wave.shared_front`, `wave.memo.digests`,
 /// `links`, `members`, `parameters`, `domains`, and cache indexes. No-op after `release_heap`.
@@ -83,15 +89,17 @@ pub fn PinnedQuery.trim_for_close(mut r: PinnedQuery, retain_evidence: bool, cle
         && r.wave.removed.is_empty()
         && r.wave.invalidated.is_empty()
         && r.wave.target_affected.is_empty()
+    let evict_unit_link = !retain_evidence || evict_bulk
+    let evict_instance = evict_bulk
     let evicted_any = false
-    if evict_non_close || evict_bulk {
+    if evict_non_close || evict_unit_link || evict_instance {
         let old = std.mem.replace<Map<blood_core.Product, Vec<blood_core.Output>>>(mut r.wave.computed, Map.new<blood_core.Product, Vec<blood_core.Output>>())
         let entries = Map.into_entries(move old)
         let kept = Map.with_capacity<blood_core.Product, Vec<blood_core.Output>>(entries.len())
         let dropped: Vec<Vec<blood_core.Output>> = []
         for entry in move entries {
             let (prod, outs) = move entry
-            if trim_computed_evict(prod.phase, evict_non_close, evict_bulk) {
+            if trim_computed_evict(prod.phase, evict_non_close, evict_unit_link, evict_instance) {
                 dropped.push(move outs)
             } else {
                 kept.insert(prod, move outs)
