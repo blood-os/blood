@@ -755,6 +755,20 @@ pub fn emit_build_direct_input(move prog: blood.query.ClosedBundle, purpose: blo
     emit_build_direct_input_labeled(move prog, purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, Map.new<blood.link.LayoutId, str>())?
 }
 
+/// Materializes only lazy trusted `std.dbg` units in `prog` ahead of pure `emit_strip_release_dbg`.
+priv fn emit_materialize_release_dbg(mut prog: blood.query.ClosedBundle) needs { std.os.Libc } fails { EmitFault } {
+    if !prog.has_body_store() { return }
+    let dbg_idxs: Vec<u64> = []
+    for i in 0u64..prog.units.len() {
+        if prog.units[i].is_lazy() && blood.link.is_release_dbg_unit(prog.units[i].unit) {
+            dbg_idxs.push(i)
+        }
+    }
+    if !dbg_idxs.is_empty() {
+        emit_materialize_bundle_indices(mut prog, dbg_idxs.view_of())?
+    }
+}
+
 /// Rewrites every trusted `std.dbg` unit in `prog` to return its moved value without calling
 /// `std.Show` or `std.rt.diag_write`. Fails closed with `EmitFault.Malformed` if a matched
 /// `std.dbg` unit cannot be stripped so release builds can never silently keep debug printing.
@@ -985,7 +999,10 @@ priv fn emit_build_direct_input_scanned_labeled_for(
     let cache = Map.new<blood.link.UnitId, ResolvedCallee>(); let collect = purpose is blood.drive_core.EmitPurpose.Release
     // Release specialization, leaf/buffer-fact planning, and uncached scans stay eager.
     if collect || !disk_cached { emit_materialize_all_bundle(mut prog)? }
-    if collect { emit_prepare_release_bundle(mut prog)? }
+    if collect {
+        emit_materialize_release_dbg(mut prog)?
+        emit_prepare_release_bundle(mut prog)?
+    }
     let path = if disk_cached { emit_scan_file_path(objs_dir, collect) } else { "" }
     let loaded = if disk_cached {
         emit_scan_file_load_verified(path)
@@ -1178,6 +1195,17 @@ priv fn emit_is_release_lto(purpose: blood.drive_core.EmitPurpose, cc: CcIdentit
 /// `LinkOrigin.Instance`/`Lifted` and cannot declare `@export`/`@c_fn`), `inst: Some`, synthetic
 /// `$$own` twins, and empty/stringless units before falling back to `blood.link.decode_unit_body`
 /// (without cloning `unit.types`) and propagating `EmitFault`.
+/// Whether `cu` is a `LinkOrigin.Plain` non-`$$own` symbol unit that may declare `@export`/`@c_fn`.
+priv fn emit_unit_may_export(cu: blood.query.FinalUnit) -> bool {
+    if !(cu.id is blood.link.UnitId.Symbol) { return false }
+    if !(cu.unit.origin is blood.link.LinkOrigin.Plain) { return false }
+    match cu.unit.symbol {
+        Option.Some(compiler.SymbolName.Public { inst: Option.None, .. }) => true
+        Option.Some(compiler.SymbolName.Private { file, inst: Option.None, .. }) => file != "$$own"
+        _ => false
+    }
+}
+
 priv fn emit_collect_export_units(prog: blood.query.ClosedBundle) -> Vec<blood.link.UnitId> fails { EmitFault } {
     let out: Vec<blood.link.UnitId> = []
     let sig_n = prog.sigs.sig_count()
@@ -1189,13 +1217,7 @@ priv fn emit_collect_export_units(prog: blood.query.ClosedBundle) -> Vec<blood.l
             }
             continue
         }
-        if !(cu.unit.origin is blood.link.LinkOrigin.Plain) { continue }
-        let may_export: bool = match cu.unit.symbol {
-            Option.Some(compiler.SymbolName.Public { inst: Option.None, .. }) => true
-            Option.Some(compiler.SymbolName.Private { file, inst: Option.None, .. }) => file != "$$own"
-            _ => false
-        }
-        if !may_export { continue }
+        if !emit_unit_may_export(cu) { continue }
         if cu.unit.unit.body.len() == 0u64 || cu.unit.unit.strings.len() == 0u64 { continue }
         let f: compiler.BirFunction = try {
             blood.link.decode_unit_body(cu.unit)?

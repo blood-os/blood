@@ -965,14 +965,18 @@ priv fn emit_materialize_finish_candidates(
     need_exports: bool,
 ) needs { std.os.Libc } fails { EmitFault } {
     if !prog.has_body_store() { return }
-    if need_exports {
-        emit_materialize_all_bundle(mut prog)?
-        return
-    }
+    let sig_n = prog.sigs.sig_count()
     let need: Vec<u64> = []
     for i in 0..prog.units.len() {
         let cu = prog.units[i]
         if !cu.is_lazy() { continue }
+        if need_exports && emit_unit_may_export(cu) {
+            let sig_known = prog.def_rows.get_cloned(cu.content) is Option.Some(sr) && sr.to_u64() < sig_n
+            if !sig_known {
+                need.push(i)
+                continue
+            }
+        }
         let .Some(rc) = cache.get_view(cu.id) else {
             need.push(i)
             continue
