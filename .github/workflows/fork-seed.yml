@@ -11,17 +11,27 @@ on:
         description: "Create release v0.0.28 with seed archives and commit updated seed.json"
         type: boolean
         default: true
+      platform:
+        description: "Build only one platform, or all"
+        type: choice
+        default: all
+        options:
+          - all
+          - linux-x86_64
+          - linux-arm64
+          - macos-arm64
 
 permissions:
   contents: write
 
 concurrency:
-  group: fork-seed-${{ github.ref }}
+  group: fork-seed-${{ github.ref }}-${{ inputs.platform || 'all' }}
   cancel-in-progress: false
 
 jobs:
   seed:
     name: Build and smoke fork seed (${{ matrix.platform }})
+    if: ${{ inputs.platform == 'all' || matrix.platform == inputs.platform }}
     strategy:
       fail-fast: false
       matrix:
@@ -31,7 +41,7 @@ jobs:
           - platform: linux-arm64
             os: ubuntu-24.04-arm
           - platform: macos-arm64
-            os: macos-15
+            os: macos-26
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
@@ -51,7 +61,7 @@ jobs:
 
   publish:
     name: Publish fork seed release and update seed.json
-    if: ${{ inputs.publish }}
+    if: ${{ always() && inputs.publish && inputs.platform == 'all' }}
     needs: [seed]
     runs-on: ubuntu-latest
     timeout-minutes: 20
