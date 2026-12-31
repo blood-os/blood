@@ -94,4 +94,5 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add .github/release/seed.json
           git commit -m "ci(seed): pin fork-native v0.0.28 bootstrap seed digests"
-          git push origin "HEAD:${{ github.ref_name }}"
+          # dev requires PRs (repository ruleset); push a branch for review/merge.
+          git push --force origin "HEAD:ci/seed-pin-v0.0.28"
