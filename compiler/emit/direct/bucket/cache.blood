@@ -340,6 +340,7 @@ priv fn emit_buf_facts_prepare_load(
     id_order: Vec<u64>,
     uhashes: Vec<blood.Hash>,
     rt_by_name: Map<str, blood.link.UnitId>,
+    store: Option<blood.query.CloseBodyStore> = .None,
 ) -> BufFactsLoad needs { std.os.Libc } {
     let n = id_order.len()
     let raw = obj_receipt_read_bounded(path, BUF_FACTS_MAX_BYTES) ?? return BufFactsLoad.Miss
@@ -368,13 +369,42 @@ priv fn emit_buf_facts_prepare_load(
     for sm in cached.facts.sensitive {
         if moved_memos.contains(sm) { return BufFactsLoad.Miss }
     }
+    let lazy_items: Vec<blood.query.LazyUnitBody> = []
+    let lazy_pos: Vec<u64> = []
+    for mi in 0..moved_k.len() {
+        let fu = all[id_order[moved_k[mi]]]
+        if fu.lazy is .Some(lb) {
+            lazy_items.push(lb.clone())
+            lazy_pos.push(mi)
+        }
+    }
+    let loaded_lazy: Vec<Option<blood.Unit>> = Vec.filled(moved_k.len(), .None)
+    if !lazy_items.is_empty() {
+        let .Some(s) = store else { return BufFactsLoad.Miss }
+        let res = provide { std.sys.SystemFs } { try s.load_verified(lazy_items.view_of()) }
+        let .Ok(units) = move res else { return BufFactsLoad.Miss }
+        if units.len() != lazy_pos.len() { return BufFactsLoad.Miss }
+        let li: u64 = 0u64
+        for u in move units {
+            loaded_lazy[lazy_pos[li]] = .Some(move u)
+            li += 1u64
+        }
+    }
     let moved_units: Vec<MovedBufUnit> = Vec.with_capacity(moved_k.len())
-    for k in moved_k {
+    for mi in 0..moved_k.len() {
+        let k = moved_k[mi]
         let fu = all[id_order[k]]
         let cu = cached.units[k]
-        let dec = match (try emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)) {
-            Result.Ok(value) => value
-            Result.Err { .. } => return BufFactsLoad.Miss
+        let body_opt = std.mem.take(mut loaded_lazy[mi])
+        let dec = match move body_opt {
+            .Some(lu) => match (try emit_decode_fn_unit(fu.content, lu, fu.unit_refs, fu.refs.clone(), rt_by_name)) {
+                Result.Ok(value) => value
+                Result.Err { .. } => return BufFactsLoad.Miss
+            }
+            .None => match (try emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)) {
+                Result.Ok(value) => value
+                Result.Err { .. } => return BufFactsLoad.Miss
+            }
         }
         if compiler.buf_inout_params(dec.function) != cu.inout { return BufFactsLoad.Miss }
         if cu.inout != 0u64 && !emit_buf_unit_seedable(dec, fu.counted, cu.inout) {
@@ -444,8 +474,9 @@ priv fn emit_buf_facts_try_load_scoped_in(
     id_order: Vec<u64>,
     uhashes: Vec<blood.Hash>,
     maps: BufFactsNodeMaps,
+    store: Option<blood.query.CloseBodyStore> = .None,
 ) -> Option<GlobalBufFacts> needs { std.os.Libc } {
-    match emit_buf_facts_prepare_load(path, graph_key, graph.all, id_order, uhashes, graph.rt_by_name) {
+    match emit_buf_facts_prepare_load(path, graph_key, graph.all, id_order, uhashes, graph.rt_by_name, store) {
         BufFactsLoad.Miss => Option.None
         BufFactsLoad.Hit { facts } => Option.Some(facts)
         BufFactsLoad.Patch { pending } => {
@@ -764,7 +795,7 @@ priv fn emit_direct_global_buf_facts_cached_in(
     let path = emit_buf_facts_path(inp.objs_dir, plan.roots, inp.table.rt_mode)
     if emit_buf_facts_try_load_scoped_in(
         path, inp.objs_dir, graph_key, graph, inp.table, inp.target_dead_units,
-        id_order, uhashes, maps,
+        id_order, uhashes, maps, inp.body_store,
     ) is Option.Some(hit) {
         return Option.Some(hit)
     }
