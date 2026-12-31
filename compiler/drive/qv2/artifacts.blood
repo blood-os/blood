@@ -1554,6 +1554,7 @@ fn qv2_artifacts(
             lazy = Qv2LazySites {}
             sites = ImportSites {}
             blood.drive_core.advance_span(mut prof, mut phase, .Close)
+            if env.roots.len() == 1 { cs.trim_for_close() }
             let prog = try { cs.closed_with_link(root.product, link)? } catch {
                 why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
             }
@@ -1642,6 +1643,7 @@ fn qv2_artifacts(
         }
         let receipt_from_sites = false
         blood.drive_core.advance_span(mut prof, mut phase, .Close)
+        if env.roots.len() == 1 { cs.trim_for_close() }
         // Without a dev scan table every unit misses the scan and must be decoded anyway, so stay
         // on the single-pass parallel eager close instead of materializing every bucket lazily.
         let lazy_close = env.close_mode is .Default && dev && !blood.emit.emit_receipt_oracle(cold_oracle)

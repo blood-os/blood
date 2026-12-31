@@ -55,6 +55,89 @@ pub fn PinnedQuery.release_heap(mut r: PinnedQuery) {
     r.released = true
 }
 
+priv fn trim_computed_evict(phase: blood_core.Phase, evict_non_close: bool, persisted_in_cache: bool) -> bool {
+    match phase {
+        .Expand | .Emit | .Behavior | .Members | .Check | .Access | .Test => evict_non_close
+        .Unit | .CountedUnit | .Instance | .Link => persisted_in_cache
+        .Contract | .Bake | .Verify => false
+    }
+}
+
+/// Evicts non-close (and, when cleanly persisted in the incremental cache, bulk
+/// `.Unit`/`.CountedUnit`/`.Instance`/`.Link`) `wave.computed` entries, transient
+/// `wave.memo.inputs`, `cache.objects`/`cache.blocks`, and committed `owner` object pages ahead
+/// of single-root `.Close`. Preserves `.Contract`, `.Bake`, `wave.shared_front`, `wave.memo.digests`,
+/// `links`, `members`, `parameters`, `domains`, and cache indexes. No-op after `release_heap`.
+pub fn PinnedQuery.trim_for_close(mut r: PinnedQuery, retain_evidence: bool, clean: bool) {
+    if r.released { return }
+    let persisted_in_cache = r.cache.mode is .Incremental
+        && r.cache.parent is .Some(_)
+        && r.cache.stats.install_fault is .None
+        && r.cache.stats.install_failures == 0
+        && r.cache.dirty.len() == 0
+        && (r.cache.stats.producers == 0 || (clean && r.wave.publication is .WhenClean && r.wave.gap is .None && !r.cache.read_only))
+    let evict_non_close = !retain_evidence || persisted_in_cache
+    let evict_bulk = persisted_in_cache
+        && r.wave.changed.is_empty()
+        && r.wave.produced.is_empty()
+        && r.wave.removed.is_empty()
+        && r.wave.invalidated.is_empty()
+        && r.wave.target_affected.is_empty()
+    let evicted_any = false
+    if evict_non_close || evict_bulk {
+        let old = std.mem.replace<Map<blood_core.Product, Vec<blood_core.Output>>>(mut r.wave.computed, Map.new<blood_core.Product, Vec<blood_core.Output>>())
+        let entries = Map.into_entries(move old)
+        let kept = Map.with_capacity<blood_core.Product, Vec<blood_core.Output>>(entries.len())
+        let dropped: Vec<Vec<blood_core.Output>> = []
+        for entry in move entries {
+            let (prod, outs) = move entry
+            if trim_computed_evict(prod.phase, evict_non_close, evict_bulk) {
+                dropped.push(move outs)
+            } else {
+                kept.insert(prod, move outs)
+            }
+        }
+        r.wave.computed = move kept
+        if dropped.len() != 0 {
+            evicted_any = true
+            let width = if dropped.len() >= RELEASE_PAR_MIN { dag_pool_width() } else { 1u64 }
+            if width >= 2 {
+                provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                    release_vec<Vec<blood_core.Output>>(mut dropped, width)
+                }
+            }
+        }
+    }
+    if evicted_any {
+        if r.wave.lazy_facets.len() != 0 {
+            let old_lazy = std.mem.replace<Set<blood_core.OutputKey>>(mut r.wave.lazy_facets, Set.new<blood_core.OutputKey>())
+            for key in old_lazy.items_view() {
+                if r.wave.computed.contains(key.provider) {
+                    let _ = r.wave.lazy_facets.insert(key)
+                }
+            }
+        }
+        note_computed_removed(mut r.wave)
+    }
+    r.wave.memo.inputs = Map.new()
+    if persisted_in_cache {
+        let obj_n = r.cache.objects.len()
+        let blk_n = r.cache.blocks.len()
+        if obj_n >= RELEASE_PAR_MIN || blk_n >= RELEASE_PAR_MIN {
+            let width = dag_pool_width()
+            if width >= 2 {
+                provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                    release_map<blood_core.OutputKey, blood_core.Output>(mut r.cache.objects, width)
+                    release_map<u32, Vec<u8>>(mut r.cache.blocks, width)
+                }
+            }
+        }
+        cache_objects_clear(mut r.cache)
+        cache_blocks_clear(mut r.cache)
+    }
+    let _ = r.owner.trim_resident_objects()
+}
+
 /// Fewest entries worth clearing or offloading onto the pool in `PinnedQuery.release_heap`.
 priv const RELEASE_PAR_MIN: u64 = 1024
 
@@ -572,6 +655,9 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(
         let t_commit = std.rt.monotonic_ns()
         if durable && (owner.owner() != pin.fence) {
             engine_commit(mut owner, request, outer_lock)?
+            if owner.trim_resident_objects() >= RELEASE_PAR_MIN && release_should_trim(std.perf.rss_bytes()) {
+                let _ = std.rt.trim_heap()
+            }
         }
         if durable { let _ = on_commit(.After) }
         let published = if durable { pin.fence } else { before }

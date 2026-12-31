@@ -360,6 +360,16 @@ priv fn finalize_release(mut cs: QuerySession, fence: ReleaseFence, move evidenc
     cs.released = .Some(move rel)
 }
 
+/// Evicts non-close (and, when cleanly persisted in the incremental cache, bulk
+/// `.Unit`/`.CountedUnit`/`.Instance`/`.Link`) wave outputs, transient input caches,
+/// and committed store pages ahead of single-root `.Close`, then trims the allocator heap
+/// when RSS meets [[RELEASE_TRIM_MIN_RSS]]. No-op after `release_for_emit`.
+pub fn QuerySession.trim_for_close(mut cs: QuerySession) {
+    if cs.released is .Some(_) { return }
+    cs.reader.trim_for_close(cs.retain_evidence, cs.is_clean())
+    if release_should_trim(std.perf.rss_bytes()) { let _ = std.rt.trim_heap() }
+}
+
 /// Drops the bulky query heap (owner store pages, cache tables/maps, wave state, and decoded
 /// links) while retaining compact live-fence, ledger, and optional replay-evidence state needed
 /// after native emission. Idempotent.

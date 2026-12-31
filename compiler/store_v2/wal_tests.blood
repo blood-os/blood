@@ -595,3 +595,44 @@ test "decode_std_directory reuses envelope buffer for slots and matches Pack" {
     env_flip.items.set(last, env_flip[last] ^ 1u8)
     assert (try decode_std_directory(move env_flip, key, 29)) is .Err(DiskFault.Corrupt)
 }
+
+test "Session.trim_resident_objects evicts committed pages and reloads on demand" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let dir = "/wal-trim-objects"
+            let cuts = Cuts {}
+            initialize(dir, 53, "main", mut cuts)?
+            let s = recover_tip(dir)?
+            let def_id = blood_core.DefId { hi: 53, lo: 1 }
+            let .Ok(v1) = s.prepare(s.current(), [k2_create(1, "d1", b"hello-trim", [])])? else { fail damaged() }
+            // Uncommitted edits refuse eviction.
+            assert s.trim_resident_objects() == 0u64
+            assert s.store.pages.objects.len() != 0u64
+            s.publish(mut cuts)?
+
+            let want_owner = s.owner()
+            let want_sparse = s.sparse
+            let want_obj = s.store.pages.objects.len()
+            assert want_obj != 0u64
+            assert s.store.fence() == want_owner
+            let evicted = s.trim_resident_objects()
+            assert evicted == want_obj
+            assert s.store.pages.objects.len() == 0u64
+            assert s.store.pages.backing_admitted.len() == 0u64
+            assert s.owner() == want_owner && s.sparse == want_sparse
+            // Repeated trim is a no-op.
+            assert s.trim_resident_objects() == 0u64
+
+            // Subsequent fetch cleanly demand-reloads evicted pages from disk.
+            let fetched = s.fetch_input(want_owner, member(def_id, .Form))?
+            let .Some(bytes) = fetched.bytes else { fail damaged() }
+            assert bytes.len() != 0u64
+            assert s.store.pages.objects.len() != 0u64
+
+            // Cursor != owner refuses eviction.
+            let .Ok(v2) = s.prepare(v1, [k2_create(2, "d2", b"world", [])])? else { fail damaged() }
+            assert v2 != v1
+            assert s.trim_resident_objects() == 0u64
+        }
+    }
+}

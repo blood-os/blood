@@ -250,6 +250,32 @@ pub fn Session.release_heap(mut s: Session) {
     s.read_epoch += 1
 }
 
+/// Evicts already-committed resident object bytes from `s.store.pages.objects` so they demand-
+/// reload from disk on subsequent reads via `Session.load_page`. Leaves `s.sparse`, `s.latest`,
+/// `s.store.versions`, attached backing packs, `s.frames`, `s.base`, `s.blocks`, `s.directory`,
+/// and `s.anchor` untouched. Returns `0` when uncommitted edits, pending backing state, a
+/// cursor mismatch, or an in-memory store prevent safe eviction.
+pub fn Session.trim_resident_objects(mut s: Session) -> u64 {
+    if s.dir == "" || !s.store.pages.pending.is_empty() || !s.store.pages.promoted.is_empty() {
+        return 0u64
+    }
+    if s.prefix != 0 || s.seal is .Some(_) || s.store.fence() != s.owner() {
+        return 0u64
+    }
+    if s.frames.len() == 0 && s.base is .None {
+        return 0u64
+    }
+    let n = s.store.pages.objects.len()
+    if n == 0u64 { return 0u64 }
+    release_pages(mut s.store)
+    s.store.pages.objects = Map.new()
+    s.store.pages.backing_admitted = Set.new()
+    s.store.pages.route = PinRoute {}
+    s.store.pages.resident_gen += 1
+    s.read_epoch += 1
+    n
+}
+
 /// One record: the payload length, the payload, then the tag's digest of the payload.
 pub fn envelope(tag: str, raw: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(raw.len + ENVELOPE_OVERHEAD)
