@@ -60,11 +60,11 @@ priv struct CStrFrameGuard {
 
 @overflow(trap)
 priv fn ffi_cstr_try_map(hint: u64, csize: u64) -> u64 {
-    if std.os.target() is .Windows {
+    if std.os.target_os() == 2u8 {
         win_opt_ptr_raw(provide { std.rt.WinRtSys } {
             std.rt.WinRtSys.virtual_alloc(win_opt_ptr(hint), csize, WIN_MEM_RESERVE, WIN_PAGE_NOACCESS)
         })
-    } else if std.os.target() is .Wasm {
+    } else if std.os.target_os() == 3u8 {
         0u64
     } else {
         provide { std.rt.RtSys } {
@@ -98,7 +98,7 @@ priv fn ffi_cstr_ensure_region() -> (u64, u64, u64) {
                 state_at, 0u32, 1u32, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
             )
             if won {
-                let pg: i32 = if std.os.target() is .Windows {
+                let pg: i32 = if std.os.target_os() == 2u8 {
                     let info: WinSystemInfo = WinSystemInfo {
                         oem_id: 0u32,
                         page_size: 0u32,
@@ -113,7 +113,7 @@ priv fn ffi_cstr_ensure_region() -> (u64, u64, u64) {
                     }
                     provide { std.rt.WinRtSys } { std.rt.WinRtSys.get_system_info(mut info) }
                     info.page_size.to_i32()
-                } else if std.os.target() is .Wasm {
+                } else if std.os.target_os() == 3u8 {
                     0i32
                 } else {
                     provide { CStrPageSys } { CStrPageSys.getpagesize() }
@@ -138,11 +138,11 @@ priv fn ffi_cstr_ensure_region() -> (u64, u64, u64) {
                 }
                 let owner_slots: u64 = ffi_cstr_owner_slots(csize, shift)
                 let owner_map_bytes: u64 = owner_slots << shift
-                let owner_ok: bool = if std.os.target() is .Windows {
+                let owner_ok: bool = if std.os.target_os() == 2u8 {
                     win_opt_ptr_raw(provide { std.rt.WinRtSys } {
                         std.rt.WinRtSys.virtual_alloc(win_opt_ptr(mapped), owner_map_bytes, WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
                     }) != 0u64
-                } else if std.os.target() is .Wasm {
+                } else if std.os.target_os() == 3u8 {
                     false
                 } else {
                     provide { std.rt.RtSys } {
@@ -150,9 +150,9 @@ priv fn ffi_cstr_ensure_region() -> (u64, u64, u64) {
                     }
                 }
                 if !owner_ok {
-                    if std.os.target() is .Windows {
+                    if std.os.target_os() == 2u8 {
                         let _ = provide { std.rt.WinRtSys } { std.rt.WinRtSys.virtual_free(win_opt_ptr(mapped), 0u64, WIN_MEM_RELEASE) }
-                    } else if !(std.os.target() is .Wasm) {
+                    } else if !(std.os.target_os() == 3u8) {
                         let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(mapped, csize) }
                     }
                     std.rt.atomic_store_at<u32>(state_at, 3u32, std.sync.Ordering.Release)
@@ -383,11 +383,11 @@ pub fn ffi_cstr_retire_slot(page_addr: u64) {
             rt_trap(TRAP_DOUBLE_FREE, 0u64)
         }
     }
-    if std.os.target() is .Windows {
+    if std.os.target_os() == 2u8 {
         provide { std.rt.WinRtSys } {
             let _ = std.rt.WinRtSys.virtual_free(win_opt_ptr(page_addr), map_bytes, WIN_MEM_DECOMMIT)
         }
-    } else if !(std.os.target() is .Wasm) {
+    } else if !(std.os.target_os() == 3u8) {
         provide { std.rt.RtSys } {
             let _ = std.rt.RtSys.madvise(page_addr, map_bytes, SLAB_MADV_RELEASE)
             let _ = std.rt.RtSys.mprotect(page_addr, map_bytes, std.rt.PROT_NONE)
@@ -558,11 +558,11 @@ priv fn ffi_cstr_arena_raw(p: u64, n: u64) -> u64 needs { std.mem.Arena } {
         }
         let page_addr: u64 = cbase + (first_slot << shift)
         let map_bytes: u64 = slots << shift
-        let slot_ok: bool = if std.os.target() is .Windows {
+        let slot_ok: bool = if std.os.target_os() == 2u8 {
             win_opt_ptr_raw(provide { std.rt.WinRtSys } {
                 std.rt.WinRtSys.virtual_alloc(win_opt_ptr(page_addr), map_bytes, WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
             }) != 0u64
-        } else if std.os.target() is .Wasm {
+        } else if std.os.target_os() == 3u8 {
             false
         } else {
             provide { std.rt.RtSys } {

@@ -1,7 +1,7 @@
 /// One-shot zeroed `u32` and `u64` scratch buffers for memory-hard KDFs (`std.crypto.argon2`,
 /// `std.crypto.scrypt`).
 ///
-/// On native 64-bit Linux (including Android, since `std.os.target() is .Linux` covers both),
+/// On native 64-bit Linux (including Android, since `std.os.target_os() == 0u8` covers both),
 /// allocations of at least [[GLIBC_MMAP_TRIGGER]] bytes (128 KiB) outside `BLOOD_RT_GUARD=1` and
 /// AddressSanitizer (`--asan`) are mapped directly with anonymous `mmap`
 /// (`MAP_PRIVATE | MAP_ANON`) so [[ScratchU64.wipe]] and [[ScratchU32.wipe]] return every page to
@@ -74,7 +74,7 @@ pub linear struct ScratchU32 {
 @cold
 @overflow(trap)
 priv fn scratch_mmap_alloc(words: u64, elem_size: u64) -> (u64, u64) {
-    if std.os.target() is .Linux && std.mem.size_of<std.ffi.Ptr<u8>>() == 8 {
+    if std.os.target_os() == 0u8 && std.mem.size_of<std.ffi.Ptr<u8>>() == 8 {
         if words == 0 || elem_size == 0 || words >= BUF_CAP_LIMIT { return (0, 0) }
         // Match emit_rt_buf_from_parts's i64::MAX total-byte ceiling (including BUF_GUARD_BYTES).
         let max_items = (std.i64.MAX.to_u64() - BUF_GUARD_BYTES) / elem_size
@@ -125,7 +125,7 @@ priv fn scratch_mmap_alloc(words: u64, elem_size: u64) -> (u64, u64) {
 @overflow(trap)
 priv fn scratch_mmap_free(addr: u64, bytes: u64) {
     if addr == 0 || bytes == 0 { return }
-    if std.os.target() is .Linux {
+    if std.os.target_os() == 0u8 {
         let live = (rt_sanitize_flags() & CACHE_PROF_LIVE_ON) != 0
         if live {
             rt_prof_live_free(addr)
@@ -143,7 +143,7 @@ priv fn scratch_mmap_free(addr: u64, bytes: u64) {
 /// Allocates a zero-filled [[ScratchU64]] of `words` elements (1 heap-budget charge when `> 0`).
 @overflow(trap)
 pub fn ScratchU64.new(words: u64) -> ScratchU64 {
-    if std.perf.steps() == 0 && std.os.target() is .Linux {
+    if std.perf.steps() == 0 && std.os.target_os() == 0u8 {
         let (ptr, mapped) = scratch_mmap_alloc(words, 8)
         if ptr != 0 {
             return ScratchU64 { items: scratch_buf_from_parts<u64>(ptr, words, words), mapped }
@@ -169,7 +169,7 @@ pub fn ScratchU64.wipe(move s: ScratchU64) {
         let view = std.buf.slice_mut<u64>(mut items, 0, n)
         std.mem.volatile_zero_slice(mut view)
     }
-    if std.perf.steps() == 0 && std.os.target() is .Linux && mapped != 0 {
+    if std.perf.steps() == 0 && std.os.target_os() == 0u8 && mapped != 0 {
         let slot = ScratchSlot<u64> { items: move items }
         let data = scratch_disarm<u64>(mut slot)
         scratch_mmap_free(data, mapped)
@@ -179,7 +179,7 @@ pub fn ScratchU64.wipe(move s: ScratchU64) {
 /// Allocates a zero-filled [[ScratchU32]] of `words` elements (1 heap-budget charge when `> 0`).
 @overflow(trap)
 pub fn ScratchU32.new(words: u64) -> ScratchU32 {
-    if std.perf.steps() == 0 && std.os.target() is .Linux {
+    if std.perf.steps() == 0 && std.os.target_os() == 0u8 {
         let (ptr, mapped) = scratch_mmap_alloc(words, 4)
         if ptr != 0 {
             return ScratchU32 { items: scratch_buf_from_parts<u32>(ptr, words, words), mapped }
@@ -205,7 +205,7 @@ pub fn ScratchU32.wipe(move s: ScratchU32) {
         let view = std.buf.slice_mut<u32>(mut items, 0, n)
         std.mem.volatile_zero_slice(mut view)
     }
-    if std.perf.steps() == 0 && std.os.target() is .Linux && mapped != 0 {
+    if std.perf.steps() == 0 && std.os.target_os() == 0u8 && mapped != 0 {
         let slot = ScratchSlot<u32> { items: move items }
         let data = scratch_disarm<u32>(mut slot)
         scratch_mmap_free(data, mapped)

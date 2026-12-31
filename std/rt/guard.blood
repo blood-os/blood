@@ -155,7 +155,7 @@ priv shareable extern service GuardPageSys {
 @inline
 @overflow(trap)
 priv fn guard_protect_posix(addr: u64, bytes: u64, prot: i32) -> bool {
-    if std.os.target() is .Windows || std.os.target() is .Wasm { false }
+    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { false }
     else { provide { std.rt.RtSys } { std.rt.RtSys.mprotect(addr, bytes, prot) == 0 } }
 }
 
@@ -166,11 +166,11 @@ priv fn guard_protect_posix(addr: u64, bytes: u64, prot: i32) -> bool {
 /// span and falls back to the host allocator.
 @overflow(trap)
 priv fn guard_commit(addr: u64, bytes: u64) -> bool {
-    if std.os.target() is .Windows {
+    if std.os.target_os() == 2u8 {
         win_opt_ptr_raw(provide { std.rt.WinRtSys } {
             std.rt.WinRtSys.virtual_alloc(win_opt_ptr(addr), bytes, WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
         }) != 0u64
-    } else if std.os.target() is .Wasm {
+    } else if std.os.target_os() == 3u8 {
         false
     } else {
         // Call direct helpers instead of passing closures (as `guard_tests.blood` does) to avoid
@@ -190,9 +190,9 @@ priv fn guard_commit(addr: u64, bytes: u64) -> bool {
 /// readable, so the guard would quietly stop protecting them; it traps instead.
 @overflow(trap)
 priv fn guard_release(addr: u64, bytes: u64) {
-    let ok: bool = if std.os.target() is .Windows {
+    let ok: bool = if std.os.target_os() == 2u8 {
         provide { std.rt.WinRtSys } { std.rt.WinRtSys.virtual_free(win_opt_ptr(addr), bytes, WIN_MEM_DECOMMIT) != 0i32 }
-    } else if std.os.target() is .Wasm {
+    } else if std.os.target_os() == 3u8 {
         true
     } else {
         provide { std.rt.RtSys } {
@@ -237,7 +237,7 @@ priv fn guard_env_digits(p: u64, skip: u64, fallback: u64) -> u64 {
 /// quarantine ring size.
 @overflow(trap)
 priv fn guard_read_knobs(env: u64) -> (u64, u64) {
-    let mode: EnvCase = if std.os.target() is .Windows { EnvCase.WinKey } else { EnvCase.Exact }
+    let mode: EnvCase = if std.os.target_os() == 2u8 { EnvCase.WinKey } else { EnvCase.Exact }
     guard_read_knobs_in(env, mode)
 }
 
@@ -273,7 +273,7 @@ pub fn guard_knobs_word(env: u64) -> u64 {
 /// thread, so no reader ever walks an `environ` a worker is changing.
 @overflow(trap)
 priv fn guard_fallback_env() -> u64 {
-    if std.os.target() is .Wasm { return 0u64 }
+    if std.os.target_os() == 3u8 { return 0u64 }
     if (tls_get(TLS_FLAGS) & POOL_WORKER_BIT) != 0u64 || pool_state() != POOL_IDLE || host_multi_threaded() { 0u64 }
     else { rt_knob_env(rt_state_get(STATE_ENVIRON), rt_env_secure()) }
 }
@@ -284,10 +284,10 @@ priv fn guard_fallback_env() -> u64 {
 /// that discard pages ([[slab_release]]) fail closed on `0`.
 @overflow(trap)
 priv fn rt_page_bytes() -> u64 {
-    if std.os.target() is .Wasm { return 0u64 }
+    if std.os.target_os() == 3u8 { return 0u64 }
     let cached: u64 = rt_atomic_load_u64(root_at(ROOT_PAGE_BYTES), 0u64)
     if cached != 0u64 { return cached }
-    let pg: u64 = if std.os.target() is .Windows {
+    let pg: u64 = if std.os.target_os() == 2u8 {
         let info: WinSystemInfo = WinSystemInfo {
             oem_id: 0u32,
             page_size: 0u32,
@@ -508,7 +508,7 @@ priv fn guard_vault_open_into(out_a: u64) -> u64 {
 /// The vault, mapped on first use: the `GuardCtl` page when it is ready, else `0`.
 @overflow(trap)
 pub fn guard_ensure() -> u64 {
-    if std.os.target() is .Wasm { return 0u64 }
+    if std.os.target_os() == 3u8 { return 0u64 }
     let state_at: u64 = root_at(ROOT_GUARD_STATE)
     let ctl_at: u64 = root_at(ROOT_GUARD_CTL)
     loop (spins: u64 = 0u64) {
@@ -556,7 +556,7 @@ pub fn guard_ensure() -> u64 {
 @inline
 @overflow(trap)
 priv fn guard_ready_ctl() -> u64 {
-    if std.os.target() is .Wasm { return 0u64 }
+    if std.os.target_os() == 3u8 { return 0u64 }
     if std.rt.atomic_load_at<u32>(root_at(ROOT_GUARD_STATE), std.sync.Ordering.Acquire) != GUARD_STATE_READY {
         return 0u64
     }
@@ -884,7 +884,7 @@ priv fn guard_warn_once(ctl: u64, bit: u64, msg: str) {
     let prev: u64 = std.rt.atomic_fetch_or_at<u64>(at, bit, .AcqRel)
     if (prev & bit) == 0u64 {
         let (ptr, len, _): (u64, u64, u64) = rt_str_parts(msg)
-        if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
+        if ((std.os.target_os() == 0u8 || std.os.target_os() == 1u8 || std.os.target_os() == 4u8)) {
             let _ = prof_write_all(2i32, ptr, len)
         } else if std.os.target_os() == 2u8 {
             blood_rt_diag_write(ptr, len)

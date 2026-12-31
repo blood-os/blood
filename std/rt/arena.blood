@@ -87,7 +87,7 @@ pub fn arena_slow(start: u64, bytes: u64, align: u64, oom: bool, site: u64) -> u
     };
     if oom || cap < ARENA_TAIL_BYTES { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
     let eff: u64 = slab_align(align);
-    if std.os.target_os() != 3u8 && (rt_load_u64(rt_tls_addr<RtTls>(), TLS_FLAGS) & CACHE_SAN_INIT) == 0u64 { let _ = arena_scrub(); };
+    if std.os.target_os() != 3u8 && std.os.target_os() != 5u8 && (rt_load_u64(rt_tls_addr<RtTls>(), TLS_FLAGS) & CACHE_SAN_INIT) == 0u64 { let _ = arena_scrub(); };
     let base: u64 = rt_state_get(STATE_ARENA_BASE);
     let live: u64 = if base == 0u64 { arena_adopt(cap, site) } else { base };
     let mask: u64 = eff - 1u64;
@@ -316,7 +316,7 @@ pub fn arena_grow(live: u64, cap: u64, start: u64, bytes: u64, align: u64) -> u6
         rt_store_u64(spare, SLAB_OFF_PREV_USED, opened);
         spare
     } else {
-        if (std.os.target() is .Linux | .MacOs | .FreeBsd) && std.rt.atomic_load_at<u64>(rt_root_addr<RtRoot>() + ROOT_PROF_CTL, std.sync.Ordering.Relaxed) == 0u64 {
+        if ((std.os.target_os() == 0u8 || std.os.target_os() == 1u8 || std.os.target_os() == 4u8)) && std.rt.atomic_load_at<u64>(rt_root_addr<RtRoot>() + ROOT_PROF_CTL, std.sync.Ordering.Relaxed) == 0u64 {
             rt_prof_ensure_init_cold();
         };
         let seg_bytes: u64 = if need > ARENA_SLAB_BYTES { need } else { ARENA_SLAB_BYTES };
@@ -326,7 +326,7 @@ pub fn arena_grow(live: u64, cap: u64, start: u64, bytes: u64, align: u64) -> u6
             rt_alloc_host(seg_bytes)
         };
         if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64) };
-        let tracked: bool = if (std.os.target_os() == 2u8 || std.os.target_os() == 3u8) {
+        let tracked: bool = if (std.os.target_os() == 2u8 || std.os.target_os() == 3u8 || std.os.target_os() == 5u8) {
             false
         } else {
             let pctl: u64 = std.rt.atomic_load_at<u64>(rt_root_addr<RtRoot>() + ROOT_PROF_CTL, std.sync.Ordering.Acquire);
@@ -400,7 +400,7 @@ priv fn arena_aligned(start: u64, align: u64) -> u64 {
 @overflow(trap)
 pub fn arena_adopt(cap: u64, site: u64) -> u64 {
     if cap < ARENA_TAIL_BYTES { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
-    if std.os.target() is .Linux {
+    if std.os.target_os() == 0u8 {
         if cap > std.u64.MAX - ARENA_MMAP_HDR_BYTES { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
         let total = cap + ARENA_MMAP_HDR_BYTES
         let got = provide { std.rt.RtSys } {
@@ -442,7 +442,7 @@ pub fn arena_adopt(cap: u64, site: u64) -> u64 {
 @overflow(wrap)
 pub fn arena_block_new(cap: u64) -> u64 {
     if cap < ARENA_TAIL_BYTES { return 0u64 }
-    if std.os.target() is .Linux {
+    if std.os.target_os() == 0u8 {
         if cap > std.u64.MAX - ARENA_MMAP_HDR_BYTES { return 0 }
         let total = cap + ARENA_MMAP_HDR_BYTES
         let got = provide { std.rt.RtSys } {
@@ -475,7 +475,7 @@ pub fn arena_block_new(cap: u64) -> u64 {
 @overflow(trap)
 pub fn arena_block_free(addr: u64) {
     if addr == 0u64 { return () }
-    if std.os.target() is .Linux {
+    if std.os.target_os() == 0u8 {
         let raw = addr - ARENA_MMAP_HDR_BYTES
         let total = rt_load_u64(raw, 0)
         provide { std.rt.RtSys } { let _ = std.rt.RtSys.munmap(raw, total) }
@@ -501,7 +501,7 @@ priv fn arena_heap_bytes_add(bytes: u64) {
 
 @overflow(trap)
 priv fn slab_alloc_segment(prev: u64, seg_bytes: u64, segs: u64, prev_used: u64, charge: SlabCharge) -> u64 {
-    if std.os.target_os() != 3u8 && (rt_load_u64(rt_tls_addr<RtTls>(), TLS_FLAGS) & CACHE_SAN_INIT) == 0u64 { let _ = arena_scrub(); };
+    if std.os.target_os() != 3u8 && std.os.target_os() != 5u8 && (rt_load_u64(rt_tls_addr<RtTls>(), TLS_FLAGS) & CACHE_SAN_INIT) == 0u64 { let _ = arena_scrub(); };
     if charge is SlabCharge.Heap { buf_heap_charge(0u64) };
     // Keep TLS arena overflow segments (`SlabCharge.Region`) on the host allocator rather than in
     // the guarded vault; [[arena_release]] frees and scrubs them through [[slab_free]] ->
@@ -510,7 +510,7 @@ priv fn slab_alloc_segment(prev: u64, seg_bytes: u64, segs: u64, prev_used: u64,
     if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64) };
     if charge is SlabCharge.Heap {
         arena_heap_bytes_add(seg_bytes);
-        if (std.os.target() is .Linux | .MacOs | .FreeBsd) && (tls_get(TLS_FLAGS) & CACHE_PROF_SITES_ON) != 0u64 {
+        if ((std.os.target_os() == 0u8 || std.os.target_os() == 1u8 || std.os.target_os() == 4u8)) && (tls_get(TLS_FLAGS) & CACHE_PROF_SITES_ON) != 0u64 {
             rt_prof_record_site(0u64, seg_bytes, seg_bytes);
         }
     };
@@ -678,7 +678,7 @@ pub fn slab_scrub_latched() -> bool {
 @cold
 @overflow(trap)
 pub fn slab_release_segment(cur: u64, cap: u64, flags: u64, scrub: bool) {
-    if (flags & SLAB_FLAG_TRACKED) != 0u64 && (std.os.target() is .Linux | .MacOs | .FreeBsd) {
+    if (flags & SLAB_FLAG_TRACKED) != 0u64 && ((std.os.target_os() == 0u8 || std.os.target_os() == 1u8 || std.os.target_os() == 4u8)) {
         let pctl: u64 = std.rt.atomic_load_at<u64>(rt_root_addr<RtRoot>() + ROOT_PROF_CTL, std.sync.Ordering.Acquire);
         if (pctl & PROF_CTL_RETAIN) != 0u64 {
             let lo: u64 = std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_PROF_RETAIN_LO, std.sync.Ordering.Relaxed).to_u64();
@@ -704,6 +704,7 @@ pub fn slab_release_segment(cur: u64, cap: u64, flags: u64, scrub: bool) {
     if cur != 0u64
         && (flags & SLAB_FLAG_REGION) == 0u64
         && std.os.target_os() != 3u8
+        && std.os.target_os() != 5u8
         && std.rt.atomic_load_at<u32>(rt_root_addr<RtRoot>() + ROOT_GUARD_STATE, std.sync.Ordering.Acquire) == GUARD_STATE_READY
         && rt_guard_holds(cur)
     {

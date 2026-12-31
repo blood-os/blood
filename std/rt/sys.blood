@@ -85,7 +85,7 @@ pub fn std.rt.proc_cpu_ns() -> u64 {
     if std.os.target_os() == 2 || std.os.target_os() == 3 { return 0 }
     let clock = if std.os.linux() {
         CLOCK_PROCESS_CPUTIME_LINUX
-    } else if std.os.target() is .FreeBsd {
+    } else if std.os.target_os() == 4u8 {
         CLOCK_PROCESS_CPUTIME_FREEBSD
     } else {
         CLOCK_PROCESS_CPUTIME_DARWIN
@@ -134,10 +134,10 @@ pub const std.rt.MAP_FIXED: i32 = 0x10;
 
 /// `MAP_NORESERVE`: reserve address space without swap backing (Linux `0x4000`, Darwin `0x0040`),
 /// so a large no-access reservation costs no commitment.
-pub const std.rt.MAP_NORESERVE: i32 = match std.os.target() {
-    .Linux => 0x4000
-    .FreeBsd => 0 // 0x0040 is reserved, not MAP_NORESERVE.
-    .MacOs | .Windows | .Wasm => 0x0040
+pub const std.rt.MAP_NORESERVE: i32 = match std.os.target_os() {
+    0u8 => 0x4000
+    4u8 => 0 // 0x0040 is reserved, not MAP_NORESERVE.
+    _ => 0x0040
 }
 
 /// What `mmap` answers when the host refuses: every address bit set, C's `(void *) -1`.

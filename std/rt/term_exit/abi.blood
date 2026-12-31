@@ -172,7 +172,7 @@ priv fn te_errno_addr() -> u64 needs { TermExitSigSys } {
             Option.Some(p) => p.addr,
             Option.None => 0u64,
         }
-    } else if std.os.target() is .MacOs | .FreeBsd {
+    } else if (std.os.target_os() == 1u8 || std.os.target_os() == 4u8) {
         match TermExitSigSys.darwin_errno() {
             Option.Some(p) => p.addr,
             Option.None => 0u64,
@@ -229,7 +229,7 @@ priv fn te_sigset_fill() -> std.sys.SigSet {
                 all, all, all, all,
             ],
         }
-    } else if std.os.target() is .FreeBsd {
+    } else if std.os.target_os() == 4u8 {
         let all: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
         std.sys.SigSet {
             words: [
@@ -278,7 +278,7 @@ priv fn te_sigset_fill_except(signo: i32) -> std.sys.SigSet {
                 all, all, all, all,
             ],
         }
-    } else if std.os.target() is .FreeBsd {
+    } else if std.os.target_os() == 4u8 {
         let all: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
         std.sys.SigSet {
             words: [
@@ -310,7 +310,7 @@ priv fn te_mask_lo_has(lo: u64, signo: i32) -> bool {
 @inline
 @overflow(wrap)
 priv fn te_sigset_lo(set: std.sys.SigSet) -> u64 {
-    if std.os.target() is .MacOs | .FreeBsd { set.words[0] & 0xFFFF_FFFFu64 } else { set.words[0] }
+    if (std.os.target_os() == 1u8 || std.os.target_os() == 4u8) { set.words[0] & 0xFFFF_FFFFu64 } else { set.words[0] }
 }
 
 @inline
@@ -704,7 +704,7 @@ priv fn te_termios_eq(a: std.sys.TtyMode, b: std.sys.TtyMode) -> bool needs { Te
 /// `EPIPE` or short write; Darwin `sigwait` strictly on `EPIPE` with `SIGPIPE` pending).
 @overflow(wrap)
 priv fn te_drain_sigpipe(set: std.sys.SigSet, had: bool, saw_epipe: bool, saw_short: bool) needs { TermExitSigSys, TermExitAuxSys } {
-    if had || std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
+    if had || std.os.target_os() == 2u8 || std.os.target_os() == 3u8 || std.os.target_os() == 5u8 { return }
     if std.os.target_os() == 0u8 {
         if saw_epipe || saw_short {
             let zero: std.os.Timespec = std.os.Timespec { sec: 0i64, nsec: 0i64 }
@@ -713,7 +713,7 @@ priv fn te_drain_sigpipe(set: std.sys.SigSet, had: bool, saw_epipe: bool, saw_sh
                 if rc >= 0i32 || te_get_errno() != std.os.EINTR { break () }
             }
         }
-    } else if std.os.target() is .MacOs | .FreeBsd {
+    } else if (std.os.target_os() == 1u8 || std.os.target_os() == 4u8) {
         let pending: std.sys.SigSet = te_sigset_empty()
         if saw_epipe && TermExitSigSys.sigpending(mut pending) == 0i32 && te_sigset_has(pending, std.os.SIGPIPE) {
             let sig: i32 = 0i32

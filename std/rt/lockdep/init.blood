@@ -17,7 +17,7 @@ priv fn lockdep_parse_env(env: u64, mode: EnvCase) -> LockdepMode {
 /// Inspects the process environment when it is safe to walk on the current thread.
 @overflow(trap)
 priv fn lockdep_probe_env() -> LockdepEnvProbe {
-    if std.os.target() is .Wasm { return LockdepEnvProbe.Unavailable }
+    if std.os.target_os() == 3u8 { return LockdepEnvProbe.Unavailable }
     if (tls_get(TLS_FLAGS) & (POOL_WORKER_BIT | BLK_WORKER_BIT)) != 0u64 {
         return LockdepEnvProbe.Unavailable
     }
@@ -32,7 +32,7 @@ priv fn lockdep_probe_env() -> LockdepEnvProbe {
 @cold
 @overflow(trap)
 priv fn lockdep_capture_env(env: u64) -> bool {
-    if std.os.target() is .Wasm { return false }
+    if std.os.target_os() == 3u8 { return false }
     let env_case: EnvCase = if std.os.target_os() == 2u8 { EnvCase.WinKey } else { EnvCase.Exact };
     let mode: LockdepMode = lockdep_parse_env(env, env_case);
     let desired: u32 = match mode {
@@ -44,7 +44,7 @@ priv fn lockdep_capture_env(env: u64) -> bool {
     let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
         state_at, LD_STATE_UNSET, desired, std.sync.Ordering.Release, std.sync.Ordering.Relaxed,
     );
-    won && !(mode is LockdepMode.Off) && (std.os.target() is .Linux | .MacOs | .FreeBsd)
+    won && !(mode is LockdepMode.Off) && ((std.os.target_os() == 0u8 || std.os.target_os() == 1u8 || std.os.target_os() == 4u8))
 }
 
 /// Reads the published 64-bit `LockdepGraph` pointer from `RtRoot` (caller must have observed
@@ -267,7 +267,7 @@ priv fn lockdep_tls_dtor(val: u64) {
 @c_fn("blood_rt_lockdep_atfork_child")
 @overflow(wrap)
 priv fn lockdep_atfork_child() {
-    if (std.os.target_os() == 2u8 || std.os.target_os() == 3u8) { return () }
+    if (std.os.target_os() == 2u8 || std.os.target_os() == 3u8 || std.os.target_os() == 5u8) { return () }
     let root_base: u64 = rt_root_addr<RtRoot>();
     // Since this child hook is executing, `pthread_atfork` succeeded. If the parent forked before
     // publishing `LD_HOOK_ATFORK_REG`, settle `ROOT_LOCKDEP_HOOKS` (clearing `INIT`/`FAIL` and
@@ -296,7 +296,7 @@ priv fn lockdep_atfork_child() {
             std.rt.atomic_store_at<u32>(state_at, LD_STATE_OFF, std.sync.Ordering.Release);
             return ()
         }
-        let me: u64 = if (std.os.target() is .Linux | .MacOs | .FreeBsd) { provide { ThreadSys } { ThreadSys.self_id() } } else { 0u64 };
+        let me: u64 = if ((std.os.target_os() == 0u8 || std.os.target_os() == 1u8 || std.os.target_os() == 4u8)) { provide { ThreadSys } { ThreadSys.self_id() } } else { 0u64 };
         if lockdep_reset_graph_after_fork(g, me) {
             // Since this child hook ran, it is guaranteed registered for future descendant forks;
             // store untagged LD_STATE_READY (owner PID 0) so future checks skip `getpid()`.
@@ -325,7 +325,7 @@ priv fn lockdep_atfork_child() {
 @cold
 @overflow(trap)
 priv fn lockdep_ensure_atfork_impl() -> bool {
-    if (std.os.target_os() == 2u8 || std.os.target_os() == 3u8) { return true }
+    if (std.os.target_os() == 2u8 || std.os.target_os() == 3u8 || std.os.target_os() == 5u8) { return true }
     let hooks_at: u64 = root_at(ROOT_LOCKDEP_HOOKS);
     loop (spins: u64 = 0u64) {
         let cur: u32 = std.rt.atomic_load_at<u32>(hooks_at, std.sync.Ordering.Acquire);
@@ -353,7 +353,7 @@ priv fn lockdep_ensure_atfork_impl() -> bool {
         let out = JobEnv { cell: LD_HOOK_ATFORK_FAIL.to_u64(), w1: 0u64, w2: 0u64, w3: 0u64, w4: 0u64 };
         let out_a: u64 = job_env_addr(out);
         let hook: (u64, u64, u64) = rt_job_parts_fn(|| -> () {
-            if (std.os.target() is .Linux | .MacOs | .FreeBsd) {
+            if ((std.os.target_os() == 0u8 || std.os.target_os() == 1u8 || std.os.target_os() == 4u8)) {
                 if false { lockdep_atfork_child() }
                 let ch: std.ffi.CFn<u64> = provide { LockdepPosixSyms } { LockdepPosixSyms.child() };
                 let rc: i32 = provide { LockdepAtforkSys } { LockdepAtforkSys.atfork(std.Option.None, std.Option.None, std.Option.Some(ch)) };
@@ -388,7 +388,7 @@ priv fn lockdep_ensure_atfork_impl() -> bool {
 priv fn lockdep_init_tls_key(g: u64) {
     if std.os.target_os() == 3u8 { return () }
     if false { lockdep_tls_dtor(0u64) }
-    if std.os.target() is .Linux | .FreeBsd {
+    if (std.os.target_os() == 0u8 || std.os.target_os() == 4u8) {
         let dtor: std.ffi.CFn<u64> = provide { LockdepPosixSyms } { LockdepPosixSyms.dtor() };
         let key: u32 = 0u32;
         if provide { LockdepPthreadLinux } { LockdepPthreadLinux.key_create(mut key, dtor) } == 0i32 {
@@ -419,7 +419,7 @@ priv fn lockdep_init_tls_key(g: u64) {
 priv fn lockdep_bind_thread_dtor(g: u64, ts: u64) -> bool {
     if ld_u32(g, G_KEY_OK) != 1u32 { return false }
     let key: u64 = rt_load_u64(g, G_KEY_VAL);
-    if std.os.target() is .Linux | .FreeBsd {
+    if (std.os.target_os() == 0u8 || std.os.target_os() == 4u8) {
         provide { LockdepPthreadLinux } { LockdepPthreadLinux.setspecific(key.to_u32(), std.Option.Some(thread_ptr(ts))) } == 0i32
     } else if std.os.target_os() == 1u8 {
         provide { LockdepPthreadMac } { LockdepPthreadMac.setspecific(key, std.Option.Some(thread_ptr(ts))) } == 0i32
@@ -437,7 +437,7 @@ priv fn lockdep_bind_thread_dtor(g: u64, ts: u64) -> bool {
 priv fn lockdep_unbind_thread_dtor(g: u64) {
     if ld_u32(g, G_KEY_OK) != 1u32 { return () }
     let key: u64 = rt_load_u64(g, G_KEY_VAL);
-    if std.os.target() is .Linux | .FreeBsd {
+    if (std.os.target_os() == 0u8 || std.os.target_os() == 4u8) {
         let _ = provide { LockdepPthreadLinux } { LockdepPthreadLinux.setspecific(key.to_u32(), std.Option.None) };
     } else if std.os.target_os() == 1u8 {
         let _ = provide { LockdepPthreadMac } { LockdepPthreadMac.setspecific(key, std.Option.None) };
@@ -468,7 +468,7 @@ priv fn lockdep_handle_map_failure(state_at: u64, mode: LockdepMode) {
 @cold
 @overflow(trap)
 priv fn lockdep_ensure_graph() -> u64 {
-    if std.os.target() is .Wasm { return 0u64 }
+    if std.os.target_os() == 3u8 { return 0u64 }
     let state_at: u64 = root_at(ROOT_LOCKDEP_STATE);
     loop (spins: u64 = 0u64) {
         let st: u32 = std.rt.atomic_load_at<u32>(state_at, std.sync.Ordering.Acquire);

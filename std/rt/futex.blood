@@ -129,7 +129,7 @@ pub fn linux_futex_nr_from_word(word: u64) -> Option<i64> {
 priv fn resolve_linux_futex_nr() -> Option<i64> {
     let cached = linux_futex_nr_from_word(std.rt.host_cpu_word())
     if cached is .Some { return cached }
-    let word = if std.os.target() is .Linux { host_arch_word() } else { 0 }
+    let word = if std.os.target_os() == 0u8 { host_arch_word() } else { 0 }
     let nr = linux_futex_nr_from_word(word)
     if nr is .Some { std.rt.set_host_cpu_word(word) }
     nr
@@ -396,7 +396,7 @@ priv fn fallback_sleep_ns(ns: u64) {
     if std.os.target_os() == 2u8 {
         let ms: u32 = win_wait_chunk_ms(clamped);
         provide { WinKernelSys } { WinKernelSys.sleep_ms(ms) }
-    } else if std.os.target_os() != 3u8 {
+    } else if std.os.target_os() == 0u8 || std.os.target_os() == 1u8 || std.os.target_os() == 4u8 {
         let req: std.os.Timespec = std.os.Timespec { sec: 0i64, nsec: clamped.to_i64() };
         let rem: std.os.Timespec = std.os.Timespec { sec: 0i64, nsec: 0i64 };
         let rc: i32 = provide { WaitSys } { WaitSys.nanosleep(mut req, mut rem) };

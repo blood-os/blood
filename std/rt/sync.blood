@@ -916,7 +916,7 @@ priv fn worker_enter_with(cap: u64, site: u64) {
 /// Releases a worker's cached slabs (`buf_flush` -> `slab_abandon_all`), `%BufCacheExt`, and arena block.
 @overflow(trap)
 priv fn worker_teardown(flush: bool) {
-    if !(std.os.target() is .Wasm) && tls_get(TLS_NET_WAKE) != 0 { net_wake_thread_exit() }
+    if !(std.os.target_os() == 3u8) && tls_get(TLS_NET_WAKE) != 0 { net_wake_thread_exit() }
     if flush { buf_flush() } else if rt_prof_active() { rt_prof_flush_thread(true) }
     arena_release();
     let base = rt_state_get(STATE_ARENA_BASE);
@@ -1016,7 +1016,7 @@ pub fn affinity_cpus() -> u64 {
         }
         return win_affinity_mask_cpus(group_ok, group_count, mask_ok, proc_mask)
     }
-    if !(std.os.target() is .Linux | .FreeBsd) { return 0u64 }
+    if !((std.os.target_os() == 0u8 || std.os.target_os() == 4u8)) { return 0u64 }
     let mask: u64 = rt_alloc(CPU_SET_BYTES);
     if mask == 0u64 { return 0u64 }
     let ok: bool = provide { ThreadSys } { ThreadSys.affinity(0i32, CPU_SET_BYTES, mask) == 0 };
@@ -1114,7 +1114,7 @@ priv fn pool_page() -> u64 {
     if won { got } else {
         if std.os.target_os() == 2u8 {
             let _ = provide { std.rt.WinRtSys } { std.rt.WinRtSys.virtual_free(win_opt_ptr(got), 0u64, WIN_MEM_RELEASE) };
-        } else if std.os.target_os() != 3u8 {
+        } else if std.os.target_os() == 0u8 || std.os.target_os() == 1u8 || std.os.target_os() == 4u8 {
             let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(got, POOL_PAGE_BYTES) };
         }
         old
@@ -1304,7 +1304,7 @@ priv fn pool_chunk_skip_mask(ci: u64, mask: u64, skip_slot: u64) -> u64 {
 priv fn pool_yield() {
     if std.os.target_os() == 2u8 {
         let _ = provide { std.rt.WinRtSys } { std.rt.WinRtSys.switch_to_thread() }
-    } else if std.os.target_os() != 3u8 {
+    } else if std.os.target_os() == 0u8 || std.os.target_os() == 1u8 || std.os.target_os() == 4u8 {
         let _ = provide { ThreadSys } { ThreadSys.yield_now() }
     }
 }
@@ -1476,7 +1476,7 @@ priv fn rt_try_run(parts: (u64, u64, u64)) -> u8 {
     let at: u64 = if parts.2 == 0u64 { 0u64 } else { parts.1 };
     let prev_pb: u64 = tls_get(TLS_PENDING_BOX);
     let prev_pd: u64 = tls_get(TLS_PENDING_DROP);
-    let page0: u64 = if std.os.target() is .Wasm { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
+    let page0: u64 = if std.os.target_os() == 3u8 { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
     let entry_flags = tls_get(TLS_FLAGS)
     let prev_mask = entry_flags & TLS_FLAG_UNWIND_LOCKS_MASK
     let prev_prof = if std.os.target_os() != 3 { entry_flags & PROF_TLS_ACTIVE } else { 0 }
@@ -1508,7 +1508,7 @@ priv fn rt_try_run(parts: (u64, u64, u64)) -> u8 {
 @overflow(wrap)
 priv fn rt_try_free(addr: u64) -> u8 {
     if addr == 0u64 { return 0u8 }
-    if std.os.target_os() != 3u8 && rt_guard_holds(addr) {
+    if std.os.target_os() != 3u8 && std.os.target_os() != 5u8 && rt_guard_holds(addr) {
         rt_try_run(rt_job_parts_fn(|| -> () { rt_guard_free(addr) }))
     } else {
         rt_free_host(addr);
@@ -5635,7 +5635,7 @@ pub fn pool_win_create_and_commit(
 pub fn pool_posix_create_and_commit(
     attr_a: u64, entry_a: u64, arg_a: u64, created_a: u64, pub_page: u64, pub_slot: u64,
 ) -> bool {
-    if std.os.target() is .Windows | .Wasm { return false }
+    if (std.os.target_os() == 2u8 || std.os.target_os() == 3u8 || std.os.target_os() == 5u8) { return false }
     let tid: u64 = 0u64;
     let attrs = std.Option<ThreadPtr>.Some { value: ThreadPtr.Raw { addr: attr_a } };
     let ok: bool = provide { ThreadSys } {
@@ -8228,7 +8228,7 @@ priv fn scope_meta_register_with_page(page: u64, meta: u64, live: u64, cancel: u
 /// inside an active export (`TLS_EXPORT_DEPTH != 0`). Returns `true` when registered, already
 /// registered, or outside a guarded export; returns `false` only if mapping the pool page failed.
 pub fn scope_meta_register(meta: u64, live: u64, cancel: u64, hub: u64) -> bool {
-    if meta == 0u64 || live == 0u64 || std.os.target() is .Wasm { return true }
+    if meta == 0u64 || live == 0u64 || std.os.target_os() == 3u8 { return true }
     if tls_get(std.sync.TLS_EXPORT_DEPTH) == 0u64 { return true }
     if (std.rt.atomic_load_at<u64>(live, std.sync.Ordering.Acquire) & LIVE_META_BIT) != 0u64 { return true }
     scope_meta_register_with_page(pool_page(), meta, live, cancel, hub)
@@ -8266,7 +8266,7 @@ priv fn scope_meta_stamp_boxes_locked(meta: u64) {
 /// [[scope_meta_release_ref]]). Releases `SCOPE_META_LOCK` before firing any `CancelHub`.
 @overflow(wrap)
 priv fn scope_meta_publish_trap_chain(page: u64, live: u64, trap_code: u8, pin_owner: bool) -> u64 {
-    if std.os.target() is .Wasm || live == 0u64 { return 0u64 }
+    if std.os.target_os() == 3u8 || live == 0u64 { return 0u64 }
     if page == 0u64 {
         if trap_code != 0u8 { let _ = live_mark_trap(live, trap_code) }
         return 0u64
@@ -8371,7 +8371,7 @@ priv fn scope_meta_publish_trap_chain(page: u64, live: u64, trap_code: u8, pin_o
 /// skips deeper frames (`frame.export_depth > TLS_EXPORT_DEPTH`) and stops at shallower ones.
 @overflow(wrap)
 priv fn unwind_publish_owner_trap(stop: u64, page: u64, pin_owner: bool) -> u64 {
-    if std.os.target() is .Wasm || page == 0u64 { return 0u64 }
+    if std.os.target_os() == 3u8 || page == 0u64 { return 0u64 }
     let trap_code: u8 = (tls_get(TLS_UNWIND_TRAP_CODE) & 0x7Fu64).to_u8();
     if trap_code == 0u8 { return 0u64 }
     let cur_depth: u64 = tls_get(std.sync.TLS_EXPORT_DEPTH);
@@ -8641,7 +8641,7 @@ priv fn scope_box_register_at(page: u64, live: u64, cell: u64, drop_code: u64) -
 /// `ScopeMeta` so trap unwind reclaims it (reusing any TLS-owned node at `cell + 8`). Returns
 /// `false` on page/node allocation failure for a tracked scope so the caller can reclaim `cell`.
 pub fn scope_box_register(live: u64, cell: u64, drop_code: u64) -> bool {
-    if live == 0u64 || cell == 0u64 || std.os.target() is .Wasm {
+    if live == 0u64 || cell == 0u64 || std.os.target_os() == 3u8 {
         task_box_unlink_tls(cell);
         return true
     }
@@ -8656,7 +8656,7 @@ pub fn scope_box_register(live: u64, cell: u64, drop_code: u64) -> bool {
 /// Marks `cell`'s tracking node cancelled before `Task.cancel` adds `TASK_BOX_CANCELLED`, so
 /// [[scope_meta_cancel_boxes]] never adds the mark twice or races with `c_box_put` freeing `cell`.
 pub fn scope_box_mark_cancelled(live: u64, cell: u64) {
-    if live == 0u64 || cell == 0u64 || std.os.target() is .Wasm { return () }
+    if live == 0u64 || cell == 0u64 || std.os.target_os() == 3u8 { return () }
     let page: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire);
     if page == 0u64 { return () }
     scope_box_mark_cancelled_at(page, live, cell)
@@ -8678,7 +8678,7 @@ priv fn scope_box_mark_cancelled_at(page: u64, live: u64, cell: u64) {
 /// Unlinks and frees `cell`'s tracking node just before `Task.join` or `Task.cancel` frees `cell`.
 /// Looks up `live` by integer equality without dereferencing it (safe for VM fiber IDs).
 pub fn scope_box_unlink(live: u64, cell: u64) {
-    if live == 0u64 || cell == 0u64 || std.os.target() is .Wasm { return () }
+    if live == 0u64 || cell == 0u64 || std.os.target_os() == 3u8 { return () }
     let page: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire);
     if page == 0u64 { return () }
     scope_box_unlink_at(page, live, cell)
@@ -8803,7 +8803,7 @@ priv fn scope_meta_finish_at(page: u64, live: u64) {
 
 /// Retires `live`'s `ScopeMeta` on normal scope exit (after `LIVE_COUNT == 0`). Never maps a page.
 pub fn scope_meta_finish(live: u64) {
-    if live == 0u64 || std.os.target() is .Wasm { return () }
+    if live == 0u64 || std.os.target_os() == 3u8 { return () }
     if (std.rt.atomic_load_at<u64>(live, std.sync.Ordering.Acquire) & LIVE_META_BIT) == 0u64 { return () }
     let page: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire);
     if page != 0u64 { scope_meta_finish_at(page, live) }
@@ -9797,7 +9797,7 @@ pub fn pool_run_inline(live: u64, code: u64, env: u64, pay: u64) {
     let prev_pb: u64 = tls_get(TLS_PENDING_BOX);
     let prev_pd: u64 = tls_get(TLS_PENDING_DROP);
     let prev_job_id: u64 = job_id_word();
-    let page: u64 = if std.os.target() is .Wasm { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
+    let page: u64 = if std.os.target_os() == 3u8 { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
     let frame = PoolRunFrame {
         cell: prev_frame,
         scope_node: rt_state_get(STATE_ACTIVE_SCOPE),
@@ -9833,7 +9833,7 @@ pub fn pool_run_inline(live: u64, code: u64, env: u64, pay: u64) {
         rt_prof_flush_thread(false);
         rt_prof_job_leave();
     }
-    let done_page: u64 = if page != 0u64 || std.os.target() is .Wasm { page } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
+    let done_page: u64 = if page != 0u64 || std.os.target_os() == 3u8 { page } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
     if trap != 0u8 { pool_done_trap_at(done_page, live, trap) } else { pool_done_at(done_page, live) }
 }
 
@@ -10605,7 +10605,7 @@ priv enum ScopeUnlink {
 @inline
 @overflow(wrap)
 priv fn scope_chain_abort() {
-    if std.os.target_os() != 3u8 {
+    if std.os.target_os() != 3u8 && std.os.target_os() != 5u8 {
         provide { ThreadSys } { ThreadSys.exit_fatal(101i32) }
     }
     rt_trap(TRAP_USE_AFTER_FREE, 0u64)
@@ -10683,7 +10683,7 @@ pub const SCOPE_HUB_BIT: u64 = 2
 /// [[pool_scope_unlink]] at a scope's exit, once its children are done, when a fork linked it.
 @overflow(wrap)
 priv fn scope_unlink_finish_hub_meta_at(page: u64, node: u64) {
-    if std.os.target() is .Wasm { return () }
+    if std.os.target_os() == 3u8 { return () }
     let live_raw: u64 = rt_load_u64(node, 16u64);
     if (live_raw & SCOPE_HUB_BIT) == 0u64 { return () }
     let hub_a: u64 = live_raw ^ SCOPE_HUB_BIT;
@@ -10761,7 +10761,7 @@ priv fn unwind_recover_self_locks(page: u64, my_tid: u64) {
         tls_clear_reent_flags(TLS_FLAG_PREEMPT_ACTIVE | PROF_TLS_ACTIVE)
     }
     let keep: u64 = if is_self
-        && !(std.os.target() is .Wasm)
+        && !(std.os.target_os() == 3u8)
         && page == std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire)
     {
         tls_get(TLS_FLAGS) & TLS_FLAG_UNWIND_LOCKS_MASK
@@ -11499,7 +11499,7 @@ priv fn scope_unwind_with(stop: u64, page: u64) {
     if head == 0u64 || head == stop {
         let _ = unwind_publish_owner_trap(stop, page, false);
         let target_depth: u64 = tls_get(std.sync.TLS_EXPORT_DEPTH);
-        if !(std.os.target() is .Wasm) {
+        if !(std.os.target_os() == 3u8) {
             unwind_runs_at_in(head, page, .AboveDepth(target_depth))
         }
         unwind_tls_boxes(target_depth);
@@ -11519,7 +11519,7 @@ priv fn scope_unwind_with(stop: u64, page: u64) {
         let live_raw: u64 = rt_load_u64(cur, 16u64);
         if (live_raw & SCOPE_HUB_BIT) != 0u64 {
             recover_cancel_hub(live_raw ^ SCOPE_HUB_BIT)
-        } else if !(std.os.target() is .Wasm) && page != 0u64 {
+        } else if !(std.os.target_os() == 3u8) && page != 0u64 {
             let live: u64 = live_raw & 0xFFFF_FFFF_FFFF_FFF8u64;
             if live != 0u64 && (std.rt.atomic_load_at<u64>(live, std.sync.Ordering.Acquire) & LIVE_META_BIT) != 0u64 {
                 scope_meta_cancel_boxes(page, live)
@@ -11541,8 +11541,8 @@ priv fn scope_unwind_with(stop: u64, page: u64) {
         if node == SCOPE_NODE_UNLINKED || steps >= SCOPE_CHAIN_MAX_STEPS {
             scope_chain_abort()
         }
-        if !(std.os.target() is .Wasm) { unwind_runs_at(node, page) }
-        if !(std.os.target() is .Wasm) && page != 0u64 {
+        if !(std.os.target_os() == 3u8) { unwind_runs_at(node, page) }
+        if !(std.os.target_os() == 3u8) && page != 0u64 {
             let live_raw: u64 = rt_load_u64(node, 16u64);
             let live: u64 = live_raw & 0xFFFF_FFFF_FFFF_FFF8u64;
             let blk_scope: bool = (live_raw & SCOPE_BLOCKING_BIT) != 0u64;
@@ -11561,7 +11561,7 @@ priv fn scope_unwind_with(stop: u64, page: u64) {
         pool_scope_unlink(node);
         continue(steps + 1u64)
     }
-    if !(std.os.target() is .Wasm) {
+    if !(std.os.target_os() == 3u8) {
         unwind_runs_at_in(rt_state_get(STATE_ACTIVE_SCOPE), page, .AboveDepth(target_depth))
     }
     scope_meta_release_ref(pinned_owner);
@@ -11602,14 +11602,14 @@ pub fn scope_unwind(stop: u64) {
     }
     let head: u64 = rt_state_get(STATE_ACTIVE_SCOPE);
     if head == SCOPE_NODE_UNLINKED { scope_chain_abort() }
-    let page: u64 = if std.os.target() is .Wasm { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
+    let page: u64 = if std.os.target_os() == 3u8 { 0u64 } else { std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) };
     if head == 0u64 || head == stop {
         if page != 0u64 {
             unwind_recover_self_locks(page, pool_tid());
             let _ = unwind_publish_owner_trap(stop, page, false)
         }
         let target_depth: u64 = tls_get(std.sync.TLS_EXPORT_DEPTH);
-        if !(std.os.target() is .Wasm) {
+        if !(std.os.target_os() == 3u8) {
             unwind_runs_at_in(head, page, .AboveDepth(target_depth))
         }
         unwind_tls_boxes(target_depth);

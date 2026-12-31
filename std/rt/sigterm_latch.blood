@@ -36,7 +36,7 @@ priv shareable extern service RunSigSym {
 
 /// Link-time address of [[run_on_signal]] on Linux, macOS and FreeBSD (`0` elsewhere).
 priv fn std.sys.run_sigterm_handler_addr() -> u64 {
-    if std.os.target() is .Linux | .MacOs | .FreeBsd {
+    if (std.os.target_os() == 0u8 || std.os.target_os() == 1u8 || std.os.target_os() == 4u8) {
         return provide { RunSigSym } { std.ffi.CFn.raw(RunSigSym.on_signal()) }
     }
     0u64
@@ -99,7 +99,7 @@ priv fn std.run_sigterm_pending() -> bool {
 /// Callers must restore `SIG_DFL` and unblock `SIGTERM` on this thread first so termination cannot
 /// race another thread's signal delivery.
 priv fn std.run_sigterm_raise_self() {
-    if std.os.target() is .Linux | .FreeBsd {
+    if (std.os.target_os() == 0u8 || std.os.target_os() == 4u8) {
         let _ = provide { TermExitSigSys } { TermExitSigSys.raise(std.os.SIGTERM) }
     }
 }
@@ -116,7 +116,7 @@ namespace std.sys
 /// Queries the current `sa_handler` address for `sig` via the shared `EINTR`-retrying,
 /// Bionic-safe `sigaction(2)` helpers.
 pub fn std.rt.sigaction_handler(sig: i32) -> Option<u64> needs { std.sys.ProcSys } {
-    if std.os.target() is .MacOs {
+    if std.os.target_os() == 1u8 {
         let cur = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
         if darwin_sigaction_retry(sig, .None, mut cur) == 0 { return .Some(cur.handler) }
         return .None
@@ -126,7 +126,7 @@ pub fn std.rt.sigaction_handler(sig: i32) -> Option<u64> needs { std.sys.ProcSys
         if linux_sigaction_retry(sig, .None, mut cur) == 0 { return .Some(cur.handler) }
         return .None
     }
-    if std.os.target() is .FreeBsd {
+    if std.os.target_os() == 4u8 {
         let cur = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] }
         if freebsd_sigaction_retry(sig, .None, mut cur) == 0 { return .Some(cur.handler) }
         return .None
@@ -138,7 +138,7 @@ pub fn std.rt.sigaction_handler(sig: i32) -> Option<u64> needs { std.sys.ProcSys
 /// disposition, or `None` if `sigaction(2)` fails or the target is not Linux, macOS or FreeBSD.
 /// `handler` must be `std.os.SIG_DFL`, `std.os.SIG_IGN`, or a `signal_safe` `@c_fn` address.
 pub fn std.rt.sigaction_swap(sig: i32, handler: u64, flags: i32) -> Option<std.rt.SavedSigaction> needs { std.sys.ProcSys } {
-    if std.os.target() is .MacOs {
+    if std.os.target_os() == 1u8 {
         let act = std.os.DarwinSigaction { handler, mask: 0u32, flags }
         let saved = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
         if darwin_sigaction_retry(sig, .Some(act), mut saved) == 0 { return .Some(.Darwin { saved }) }
@@ -150,7 +150,7 @@ pub fn std.rt.sigaction_swap(sig: i32, handler: u64, flags: i32) -> Option<std.r
         if linux_sigaction_retry(sig, .Some(act), mut saved) == 0 { return .Some(.Linux { saved }) }
         return .None
     }
-    if std.os.target() is .FreeBsd {
+    if std.os.target_os() == 4u8 {
         let act = std.os.FreeBsdSigaction { handler, flags, mask: [0u32; 4] }
         let saved = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] }
         if freebsd_sigaction_retry(sig, .Some(act), mut saved) == 0 { return .Some(.FreeBsd { saved }) }
@@ -162,7 +162,7 @@ pub fn std.rt.sigaction_swap(sig: i32, handler: u64, flags: i32) -> Option<std.r
 /// Restores a previously saved `sigaction(2)` disposition for `sig`.
 pub fn std.rt.sigaction_restore(sig: i32, saved: std.rt.SavedSigaction) needs { std.sys.ProcSys } {
     match saved {
-        .Darwin { saved: prev } => if std.os.target() is .MacOs {
+        .Darwin { saved: prev } => if std.os.target_os() == 1u8 {
             let ignored = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
             let _ = darwin_sigaction_retry(sig, .Some(prev), mut ignored)
         },
@@ -170,7 +170,7 @@ pub fn std.rt.sigaction_restore(sig: i32, saved: std.rt.SavedSigaction) needs { 
             let ignored = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
             let _ = linux_sigaction_retry(sig, .Some(prev), mut ignored)
         },
-        .FreeBsd { saved: prev } => if std.os.target() is .FreeBsd {
+        .FreeBsd { saved: prev } => if std.os.target_os() == 4u8 {
             let ignored = std.os.FreeBsdSigaction { handler: 0u64, flags: 0i32, mask: [0u32; 4] }
             let _ = freebsd_sigaction_retry(sig, .Some(prev), mut ignored)
         },
@@ -196,9 +196,9 @@ priv fn term_saved_set(tbl: u64, saved: std.rt.SavedSigaction) {
 
 priv fn term_saved_get(tbl: u64) -> Option<std.rt.SavedSigaction> {
     let base = tbl + SIG_TBL_SIGTERM
-    if std.os.target() is .MacOs { return .Some(.Darwin { saved: sig_tbl_saved_darwin_get(base) }) }
+    if std.os.target_os() == 1u8 { return .Some(.Darwin { saved: sig_tbl_saved_darwin_get(base) }) }
     if std.os.linux() { return .Some(.Linux { saved: sig_tbl_saved_linux_get(base) }) }
-    if std.os.target() is .FreeBsd { return .Some(.FreeBsd { saved: sig_tbl_saved_freebsd_get(base) }) }
+    if std.os.target_os() == 4u8 { return .Some(.FreeBsd { saved: sig_tbl_saved_freebsd_get(base) }) }
     .None
 }
 
@@ -231,7 +231,7 @@ priv fn term_restore_saved(tbl: u64) -> std.SigtermReraise needs { std.sys.ProcS
 /// `SIG_TBL_LOCK`. `execve` resets the caught handler back to `SIG_DFL` in spawned children while
 /// leaving inherited `SIG_IGN` intact.
 pub fn std.rt.run_sigterm_install() -> Option<std.rt.SavedSigaction> needs { std.sys.ProcSys } {
-    if std.os.target() is .Windows | .Wasm {
+    if (std.os.target_os() == 2u8 || std.os.target_os() == 3u8) {
         let _ = run_sigterm_drain_unconsumed()
         return .None
     }
@@ -265,7 +265,7 @@ pub fn std.rt.run_sigterm_install() -> Option<std.rt.SavedSigaction> needs { std
 /// remains). Once both external and Linux batch owner counts hit `0`, restores the `0 -> 1` saved
 /// `SIGTERM` disposition if `blood_run_on_signal` is still installed and clears any late latch.
 pub fn std.rt.run_sigterm_restore(saved: Option<std.rt.SavedSigaction>) needs { std.sys.ProcSys } {
-    if std.os.target() is .Windows | .Wasm {
+    if (std.os.target_os() == 2u8 || std.os.target_os() == 3u8) {
         let _ = run_sigterm_drain_unconsumed()
         return
     }
@@ -304,7 +304,7 @@ priv enum std.SigtermReraise {
 /// `SIG_DFL` under `SIG_TBL_LOCK` (without invoking `WatchedSpawn.hold`, which can flush deferred
 /// Linux unblocks after `hold_signals`), leaving `SIG_IGN` and unowned custom handlers intact.
 priv fn std.run_sigterm_hold_default() -> std.SigtermHold needs { std.sys.ProcSys } {
-    if !(std.os.target() is .Linux | .FreeBsd) { return std.SigtermHold { owned: false } }
+    if !((std.os.target_os() == 0u8 || std.os.target_os() == 4u8)) { return std.SigtermHold { owned: false } }
     let addr = run_sigterm_handler_addr()
     if addr == 0 { return std.SigtermHold { owned: false } }
     let tbl = sig_table_get()
@@ -341,7 +341,7 @@ priv fn std.run_sigterm_hold_default() -> std.SigtermHold needs { std.sys.ProcSy
 /// `.Quiet` otherwise.
 priv fn std.run_sigterm_release_take(move hold: std.SigtermHold) -> std.SigtermReraise needs { std.sys.ProcSys } {
     let std.SigtermHold { owned } = move hold
-    if !owned || !(std.os.target() is .Linux | .FreeBsd) { return .Quiet }
+    if !owned || !((std.os.target_os() == 0u8 || std.os.target_os() == 4u8)) { return .Quiet }
     let tbl = sig_table_get()
     sig_table_lock(tbl)
     defer sig_table_unlock(tbl)
