@@ -139,6 +139,7 @@ priv fn emit_merge_compile_runs(move a: CompileObjectsResult, b: CompileObjectsR
         backing_paths,
         host_paths,
         pgo: emit_pgo_report_merge(a.pgo, b.pgo),
+        released_ir: a.released_ir + b.released_ir,
     }
 }
 
@@ -165,6 +166,7 @@ priv fn emit_compile_partitioned(
     backing_objs: Option<str>,
     host_publish: HostPublish = .FromConfig,
     keep_stage_dir: Option<str> = .None,
+    keep_ir: bool = true,
 ) -> (EmitPlan, CompileObjectsResult) needs { std.os.Libc } fails { EmitFault } {
     let n = plan.units.len()
     if n == 0u64 { return (move plan, CompileObjectsResult { compiled: 0u64 }) }
@@ -172,8 +174,8 @@ priv fn emit_compile_partitioned(
     let cc_has_lto = emit_cc_has_lto(cfg.cc)
     let plain_has_lto = sanitized && emit_cc_has_lto(plain_cc)
     if !sanitized && !cc_has_lto {
-        let run = compile_objects_backed(
-            plan, cfg, scratch, keep_stage, backing_objs, host_publish, keep_stage_dir,
+        let run = compile_objects_streaming(
+            mut plan, cfg, scratch, keep_stage, backing_objs, host_publish, keep_stage_dir, keep_ir,
         )?
         return (move plan, move run)
     }
@@ -186,13 +188,13 @@ priv fn emit_compile_partitioned(
     for lane in SHARD_CC_LANES {
         if counts[emit_shard_lane_index(lane)] == n {
             let run = if lane is .Main {
-                compile_objects_backed(
-                    plan, cfg, scratch, keep_stage, Option.None, host_publish, keep_stage_dir,
+                compile_objects_streaming(
+                    mut plan, cfg, scratch, keep_stage, Option.None, host_publish, keep_stage_dir, keep_ir,
                 )?
             } else {
                 let lane_cfg = emit_cfg_with_cc(cfg, emit_shard_lane_cc(lane, cfg.cc, plain_cc))
-                compile_objects_backed(
-                    plan, lane_cfg, scratch, keep_stage, Option.None, host_publish, keep_stage_dir,
+                compile_objects_streaming(
+                    mut plan, lane_cfg, scratch, keep_stage, Option.None, host_publish, keep_stage_dir, keep_ir,
                 )?
             }
             return (move plan, move run)
@@ -220,13 +222,13 @@ priv fn emit_compile_partitioned(
         let (lh, lr) = if lane is .Main { (hits, renders) } else { (0u64, 0u64) }
         let lane_plan = EmitPlan { target: move cur_target, units: move lane_units, hits: lh, renders: lr }
         let lane_run = if lane is .Main {
-            compile_objects_backed(
-                lane_plan, cfg, scratch, keep_stage, Option.None, host_publish, keep_stage_dir,
+            compile_objects_streaming(
+                mut lane_plan, cfg, scratch, keep_stage, Option.None, host_publish, keep_stage_dir, keep_ir,
             )?
         } else {
             let lane_cfg = emit_cfg_with_cc(cfg, emit_shard_lane_cc(lane, cfg.cc, plain_cc))
-            compile_objects_backed(
-                lane_plan, lane_cfg, scratch, keep_stage, Option.None, host_publish, keep_stage_dir,
+            compile_objects_streaming(
+                mut lane_plan, lane_cfg, scratch, keep_stage, Option.None, host_publish, keep_stage_dir, keep_ir,
             )?
         }
         let EmitPlan { target: next_target, units: done_units, .. } = move lane_plan
@@ -386,10 +388,10 @@ priv fn emit_receipt_compile_and_publish(
     } else { .Disabled }
     let (plan_out, run) = emit_compile_partitioned(
         move plan, kinds, cfg, policy.plain_cc, policy.sanitized, scratch, backing_objs,
-        host_publish, receipt_keep_stage_dir(objs_dir),
+        host_publish, receipt_keep_stage_dir(objs_dir), keep_ir,
     )?
     // Linking and receipt publishing read objects, never IR: tally and release right after compile.
-    let released_ir = emit_receipt_release_ir(mut plan_out.units, keep_ir, policy.workers)
+    let released_ir = run.released_ir + emit_receipt_release_ir(mut plan_out.units, keep_ir, policy.workers)
     bd.ir_bytes += released_ir
     emit_maybe_trim_after_release(n_units, keep_ir, released_ir)
     // Each receipt binds the digest the compile computed or one hash of the moved bytes.

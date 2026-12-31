@@ -471,6 +471,8 @@ pub struct CompileObjectsResult {
     /// Aggregated PGO staleness findings from this batch's notes; empty unless the compile used a
     /// Clang `-fprofile-use=` identity.
     pub pgo: PgoReport = PgoReport {}
+    /// IR bytes already tallied and released during streaming in-process compilation.
+    pub released_ir: u64 = 0u64
 }
 
 /// On POSIX, removes any `obj_digests` entry whose owned scratch object is no longer a
@@ -515,15 +517,29 @@ priv fn compile_objects_keeping(plan: EmitPlan, cfg: EmitConfig, objs_dir: str, 
     compile_objects_backed(plan, cfg, objs_dir, keep_stage, Option.None)?
 }
 
-priv fn compile_objects_backed(
+priv struct CompileSetup {
+    priv st: CcStage
+    priv host_write: HostObjWrite
+    priv stage_dir: str
+    priv in_process: bool
+    priv eff_cc: str
+    priv cc_target: Option<blood.drive_core.Target>
+    priv pgo_builder: PgoReportBuilder
+    priv pid: i32
+    priv nonce: u64
+    priv host_pub: Option<str>
+    priv total: u64
+}
+
+priv fn emit_compile_prepare(
     plan: EmitPlan,
     cfg: EmitConfig,
     objs_dir: str,
     keep_stage: bool,
     backing_objs: Option<str>,
-    host_publish: HostPublish = .FromConfig,
-    stage_root: Option<str> = .None,
-) -> CompileObjectsResult needs { std.os.Libc } fails { EmitFault } {
+    host_publish: HostPublish,
+    stage_root: Option<str>,
+) -> CompileSetup needs { std.os.Libc } fails { EmitFault } {
     let started = std.rt.monotonic_ns()
     let objs_fd: std.os.DirFd = emit_ensure_real_dir(objs_dir)?
     defer std.os.DirFd.close_quiet(move objs_fd)
@@ -589,24 +605,145 @@ priv fn compile_objects_backed(
     )?
     let total = st.jobs.len()
     blood.drive_core.test_phase_trace("clang_stage jobs=$total reused=${st.reused}", started)
-    if total == 0 {
-        return CompileObjectsResult {
-            compiled: 0u64, reused: st.reused, local_hits: st.local_hits,
-            backing_hits: st.backing_hits, host_hits: st.host_hits, host_misses: st.host_misses,
-            backing_paths: move st.backing_paths, host_paths: move st.host_paths,
-            pgo: PgoReportBuilder.finish(move pgo_builder),
-        }
-    }
     let any_host_job = for job in st.jobs {
         if job.cached is .Some { break true }
     } else { false }
-    let host_write: HostObjWrite = if any_host_job
+    let host_write: HostObjWrite = if total > 0u64 && any_host_job
         && host_pub_cfg is .Some((d, replace))
         && emit_host_pub_dir_ready(d) {
         .Host { replace }
     } else {
         .LocalOnly
     }
+    CompileSetup {
+        st, host_write, stage_dir, in_process, eff_cc, cc_target, pgo_builder, pid, nonce, host_pub, total,
+    }
+}
+
+priv fn emit_compile_empty_result(move st: CcStage, move pgo_builder: PgoReportBuilder) -> CompileObjectsResult {
+    CompileObjectsResult {
+        compiled: 0u64, reused: st.reused, local_hits: st.local_hits,
+        backing_hits: st.backing_hits, host_hits: st.host_hits, host_misses: st.host_misses,
+        backing_paths: move st.backing_paths, host_paths: move st.host_paths,
+        pgo: PgoReportBuilder.finish(move pgo_builder),
+    }
+}
+
+priv fn compile_objects_backed(
+    plan: EmitPlan,
+    cfg: EmitConfig,
+    objs_dir: str,
+    keep_stage: bool,
+    backing_objs: Option<str>,
+    host_publish: HostPublish = .FromConfig,
+    stage_root: Option<str> = .None,
+) -> CompileObjectsResult needs { std.os.Libc } fails { EmitFault } {
+    let setup = emit_compile_prepare(plan, cfg, objs_dir, keep_stage, backing_objs, host_publish, stage_root)?
+    if setup.total == 0u64 { return emit_compile_empty_result(move setup.st, move setup.pgo_builder) }
+    emit_compile_finish_buffered(plan, cfg, objs_dir, keep_stage, move setup)?
+}
+
+priv fn compile_objects_streaming(
+    mut plan: EmitPlan,
+    cfg: EmitConfig,
+    objs_dir: str,
+    keep_stage: bool,
+    backing_objs: Option<str>,
+    host_publish: HostPublish,
+    stage_root: Option<str>,
+    keep_ir: bool,
+) -> CompileObjectsResult needs { std.os.Libc } fails { EmitFault } {
+    let setup = emit_compile_prepare(plan, cfg, objs_dir, keep_stage, backing_objs, host_publish, stage_root)?
+    if setup.total == 0u64 { return emit_compile_empty_result(move setup.st, move setup.pgo_builder) }
+    if setup.in_process && !keep_ir {
+        let CompileSetup { st, host_write, stage_dir, pgo_builder, total, .. } = move setup
+        let cc_start_ns = blood.drive_core.clock_now_ns()
+        let released_ir: u64 = 0u64
+        for k: u64 in 0..plan.units.len() { released_ir += plan.units[k].ir.len }
+        let job_irs: Vec<str> = Vec.with_capacity(total)
+        let specs: Vec<LlvmStreamSpec> = Vec.with_capacity(total)
+        for j: u64 in 0..total {
+            let job = st.jobs[j].clone()
+            let u_idx = job.unit
+            let level = job.level
+            let label = job.label.clone()
+            let ir = std.mem.replace<str>(mut plan.units[u_idx].ir, "")
+            let ir_len = ir.len
+            job_irs.push(move ir)
+            specs.push(LlvmStreamSpec {
+                bytes_hex: plan.units[u_idx].bytes_hex.clone(),
+                job,
+                level,
+                ir_len,
+                label,
+            })
+        }
+        // Drop any remaining IR from reused or duplicate units before libLLVM allocates.
+        for k: u64 in 0..plan.units.len() {
+            if plan.units[k].ir.len != 0u64 { plan.units[k].ir = "" }
+        }
+        let tiles: Vec<LlvmStreamTile> = try {
+            let l = libllvm_load()?
+            let o = emit_llvm_options(cfg.cc)
+            libllvm_compile_and_write_tiered(l, move job_irs, specs.view_of(), host_write, o)?
+        } catch {
+            LlvmFault { msg } => {
+                emit_finish_stage(stage_dir, keep_stage)
+                fail EmitFault.CcFailed { at: st.jobs[0].label.clone(), exit: 1u32, stderr: msg }
+            }
+        }
+        // Preserve strict lowest-index fault precedence: compile errors first, then write errors.
+        for j: u64 in 0..total {
+            if tiles[j] is LlvmStreamTile.CompileErr { msg } {
+                emit_finish_stage(stage_dir, keep_stage)
+                fail EmitFault.CcFailed { at: st.jobs[j].label.clone(), exit: 1u32, stderr: msg.clone() }
+            }
+        }
+        let obj_digests: Map<str, (u64, blood.Hash)> = Map.with_capacity(total)
+        let owned: Vec<bool> = Vec.filled<bool>(total, false)
+        for j: u64 in 0..total {
+            match tiles[j] {
+                LlvmStreamTile.Ok { bytes_len, write } => {
+                    if write.in_host && st.jobs[j].cached is .Some(cp) {
+                        st.host_paths.insert(st.jobs[j].obj_name.clone(), cp.clone())
+                    }
+                    if write.digest is .Some(dig) {
+                        obj_digests.insert(st.jobs[j].obj_name.clone(), (bytes_len, dig))
+                        owned[j] = true
+                    }
+                }
+                LlvmStreamTile.WriteErr { fault } => {
+                    emit_finish_stage(stage_dir, keep_stage)
+                    fail fault.clone()
+                }
+                LlvmStreamTile.CompileErr { .. } => ()
+            }
+        }
+        let cc_ns = blood.drive_core.profile_since_ns(cc_start_ns, blood.drive_core.clock_now_ns())
+        if host_write is .Host { .. } {
+            emit_drop_shared_obj_digests(st.jobs, owned, mut obj_digests, st.host_paths)
+        }
+        emit_finish_stage(stage_dir, keep_stage)
+        return CompileObjectsResult {
+            compiled: total, cc_start_ns, cc_ns, reused: st.reused, local_hits: st.local_hits,
+            backing_hits: st.backing_hits, host_hits: st.host_hits, host_misses: st.host_misses,
+            staged_dir: stage_dir, obj_digests, backing_paths: move st.backing_paths,
+            host_paths: move st.host_paths, pgo: PgoReportBuilder.finish(move pgo_builder),
+            released_ir,
+        }
+    }
+    emit_compile_finish_buffered(plan, cfg, objs_dir, keep_stage, move setup)?
+}
+
+priv fn emit_compile_finish_buffered(
+    plan: EmitPlan,
+    cfg: EmitConfig,
+    objs_dir: str,
+    keep_stage: bool,
+    move setup: CompileSetup,
+) -> CompileObjectsResult needs { std.os.Libc } fails { EmitFault } {
+    let CompileSetup { st, host_write, stage_dir, in_process, eff_cc, cc_target, pgo_builder, pid, nonce, host_pub, total } = move setup
+    let pgo_use = cc_is_pgo_use(cfg.cc)
     if in_process {
         let cc_start_ns = blood.drive_core.clock_now_ns()
         let raw: Vec<LlvmEmitResult> = try {

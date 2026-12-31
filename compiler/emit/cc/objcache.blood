@@ -522,15 +522,13 @@ priv fn emit_scatter_write_parts<T: std.Storable>(
     out
 }
 
-/// Write one job's compiled object directly into its host-cache slot when `host_write` is `.Host`
-/// and `job.cached` is set, falling back to `job.obj` on host-write failure. A failed compile
-/// writes nothing.
-priv fn emit_write_obj_job(
+/// Write one job's compiled object bytes directly into its host-cache slot when `host_write` is
+/// `.Host` and `job.cached` is set, falling back to `job.obj` on host-write failure.
+priv fn emit_write_obj_job_bytes(
     job: CcJob,
-    res: LlvmEmitResult,
+    bytes: std.bytes.Bytes,
     host_write: HostObjWrite,
 ) -> std.Result<EmitObjWrite, EmitFault> needs { std.os.Libc } {
-    let LlvmEmitResult.Ok { bytes } = res else { return .Ok(EmitObjWrite {}) }
     if host_write is .Host { replace } && job.cached is .Some(cached) {
         let (in_host, digest) = emit_try_write_host_obj(cached, bytes.view_of(), replace)
         if in_host { return .Ok(EmitObjWrite { digest, in_host: true }) }
@@ -541,6 +539,18 @@ priv fn emit_write_obj_job(
     } catch {
         f => .Err(f)
     }
+}
+
+/// Write one job's compiled object directly into its host-cache slot when `host_write` is `.Host`
+/// and `job.cached` is set, falling back to `job.obj` on host-write failure. A failed compile
+/// writes nothing.
+priv fn emit_write_obj_job(
+    job: CcJob,
+    res: LlvmEmitResult,
+    host_write: HostObjWrite,
+) -> std.Result<EmitObjWrite, EmitFault> needs { std.os.Libc } {
+    let LlvmEmitResult.Ok { bytes } = res else { return .Ok(EmitObjWrite {}) }
+    emit_write_obj_job_bytes(job, bytes, host_write)
 }
 
 /// Workers for `n` object writes or cache publishes: the pool's width, capped at
