@@ -2,6 +2,34 @@
 /// `[extensions]`, and on-disk `Repo.object_format` validation.
 namespace git
 
+test "init_bare creates bare SHA-1 and SHA-256 repositories with no .git child" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("git_init_bare")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base: str = std.r#test.TempDir.path(tmp)
+        let b1: str = std.path.join(base.clone(), "one.git")
+        let r1: Repo = init_bare(b1.clone(), .Sha1)?
+        assert r1.bare
+        assert r1.root == ""
+        assert open_bare(b1.clone())?.bare
+        assert r1.object_format()? is .Sha1
+        let again: bool = try {
+            let _ = init_bare(b1.clone(), .Sha1)?
+            false
+        } catch {
+            Error.BadGitFile => true,
+            _ => false,
+        }
+        assert again
+
+        let b2: str = std.path.join(base, "two256.git")
+        let r2: Repo = init_bare(b2.clone(), .Sha256)?
+        assert r2.bare
+        assert r2.object_format()? is .Sha256
+        assert open_bare(b2)?.object_format()? is .Sha256
+    }
+}
+
 /// `parse_config_object_format`'s result for config text `s`.
 priv fn cfg_format(s: str) -> ObjectFormat fails { Error } {
     let raw: Vec<u8> = std.bytes.of_str(s)
