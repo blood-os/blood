@@ -1264,7 +1264,7 @@ priv fn ci_pkg_batch_budget(os: std.os.Os, arg_max: u64, env_cost: u64) -> u64 {
     let cap: u64 = match os {
         .Windows | .Wasm => return VERIFY_CMDLINE_MAX_BYTES,
         .MacOs => 196_608,
-        .Linux => 524_288,
+        .Linux | .FreeBsd => 524_288,
     }
     std.num.min(cap, ci_pkg_argv_space(arg_max, env_cost))
 }
@@ -1280,7 +1280,7 @@ priv fn ci_pkg_command_budget(
     let os = std.os.target()
     let floor: u64 = match os {
         .Windows | .Wasm => return VERIFY_CMDLINE_MAX_BYTES,
-        .Linux => 131_072,
+        .Linux | .FreeBsd => 131_072,
         .MacOs => 262_144,
     }
     let env_cost = ci_pkg_env_cost(env)
