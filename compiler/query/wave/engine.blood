@@ -71,9 +71,11 @@ priv fn trim_computed_evict(
 
 /// Evicts non-close (and, when not retaining evidence, `.Unit`/`.CountedUnit`/`.Link`; plus
 /// `.Instance` when cleanly persisted with an empty wave delta) `wave.computed` entries, transient
-/// `wave.memo.inputs`, `cache.objects`/`cache.blocks`, and committed `owner` object pages ahead
-/// of single-root `.Close`. Preserves `.Contract`, `.Bake`, `wave.shared_front`, `wave.memo.digests`,
-/// `links`, `members`, `parameters`, `domains`, and cache indexes. No-op after `release_heap`.
+/// `wave.memo.inputs`, `cache.objects`/`cache.blocks`, resident `cache.rows`/`index`/`loaded`
+/// (when backed by a non-seeded pack image), and committed `owner` object pages ahead of
+/// single-root `.Close`, trimming the heap afterward when above threshold. Preserves `.Contract`,
+/// `.Bake`, `wave.shared_front`, `wave.memo.digests`, `links`, `members`, `parameters`, `domains`,
+/// and ordinal/directory indexes. No-op after `release_heap`.
 pub fn PinnedQuery.trim_for_close(mut r: PinnedQuery, retain_evidence: bool, clean: bool) {
     if r.released { return }
     let persisted_in_cache = r.cache.mode is .Incremental
@@ -128,22 +130,37 @@ pub fn PinnedQuery.trim_for_close(mut r: PinnedQuery, retain_evidence: bool, cle
         note_computed_removed(mut r.wave)
     }
     r.wave.memo.inputs = Map.new()
+    let trimmed_cache = false
     if persisted_in_cache {
         let obj_n = r.cache.objects.len()
         let blk_n = r.cache.blocks.len()
-        if obj_n >= RELEASE_PAR_MIN || blk_n >= RELEASE_PAR_MIN {
+        let evict_rows = r.cache.image is .Some(_) && r.cache.seed is .None && r.cache.rows.len() != 0
+        let rows_n = if evict_rows { r.cache.rows.len() } else { 0u64 }
+        if obj_n >= RELEASE_PAR_MIN || blk_n >= RELEASE_PAR_MIN || rows_n >= RELEASE_PAR_MIN {
             let width = dag_pool_width()
             if width >= 2 {
                 provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                    if evict_rows { release_vec<Row>(mut r.cache.rows, width) }
                     release_map<blood_core.OutputKey, blood_core.Output>(mut r.cache.objects, width)
                     release_map<u32, Vec<u8>>(mut r.cache.blocks, width)
                 }
             }
         }
+        if obj_n != 0 || blk_n != 0 { trimmed_cache = true }
         cache_objects_clear(mut r.cache)
         cache_blocks_clear(mut r.cache)
+        if evict_rows {
+            r.cache.rows = []
+            r.cache.index = Map.new()
+            r.cache.loaded = Set.new()
+            clear_failed_reads(mut r.wave)
+            trimmed_cache = true
+        }
     }
-    let _ = r.owner.trim_resident_objects()
+    let trimmed_owner = r.owner.trim_resident_objects()
+    if (evicted_any || trimmed_cache || trimmed_owner != 0) && release_should_trim(std.perf.rss_bytes()) {
+        let _ = std.rt.trim_heap()
+    }
 }
 
 /// Fewest entries worth clearing or offloading onto the pool in `PinnedQuery.release_heap`.

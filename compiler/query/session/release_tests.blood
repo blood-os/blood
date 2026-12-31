@@ -1606,6 +1606,9 @@ test "trim_for_close evicts non-close and persisted bulk outputs while preservin
             }
             assert cs.reader.cache.objects.len() == 0u64
             assert cs.reader.cache.blocks.len() == 0u64
+            assert cs.reader.cache.rows.len() == 0u64
+            assert cs.reader.cache.index.len() == 0u64
+            assert cs.reader.cache.loaded.len() == 0u64
             assert cs.reader.owner.store.pages.objects.len() == 0u64
             assert cs.reader.wave.memo.inputs.len() == 0u64
 
@@ -1613,6 +1616,9 @@ test "trim_for_close evicts non-close and persisted bulk outputs while preservin
             assert_closed_bundle_exact(got_bundle, want_bundle)
             assert cs.complete_selection()
             assert cs.binding(main_id) is .Some(_)
+            // Demand-reload from `memo.pack` still finds memos after `trim_for_close` evicted `cache.rows`.
+            let probe_main = blood_core.Probe { product: member_product(main_id, .Check), domain: cs.reader.wave.domains.at(.Check) }
+            assert read_memo_slot(mut cs.reader.cache, probe_main)? is .Some(_)
             // Decoded `.Instance` payloads were dropped during `closed_with_link`.
             for p in cs.reader.wave.computed.keys_view() {
                 assert !(p.phase is .Instance)
@@ -1643,6 +1649,9 @@ test "trim_for_close evicts non-close and persisted bulk outputs while preservin
             }
             assert warm.reader.cache.objects.len() == 0u64
             assert warm.reader.cache.blocks.len() == 0u64
+            assert warm.reader.cache.rows.len() == 0u64
+            assert warm.reader.cache.index.len() == 0u64
+            assert warm.reader.cache.loaded.len() == 0u64
             assert warm.reader.owner.store.pages.objects.len() == 0u64
             let warm_bundle = warm.closed_with_link(root, warm_link)?
             assert_closed_bundle_exact(warm_bundle, want_bundle)
@@ -1651,6 +1660,40 @@ test "trim_for_close evicts non-close and persisted bulk outputs while preservin
             cs.release_for_emit()
             cs.trim_for_close()
             assert (try cs.closed_with_link(root, link)) is .Err(.Unavailable)
+        }
+    }
+}
+
+test "predecode_close_units_draining drops decoded instances and restores unreadable ones" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let main_id = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let root = member_product(main_id, .Link)
+            let req = image_request(main_id, .Link)
+            let src = "pub fn main() -> u64 { helper() }\nfn helper() -> u64 { 29 }\n"
+
+            let cs = real_check(src, req)?
+            defer cs.close()
+            let link = cs.selected_link(root)?
+            assert link.units.len() >= 1u64
+            let valid_key = link.units[0].key
+            let bad_key = DevKey { id: blood_core.DefId { hi: IMAGE_WRITER, lo: 9999u64 }, specialization: .None }
+            let bad_inst = bad_key.instance()
+            let bad_rows: Vec<blood_core.Output> = [
+                blood_core.Output { facet: .CheckedUnit, answer: .Ready([0xFFu8]) },
+                blood_core.Output { facet: .Calls, answer: .Ready([0u8]) },
+            ]
+            cs.reader.wave.computed.insert(bad_inst, move bad_rows)
+            let keys: Vec<DevKey> = [valid_key, bad_key]
+            let pre = predecode_close_units_draining(mut cs.reader.wave, keys.view_of())?
+            assert pre.slots.len() == 2u64
+            assert pre.slots[0] is .Some(_)
+            assert pre.slots[1] is .None
+            assert !cs.reader.wave.computed.contains(valid_key.instance())
+            assert cs.reader.wave.computed.contains(bad_inst)
         }
     }
 }
