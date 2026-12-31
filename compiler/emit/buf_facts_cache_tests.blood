@@ -1399,3 +1399,66 @@ test "release leaf plan propagates closed-world never_static to mirrored leaves 
     assert dedup_ns == [(callee_id, 1u64)]
     assert emit_buf_masks_canonical(dedup_ns)
 }
+
+test "streaming closed-world buffer facts match eager decode_all across clean, never_static, MakeFn, and uncalled seeds" {
+    let target = blood.drive_core.host_target_triple()
+    let caller_id = blood.link.unit_id_symbol(compiler.symbol_hash(compiler.public_symbol("blood.demo.stream_caller")))
+    let callee_id = blood.link.unit_id_symbol(compiler.symbol_hash(compiler.public_symbol("blood.demo.stream_callee")))
+    let uncalled_id = blood.link.unit_id_symbol(compiler.symbol_hash(compiler.public_symbol("blood.demo.stream_uncalled")))
+    let fnval_id = blood.link.unit_id_symbol(compiler.symbol_hash(compiler.public_symbol("blood.demo.stream_fnval")))
+    let static_id = blood.link.unit_id_symbol(compiler.symbol_hash(compiler.public_symbol("blood.demo.stream_static")))
+    let k_id = blood.link.unit_id_content(ed_hash(9940))
+    let caller_u = ed_buf_unit("blood.demo.stream_caller", 9941, ed_buf_root_caller_fn(false, false), [
+        Option.Some(blood.link.DefRef.Unit { id: caller_id }),
+        Option.Some(blood.link.DefRef.Unit { id: callee_id }),
+    ])?
+    let callee_u = ed_buf_unit("blood.demo.stream_callee", 9942, ed_buf_mutator_fn(false), [
+        Option.Some(blood.link.DefRef.Unit { id: callee_id }),
+    ])?
+    let uncalled_u = ed_buf_unit("blood.demo.stream_uncalled", 9943, ed_buf_mutator_fn(false), [
+        Option.Some(blood.link.DefRef.Unit { id: uncalled_id }),
+    ])?
+    let static_u = ed_buf_unit("blood.demo.stream_static", 9944, ed_buf_caller_fn(true), [
+        Option.Some(blood.link.DefRef.Unit { id: static_id }),
+        Option.Some(blood.link.DefRef.Unit { id: callee_id }),
+        Option.Some(blood.link.DefRef.Unit { id: k_id }),
+    ])?
+    let fn_val_body = ed_buf_fn(
+        [], [], [0u32], 0u32,
+        [compiler.BirOp.MakeFn { dst: 0u32, code: 1u32, captures: [] }],
+        0u32,
+    )
+    let fn_val_u = ed_buf_unit("blood.demo.stream_fnval", 9945, fn_val_body, [
+        Option.Some(blood.link.DefRef.Unit { id: fnval_id }),
+        Option.Some(blood.link.DefRef.Unit { id: caller_id }),
+        Option.Some(blood.link.DefRef.Unit { id: uncalled_id }),
+    ])?
+    let (plan, inp, _, _) = ed_buf_build_plan(
+        target, compiler.RtMode.Program, blood.drive_core.EmitPurpose.Release,
+        [
+            (caller_u, 1u8, ed_buf_abi_inout(caller_id)),
+            (callee_u, 2u8, ed_buf_abi_inout(callee_id)),
+            (uncalled_u, 3u8, ed_buf_abi_inout(uncalled_id)),
+            (static_u, 4u8, ed_buf_abi_nullary(static_id)),
+            (fn_val_u, 5u8, ed_buf_abi_nullary(fnval_id)),
+        ],
+        0u64,
+    )?
+    let all: [DirectFnUnit] = inp.fn_units.values_view()
+    let n = all.len
+    let .Some(prep) = emit_direct_plan_release_leaves_prep_on(plan, inp, all, n)? else {
+        assert false; return
+    }
+    let stream_kept: Vec<blood.link.DecodedClosed> = []
+    let eager_kept: Vec<blood.link.DecodedClosed> = []
+    let got_opt = emit_direct_global_buf_facts_walked_keep(
+        plan, inp, all, prep.bucket_of_id, prep.rt_by_name, prep.walks_all, 0u64, mut stream_kept,
+    )?
+    let want_opt = emit_direct_global_buf_facts_walked_keep(
+        plan, inp, all, prep.bucket_of_id, prep.rt_by_name, prep.walks_all, n, mut eager_kept,
+    )?
+    assert stream_kept.len() == 0u64 && eager_kept.len() == n
+    let got = got_opt ?? return assert false
+    let want = want_opt ?? return assert false
+    bfst_assert_facts_eq(got, want)
+}
