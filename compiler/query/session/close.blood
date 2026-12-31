@@ -986,7 +986,6 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
                         || wave.cold_blobs.len() >= RELEASE_PAR_MIN
                         || wave.memo.signatures.len() >= RELEASE_PAR_MIN
                         || wave.memo.fields.len() >= RELEASE_PAR_MIN
-                        || wave.memo.bindings.len() >= RELEASE_PAR_MIN
                     if big {
                         let width = dag_pool_width()
                         if width >= 2 {
@@ -995,13 +994,17 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
                                 release_map<blood_core.OutputKey, ColdBlob>(mut wave.cold_blobs, width)
                                 release_map<blood_core.DefId, HotSignature>(mut wave.memo.signatures, width)
                                 release_map<blood_core.DefId, HotFields>(mut wave.memo.fields, width)
-                                release_map<blood_core.DefId, HotBinding>(mut wave.memo.bindings, width)
                             }
                         }
                     }
                     wave.computed = Map.new()
                     wave.cold_blobs = Map.new()
-                    wave.memo = FrontMemo {}
+                    // Keep `bindings` and `digests`: `build_product_prepare_save` resolves every closure
+                    // definition's binding and the link digest right after close, and a miss reloads
+                    // them all from disk.
+                    let kept_bindings = std.mem.replace<Map<blood_core.DefId, HotBinding>>(mut wave.memo.bindings, Map.new())
+                    let kept_digests = std.mem.replace<Map<blood_core.OutputKey, blood_core.ContentDigest>>(mut wave.memo.digests, Map.new())
+                    wave.memo = FrontMemo { bindings: move kept_bindings, digests: move kept_digests }
                     wave.produced = Set.new()
                     wave.ranks = Map.new()
                     wave.lazy_facets = Set.new()
