@@ -1763,6 +1763,17 @@ test "libllvm_wanted_workers and libllvm_dispatch_workers honor BLOOD_JOBS, cpus
     assert libllvm_dispatch_workers(8u64, false, 1u64) == 8u64
 }
 
+test "libllvm_gib_per_worker scales worker RAM budget for optimizing tiers" {
+    assert libllvm_gib_per_worker([]) == LIBLLVM_JOBSERVER_GIB_PER_WORKER_UNOPT
+    assert libllvm_gib_per_worker([0i32, 1i32, LIBLLVM_LEVEL_COLD]) == LIBLLVM_JOBSERVER_GIB_PER_WORKER_UNOPT
+    assert libllvm_gib_per_worker([2i32]) == LIBLLVM_JOBSERVER_GIB_PER_WORKER_OPT
+    assert libllvm_gib_per_worker([3i32]) == LIBLLVM_JOBSERVER_GIB_PER_WORKER_OPT
+    assert libllvm_gib_per_worker([LIBLLVM_LEVEL_OS]) == LIBLLVM_JOBSERVER_GIB_PER_WORKER_OPT
+    assert libllvm_gib_per_worker([LIBLLVM_LEVEL_OZ]) == LIBLLVM_JOBSERVER_GIB_PER_WORKER_OPT
+    assert libllvm_gib_per_worker([0i32, 1i32, LIBLLVM_LEVEL_COLD, 2i32]) == LIBLLVM_JOBSERVER_GIB_PER_WORKER_OPT
+    assert libllvm_gib_per_worker([1i32, 3i32]) == LIBLLVM_JOBSERVER_GIB_PER_WORKER_OPT
+}
+
 test "libllvm_wait_for_slot donates first slot to worker 0 and wakes on drain alone" {
     if std.os.target() is .Wasm || std.rt.fibers_active() { return }
     provide { std.os.Libc } {

@@ -120,9 +120,22 @@ priv const LIBLLVM_TRACE_TOP: u64 = 15u64
 /// How many bytes of an optimized (`-O1`..`-O3`) shard's first hot symbol a trace line prints.
 priv const LIBLLVM_TRACE_SYM_MAX: u64 = 72u64
 
-/// The in-process jobserver's RAM budget per libLLVM worker, in GiB. Each worker holds one module's
-/// context at a time, far below a clang child's peak, so a 64 GiB, 32-thread host runs every thread.
-priv const LIBLLVM_JOBSERVER_GIB_PER_WORKER: u64 = 1u64
+/// In-process jobserver RAM budgets per libLLVM worker, in GiB. Unoptimized/light tiers (`-O0`,
+/// `-O1`, `-Ocold`) stay at 1 GiB/worker so dev/test builds use the full CPU count; optimizing
+/// tiers (`-O2`, `-O3`, `-Os`, `-Oz`) match `llvm_jobs()` and Clang's 3 GiB/worker budget so
+/// parallel LLVM pass/codegen arenas do not push moderate-RAM hosts into swap.
+priv const LIBLLVM_JOBSERVER_GIB_PER_WORKER_UNOPT: u64 = 1u64
+priv const LIBLLVM_JOBSERVER_GIB_PER_WORKER_OPT: u64 = 3u64
+
+/// RAM budget per libLLVM worker (GiB) for a batch whose tiles compile at `levels`.
+priv fn libllvm_gib_per_worker(levels: [i32]) -> u64 {
+    for lv in levels {
+        if lv == 2i32 || lv == 3i32 || libllvm_level_is_size(lv) {
+            return LIBLLVM_JOBSERVER_GIB_PER_WORKER_OPT
+        }
+    }
+    LIBLLVM_JOBSERVER_GIB_PER_WORKER_UNOPT
+}
 
 /// Initial and maximum park intervals (ns) while the single waiting helper polls for a contended
 /// jobserver slot mid-batch. It parks on a `std.sync.WaitFlag` (zero FDs) and wakes immediately
@@ -526,8 +539,10 @@ priv fn libllvm_compile_and_write_tiered(
     let started: u64 = if trace { std.rt.monotonic_ns() } else { 0u64 }
     let weights: Vec<u64> = [libllvm_tile_weight(specs[k].level, specs[k].ir_len) for k in 0..n]
     let order = libllvm_lpt_order(weights.view_of())
-    let wanted = libllvm_batch_wanted_workers(n, LIBLLVM_JOBSERVER_GIB_PER_WORKER)
-    let js_pool = blood.drive_core.jobserver_open(LIBLLVM_JOBSERVER_GIB_PER_WORKER)
+    let batch_levels: Vec<i32> = [sp.level for sp in specs]
+    let gib_per_worker = libllvm_gib_per_worker(batch_levels.view_of())
+    let wanted = libllvm_batch_wanted_workers(n, gib_per_worker)
+    let js_pool = blood.drive_core.jobserver_open(gib_per_worker)
     defer { blood.drive_core.jobserver_close(js_pool) }
     let self_fd: i32 = LIBLLVM_SLOT_NEEDED
     let pool_active: bool = js_pool.active
@@ -801,10 +816,11 @@ priv fn libllvm_compile_units_tiered(l: Llvm, units: [EmittedUnit], unit_indices
     let started: u64 = if trace { std.rt.monotonic_ns() } else { 0u64 }
     let weights: Vec<u64> = [libllvm_tile_weight(levels[k], units[unit_indices[k]].ir.len) for k in 0..n]
     let order = libllvm_lpt_order(weights.view_of())
-    // The worker cap and the jobserver lease below share one RAM budget (1 GiB per worker), not
-    // `llvm_jobs`'s 3 GiB clang-child budget, which idled two thirds of a small host's threads.
-    let wanted = libllvm_batch_wanted_workers(n, LIBLLVM_JOBSERVER_GIB_PER_WORKER)
-    let js_pool = provide { std.os.Libc } { blood.drive_core.jobserver_open(LIBLLVM_JOBSERVER_GIB_PER_WORKER) }
+    // Scale the RAM budget with the batch's hottest optimization tier (1 GiB/worker for
+    // `-O0`/`-O1`/`-Ocold`, 3 GiB/worker for `-O2`/`-O3`/`-Os`/`-Oz`).
+    let gib_per_worker = libllvm_gib_per_worker(levels)
+    let wanted = libllvm_batch_wanted_workers(n, gib_per_worker)
+    let js_pool = provide { std.os.Libc } { blood.drive_core.jobserver_open(gib_per_worker) }
     defer { provide { std.os.Libc } { blood.drive_core.jobserver_close(js_pool) } }
     // Worker 0 claims one slot up front (or runs on its implicit self-token when contended, leaving
     // `self_slot == LIBLLVM_SLOT_NEEDED` so the first slot a helper acquires backs worker 0 before
