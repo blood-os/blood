@@ -558,6 +558,25 @@ pub fn open(start: str) -> Repo needs { std.sys.Fs } fails { Error, std.sys.IoEr
 /// Writes `HEAD` -> `refs/heads/main`, `config`, `description`, and the object/ref directories.
 /// Fails `Error.BadGitFile` when `path` already holds a repository.
 pub fn init(path: str, fmt: ObjectFormat) -> Repo needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    init_dir(path, fmt, false)?
+}
+
+/// Creates a bare Git repository directly at `path` (no `.git` subdirectory, `bare = true` in
+/// `config`, `HEAD` pointing at `refs/heads/main`), returning a bare [[Repo]] with `root == ""`.
+/// Fails `Error.BadGitFile` when `path` already holds a bare `HEAD` or a non-bare `.git` repository.
+pub fn init_bare(path: str, fmt: ObjectFormat) -> Repo needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let dot_git: str = std.path.join_in(flavor, path, ".git")
+    let has_dot_git: bool = try {
+        std.sys.Fs.exists(dot_git)?
+    } catch {
+        _ => false,
+    }
+    if has_dot_git { fail Error.BadGitFile }
+    init_dir(path, fmt, true)?
+}
+
+priv fn init_dir(path: str, fmt: ObjectFormat, bare: bool) -> Repo needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let flavor: std.path.PathFlavor = std.path.host_flavor()
     let root: str = try {
         std.sys.Fs.resolve(path)?
@@ -575,36 +594,37 @@ pub fn init(path: str, fmt: ObjectFormat) -> Repo needs { std.sys.Fs } fails { E
             }
         },
     }
-    let git_dir: str = std.path.join_in(flavor, root, ".git")
-    let head_path: str = std.path.join_in(flavor, git_dir, "HEAD")
+    let git_dir: str = if bare { root.clone() } else { std.path.join_in(flavor, root.clone(), ".git") }
+    let head_path: str = std.path.join_in(flavor, git_dir.clone(), "HEAD")
     let exists: bool = try {
         std.sys.Fs.exists(head_path)?
     } catch {
         _ => false,
     }
     if exists { fail Error.BadGitFile }
-    std.sys.Fs.make_dir_all(git_dir)?
-    std.sys.Fs.make_dir_all(std.path.join_in(flavor, git_dir, "objects"))?
-    std.sys.Fs.make_dir_all(std.path.join_in(flavor, git_dir, "objects/pack"))?
-    std.sys.Fs.make_dir_all(std.path.join_in(flavor, git_dir, "refs/heads"))?
-    std.sys.Fs.make_dir_all(std.path.join_in(flavor, git_dir, "refs/tags"))?
-    std.sys.Fs.make_dir_all(std.path.join_in(flavor, git_dir, "refs/remotes"))?
+    std.sys.Fs.make_dir_all(git_dir.clone())?
+    std.sys.Fs.make_dir_all(std.path.join_in(flavor, git_dir.clone(), "objects"))?
+    std.sys.Fs.make_dir_all(std.path.join_in(flavor, git_dir.clone(), "objects/pack"))?
+    std.sys.Fs.make_dir_all(std.path.join_in(flavor, git_dir.clone(), "refs/heads"))?
+    std.sys.Fs.make_dir_all(std.path.join_in(flavor, git_dir.clone(), "refs/tags"))?
+    std.sys.Fs.make_dir_all(std.path.join_in(flavor, git_dir.clone(), "refs/remotes"))?
+    let bare_word: str = if bare { "true" } else { "false" }
     let config_text: str = if fmt is ObjectFormat.Sha256 {
-        "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n[extensions]\n\tobjectformat = sha256\n"
+        "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = ${bare_word}\n[extensions]\n\tobjectformat = sha256\n"
     } else {
-        "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = ${bare_word}\n"
     }
-    std.sys.Fs.write_atomic(std.path.join_in(flavor, git_dir, "config"), std.bytes.of_str(config_text).view_of())?
+    std.sys.Fs.write_atomic(std.path.join_in(flavor, git_dir.clone(), "config"), std.bytes.of_str(config_text).view_of())?
     std.sys.Fs.write_atomic(head_path, std.bytes.of_str("ref: refs/heads/main\n").view_of())?
     std.sys.Fs.write_atomic(
-        std.path.join_in(flavor, git_dir, "description"),
+        std.path.join_in(flavor, git_dir.clone(), "description"),
         std.bytes.of_str("Unnamed repository; edit this file 'description' to name the repository.\n").view_of(),
     )?
     Repo {
-        root: root,
+        root: if bare { "" } else { root.clone() },
         git_dir: git_dir.clone(),
         common_dir: git_dir,
         prefix: "",
-        bare: false,
+        bare,
     }
 }
