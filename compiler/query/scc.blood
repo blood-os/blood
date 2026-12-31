@@ -1250,6 +1250,9 @@ priv fn group_loans(
             if row.answer is .Rejected | .Blocked | .Failed { has_refusal = true; break }
             if row.facet is .TypedCore && row.answer is .Ready { ready = true }
         }
+        if !ready && !has_refusal && wave.cold_blobs.contains(output_key(check, .TypedCore)) {
+            ready = true
+        }
         if !ready && !has_refusal { return false }
     }
     true

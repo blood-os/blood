@@ -248,11 +248,14 @@ priv fn wave_close(mut cs: QuerySession, link: blood_core.Product, inputs: LinkI
     for _ in 0..8 {
         let pre = if predecode { predecode_close_units(mut cs.reader.wave, keys.view_of())? } else { ClosePredecoded {} }
         recorder.settled = move cs.reader.wave.computed
+        recorder.cold_blobs = move cs.reader.wave.cold_blobs
         recorder.pinned = move cs.reader.wave.parameters
         recorder.memo = move cs.reader.wave.memo
         let result = if predecode { try conduct_close_full_predecoded(mut recorder, inputs, mut pre) } else { try conduct_close_full(mut recorder, inputs) }
         cs.reader.wave.computed = move recorder.settled
         recorder.settled = Map.new()
+        cs.reader.wave.cold_blobs = move recorder.cold_blobs
+        recorder.cold_blobs = Map.new()
         cs.reader.wave.parameters = move recorder.pinned
         recorder.pinned = Map.new()
         cs.reader.wave.memo = move recorder.memo
@@ -344,11 +347,20 @@ test "a close from pool-decoded bodies matches the serial close, and an undecoda
             // A body that no longer decodes is left to the walk, which refuses it exactly as before.
             let first = link.units[0].key
             let inst = first.instance()
+            let inst_cu = output_key(inst, .CheckedUnit)
             let saved = cs.reader.wave.computed.get_cloned(inst) ?? fail QueryFault.MissingMemo
+            let saved_cold = cs.reader.wave.cold_blobs.remove(inst_cu)
             let garbled: Vec<blood_core.Output> = []
+            let replaced_cu = false
             for out in saved {
-                if out.facet is .CheckedUnit { garbled.push(blood_core.Output { facet: .CheckedUnit, answer: .Ready([0xffu8, 0xffu8, 0xffu8, 0xffu8]) }) }
+                if out.facet is .CheckedUnit {
+                    garbled.push(blood_core.Output { facet: .CheckedUnit, answer: .Ready([0xffu8, 0xffu8, 0xffu8, 0xffu8]) })
+                    replaced_cu = true
+                }
                 else { garbled.push(out.clone()) }
+            }
+            if !replaced_cu {
+                garbled.push(blood_core.Output { facet: .CheckedUnit, answer: .Ready([0xffu8, 0xffu8, 0xffu8, 0xffu8]) })
             }
             cs.reader.wave.computed.insert(inst, garbled)
             let pre_bad = predecode_close_units(mut cs.reader.wave, keys.view_of())?
@@ -370,6 +382,9 @@ test "a close from pool-decoded bodies matches the serial close, and an undecoda
 
             // Restored rows close again, from the pool, to the same bundle.
             cs.reader.wave.computed.insert(inst, saved)
+            if move saved_cold is .Some(cb) {
+                cs.reader.wave.cold_blobs.insert(inst_cu, move cb)
+            }
             let (again, _, _) = wave_close(mut cs, root, link, true)?
             assert [u.content_digest for u in again.units] == [u.content_digest for u in serial.units]
         }

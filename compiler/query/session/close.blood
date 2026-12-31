@@ -64,7 +64,7 @@ priv fn open_for_close(mut cache: Cache, mut wave: Wave, key: blood_core.OutputK
         if answer_is_refused(row.answer) { fail QueryFault.MissingFacet }
         if row.facet == key.facet { found = true }
     }
-    if !found { fail QueryFault.MissingFacet }
+    if !found && !wave.cold_blobs.contains(key) { fail QueryFault.MissingFacet }
 }
 
 /// Admit `key` for a close unless this pin already holds it: in the wave's memo, or in this
@@ -223,11 +223,13 @@ priv const CLOSE_DRAIN_BATCH: u64 = 4096
 /// One streaming batch of resident `.Instance` rows lent read-only to decode workers.
 priv struct CloseDrainRows {
     priv rows: Vec<Option<Vec<blood_core.Output>>>
+    priv cold: Vec<Option<ColdBlob>>
 }
 
 /// The settled rows a close pass is about to lend its recorder, lent read-only to decode workers.
 priv struct CloseDecodeRows {
     priv computed: Map<blood_core.Product, Vec<blood_core.Output>>
+    priv cold_blobs: Map<blood_core.OutputKey, ColdBlob>
 }
 
 @derive(Copy)
@@ -256,32 +258,60 @@ priv fn predecode_close_calls(rows: [blood_core.Output]) -> Option<Vec<UnitCall>
     .None
 }
 
-priv fn predecode_close_unit_rows(rows: [blood_core.Output]) -> Option<PredecodedUnit> {
+priv fn predecode_close_unit_rows(
+    rows: [blood_core.Output],
+    cold: Option<ColdBlob>,
+    mut scratch: std.compress.zstd.DecompressScratch,
+    mut decomp_buf: Vec<u8>,
+) -> Option<PredecodedUnit> {
     if outputs_refused(rows) { return .None }
     let body: Option<InstanceBody> = .None
+    let found_checked = false
     for out in rows {
         if !(out.facet is .CheckedUnit) { continue }
+        found_checked = true
         if out.answer is .Ready(bytes) { body = (try decode_instance_body(bytes.view_of())).ok() }
         break
+    }
+    if !found_checked {
+        if cold is .Some(blob) {
+            if !cold_blob_decompress_into(blob, mut scratch, mut decomp_buf) { return .None }
+            body = (try decode_instance_body(decomp_buf.view_of())).ok()
+        }
     }
     let answer = match move body { .Some(b) => b, .None => return .None }
     let list = predecode_close_calls(rows) ?? return .None
     .Some(PredecodedUnit { body: move answer, calls: move list })
 }
 
-priv fn predecode_close_unit(computed: Map<blood_core.Product, Vec<blood_core.Output>>, key: DevKey) -> Option<PredecodedUnit> {
-    let rows = computed.get_view(key.instance()) ?? return .None
-    predecode_close_unit_rows(rows.view_of())
+priv fn predecode_close_unit(
+    computed: Map<blood_core.Product, Vec<blood_core.Output>>,
+    cold_blobs: Map<blood_core.OutputKey, ColdBlob>,
+    key: DevKey,
+    mut scratch: std.compress.zstd.DecompressScratch,
+    mut decomp_buf: Vec<u8>,
+) -> Option<PredecodedUnit> {
+    let inst = key.instance()
+    let rows = computed.get_view(inst) ?? return .None
+    let cold: Option<ColdBlob> = if cold_blobs.get_view(output_key(inst, .CheckedUnit)) is .Some(b) {
+        .Some(ColdBlob { plain_len: b.plain_len, zstd: b.zstd.view_of().to_vec() })
+    } else { .None }
+    predecode_close_unit_rows(rows.view_of(), cold, mut scratch, mut decomp_buf)
 }
 
 /// Decode each of `keys`' bodies and call lists for one close pass from the rows that pass is about
 /// to lend its recorder, across `PoolTasks` from `CLOSE_PREDECODE_PAR_MIN` units. Each slot belongs
 /// to one unit, so the result does not depend on which worker filled it.
-priv fn predecode_close_at(job: CloseDecodeJob, idx: u64) -> Option<PredecodedUnit> {
+priv fn predecode_close_at(
+    job: CloseDecodeJob,
+    idx: u64,
+    mut scratch: std.compress.zstd.DecompressScratch,
+    mut decomp_buf: Vec<u8>,
+) -> Option<PredecodedUnit> {
     let decoded: Option<PredecodedUnit> = .None
     std.rt.shared_with_at<CloseDecodeRows, ()>(job.rows, |s: CloseDecodeRows| {
         decoded = match job.source {
-            .Resident { keys } => predecode_close_unit(s.computed, keys[idx])
+            .Resident { keys } => predecode_close_unit(s.computed, s.cold_blobs, keys[idx], mut scratch, mut decomp_buf)
             .Lazy { items } => predecode_lazy_close_unit(s.computed, items[idx].key, items[idx].bytes.view_of())
         }
     })
@@ -290,8 +320,10 @@ priv fn predecode_close_at(job: CloseDecodeJob, idx: u64) -> Option<PredecodedUn
 
 priv fn predecode_close_chunk(job: CloseDecodeJob, chunk_idx: u64, mut chunk: [Option<PredecodedUnit>]) {
     let base = chunk_idx * CLOSE_PREDECODE_CHUNK
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let decomp_buf: Vec<u8> = []
     for j in 0..chunk.len() {
-        chunk[j] = predecode_close_at(job, base + j)
+        chunk[j] = predecode_close_at(job, base + j, mut scratch, mut decomp_buf)
     }
 }
 
@@ -299,8 +331,9 @@ priv fn predecode_close_parallel(mut wave: Wave, count: u64, source: CloseDecode
     let slots: Vec<Option<PredecodedUnit>> = [.None for _ in 0..count]
     // Workers borrow the rows uncounted under this handle, as `with_shared_horizon` lends a round's
     // horizon, so a trapped worker strands no reference. The join below ends every borrow.
-    let sh = std.sync.Shared.new<CloseDecodeRows>(CloseDecodeRows { computed: move wave.computed })
+    let sh = std.sync.Shared.new<CloseDecodeRows>(CloseDecodeRows { computed: move wave.computed, cold_blobs: move wave.cold_blobs })
     wave.computed = Map.new()
+    wave.cold_blobs = Map.new()
     let job = CloseDecodeJob { rows: std.rt.shared_raw_ptr<CloseDecodeRows>(sh), source }
     let batch = std.buf.slice_mut<Option<PredecodedUnit>>(mut slots.items, 0, count)
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -309,7 +342,10 @@ priv fn predecode_close_parallel(mut wave: Wave, count: u64, source: CloseDecode
         })
     }
     match std.sync.Shared.try_unwrap<CloseDecodeRows>(move sh) {
-        Result.Ok(back) => { wave.computed = move back.computed }
+        Result.Ok(back) => {
+            wave.computed = move back.computed
+            wave.cold_blobs = move back.cold_blobs
+        }
         Result.Err(held) => {
             std.sync.Shared.release<CloseDecodeRows>(move held)
             fail QueryFault.SchedulerFault
@@ -323,7 +359,9 @@ priv fn predecode_close_parallel(mut wave: Wave, count: u64, source: CloseDecode
 priv fn predecode_close_units(mut wave: Wave, keys: [DevKey]) -> ClosePredecoded fails { QueryFault } {
     if keys.len() < CLOSE_PREDECODE_PAR_MIN {
         let serial: Vec<Option<PredecodedUnit>> = Vec.with_capacity(keys.len())
-        for key in keys { serial.push(predecode_close_unit(wave.computed, key)) }
+        let scratch = std.compress.zstd.DecompressScratch.new()
+        let decomp_buf: Vec<u8> = []
+        for key in keys { serial.push(predecode_close_unit(wave.computed, wave.cold_blobs, key, mut scratch, mut decomp_buf)) }
         return index_close_slots(keys, move serial)
     }
     let slots = predecode_close_parallel(mut wave, keys.len(), .Resident { keys })?
@@ -402,33 +440,45 @@ priv fn predecode_close_units_draining(mut wave: Wave, keys: [DevKey]) -> CloseP
         let hi = std.num.min<u64>(lo + CLOSE_DRAIN_BATCH, n)
         let batch_len = hi - lo
         let batch_rows: Vec<Option<Vec<blood_core.Output>>> = Vec.with_capacity(batch_len)
+        let batch_cold: Vec<Option<ColdBlob>> = Vec.with_capacity(batch_len)
         for j in 0..batch_len {
-            batch_rows.push(wave.computed.remove(keys[lo + j].instance()))
+            let inst = keys[lo + j].instance()
+            batch_rows.push(wave.computed.remove(inst))
+            batch_cold.push(if wave.cold_blobs.len() != 0 {
+                wave.cold_blobs.remove(output_key(inst, .CheckedUnit))
+            } else { .None })
         }
         if batch_len < CLOSE_PREDECODE_PAR_MIN {
+            let scratch = std.compress.zstd.DecompressScratch.new()
+            let decomp_buf: Vec<u8> = []
             for j in 0..batch_len {
                 if batch_rows[j] is .Some(outs) {
-                    slots[lo + j] = predecode_close_unit_rows(outs.view_of())
+                    slots[lo + j] = predecode_close_unit_rows(outs.view_of(), batch_cold[j], mut scratch, mut decomp_buf)
                 }
             }
         } else {
-            let sh = std.sync.Shared.new<CloseDrainRows>(CloseDrainRows { rows: move batch_rows })
+            let sh = std.sync.Shared.new<CloseDrainRows>(CloseDrainRows { rows: move batch_rows, cold: move batch_cold })
             let raw_rows = std.rt.shared_raw_ptr<CloseDrainRows>(sh)
             let batch_slots = std.buf.slice_mut<Option<PredecodedUnit>>(mut slots.items, lo, batch_len)
             provide { std.tasks.Tasks = std.tasks.PoolTasks } {
                 std.tasks.par_for_chunks_mut<Option<PredecodedUnit>>(mut batch_slots, CLOSE_PREDECODE_CHUNK, |chunk_idx: u64, mut chunk: [Option<PredecodedUnit>]| {
                     let base = chunk_idx * CLOSE_PREDECODE_CHUNK
+                    let scratch = std.compress.zstd.DecompressScratch.new()
+                    let decomp_buf: Vec<u8> = []
                     std.rt.shared_with_at<CloseDrainRows, ()>(raw_rows, |s: CloseDrainRows| {
                         for k in 0..chunk.len() {
                             if s.rows[base + k] is .Some(outs) {
-                                chunk[k] = predecode_close_unit_rows(outs.view_of())
+                                chunk[k] = predecode_close_unit_rows(outs.view_of(), s.cold[base + k], mut scratch, mut decomp_buf)
                             }
                         }
                     })
                 })
             }
             match std.sync.Shared.try_unwrap<CloseDrainRows>(move sh) {
-                Result.Ok(back) => { batch_rows = move back.rows }
+                Result.Ok(back) => {
+                    batch_rows = move back.rows
+                    batch_cold = move back.cold
+                }
                 Result.Err(held) => {
                     std.sync.Shared.release<CloseDrainRows>(move held)
                     fail QueryFault.SchedulerFault
@@ -439,9 +489,14 @@ priv fn predecode_close_units_draining(mut wave: Wave, keys: [DevKey]) -> CloseP
             if slots[lo + j] is .Some(_) {
                 dropped_any = true
             } else if batch_rows[j] is .Some(_) {
+                let inst = keys[lo + j].instance()
                 let restored = std.mem.replace<Option<Vec<blood_core.Output>>>(mut batch_rows[j], .None)
                 if move restored is .Some(outs) {
-                    wave.computed.insert(keys[lo + j].instance(), move outs)
+                    wave.computed.insert(inst, move outs)
+                }
+                let restored_cold = std.mem.replace<Option<ColdBlob>>(mut batch_cold[j], .None)
+                if move restored_cold is .Some(blob) {
+                    wave.cold_blobs.insert(output_key(inst, .CheckedUnit), move blob)
                 }
             }
         }
@@ -449,10 +504,14 @@ priv fn predecode_close_units_draining(mut wave: Wave, keys: [DevKey]) -> CloseP
             let width = dag_pool_width()
             if width >= 2 {
                 let all: [Option<Vec<blood_core.Output>>] = batch_rows.view_of_mut()
+                let all_cold: [Option<ColdBlob>] = batch_cold.view_of_mut()
                 let chunk = release_chunk(all.len, width)
                 if chunk != 0 {
                     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
                         std.tasks.par_for_chunks_mut<Option<Vec<blood_core.Output>>>(mut all, chunk, |_c: u64, mut part: [Option<Vec<blood_core.Output>>]| -> () {
+                            for item in mut part { item = .None }
+                        })
+                        std.tasks.par_for_chunks_mut<Option<ColdBlob>>(mut all_cold, chunk, |_c: u64, mut part: [Option<ColdBlob>]| -> () {
                             for item in mut part { item = .None }
                         })
                     }
@@ -460,6 +519,7 @@ priv fn predecode_close_units_draining(mut wave: Wave, keys: [DevKey]) -> CloseP
             }
         }
         batch_rows = []
+        batch_cold = []
         batch_num += 1
         if batch_num % 4 == 0 && release_should_trim(std.perf.rss_bytes()) {
             let _ = std.rt.trim_heap()
@@ -539,6 +599,13 @@ priv fn prepare_close_predecoded(mut cache: Cache, mut wave: Wave, units: [DevRo
                     calls_ready = true
                     if track_reads { calls_digest = close_output_digest(wave, calls_key, out) }
                 }
+            }
+        }
+        if !found_checked && wave.cold_blobs.contains(checked_key) {
+            found_checked = true
+            checked_ready = true
+            if track_reads {
+                checked_digest = wave.memo.digests.get_cloned(checked_key) ?? fail QueryFault.MissingFacet
             }
         }
         if found_checked {
@@ -865,12 +932,15 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
         // Lend the wave's answers, as in attempt_task. A demand is now a real
         // miss, not a reason to copy a resident provider and restart the walk.
         recorder.settled = move wave.computed
+        recorder.cold_blobs = move wave.cold_blobs
         recorder.pinned = move wave.parameters
         recorder.memo = move wave.memo
         let digest_mode: NominalDigestMode = if track_reads { .Compute } else { .Skip }
         let result = try conduct_close_full_predecoded_with_digests(mut recorder, inputs, mut pre, known_digests, digest_mode)
         wave.computed = move recorder.settled
         recorder.settled = Map.new()
+        wave.cold_blobs = move recorder.cold_blobs
+        recorder.cold_blobs = Map.new()
         wave.parameters = move recorder.pinned
         recorder.pinned = Map.new()
         wave.memo = move recorder.memo

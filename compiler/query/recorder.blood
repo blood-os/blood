@@ -22,6 +22,7 @@ pub struct WaveRecorder {
     access: blood.drive_core.AccessPhaseStats = blood.drive_core.AccessPhaseStats {}
     bir_verify_ns: u64 = 0
     settled: Map<blood_core.Product, Vec<blood_core.Output>> = Map.new()
+    priv cold_blobs: Map<blood_core.OutputKey, ColdBlob> = Map.new()
     pinned: Map<blood_core.InputKey, Vec<u8>> = Map.new()
     programs: Vec<Vec<compiler.BirFunctionEntry>> = []
     memo: FrontMemo = FrontMemo {}
@@ -175,6 +176,13 @@ impl blood_core.Reads for WaveRecorder {
                         let digest = r.memo.digests.get_cloned(key) ?? blood_core.projection(out).digest
                         r.reads.push(blood_core.Read { selector, seen: .Present(digest) })
                         return .Some(out.answer.clone())
+                    }
+                    if r.cold_blobs.get_view(key) is .Some(blob) {
+                        if cold_blob_decompress(blob) is .Some(plain) {
+                            let digest = r.memo.digests.get_cloned(key) ?? blood_core.ready_digest(key.facet, plain.view_of())
+                            r.reads.push(blood_core.Read { selector, seen: .Present(digest) })
+                            return .Some(.Ready(move plain))
+                        }
                     }
                     // A replay can have a verified digest but no resident
                     // body. Demand its bytes; it is not an observed absence.
@@ -764,12 +772,14 @@ priv fn std_summary_span(table: [u8], key: blood_core.OutputKey) -> Option<(u64,
 
 /// The digest of a clean `Ready` output on `h`, without cloning its payload.
 fn settled_output_digest(h: Horizon, at: blood_core.SnapshotId, key: blood_core.OutputKey) -> Option<blood_core.ContentDigest> from {} {
-    output_digest_in(h.computed, h.saved, h.digests, h.store, h.front_raw, at, key)
+    output_digest_in(h.computed, h.cold_blobs, h.saved, h.digests, h.store, h.front_raw, at, key)
 }
 
 /// `settled_output_digest` over the settled tables themselves, wherever they are held.
 fn output_digest_in(
-    computed: Map<blood_core.Product, Vec<blood_core.Output>>, saved: Map<blood_core.OutputKey, Option<blood_core.Answer>>,
+    computed: Map<blood_core.Product, Vec<blood_core.Output>>,
+    cold_blobs: Map<blood_core.OutputKey, ColdBlob>,
+    saved: Map<blood_core.OutputKey, Option<blood_core.Answer>>,
     digests: Map<blood_core.OutputKey, blood_core.ContentDigest>, store: blood.store_v2.Store,
     front_raw: u64, at: blood_core.SnapshotId, key: blood_core.OutputKey,
 ) -> Option<blood_core.ContentDigest> from {} {
@@ -780,7 +790,10 @@ fn output_digest_in(
         }
         return genesis_digest(front_raw, store.genesis_table(at), at, key)
     }
-    rows_digest(rows.view_of(), digests.get_cloned(key), key)
+    let dig = digests.get_cloned(key)
+    if rows_digest(rows.view_of(), dig, key) is .Some(found) { return .Some(found) }
+    if !outputs_refused(rows.view_of()) && cold_blobs.contains(key) { return dig }
+    .None
 }
 
 /// The digest of `key`'s clean `Ready` facet among one settled product's `rows`, preferring the
@@ -832,6 +845,9 @@ fn local_output_matches(r: WaveRecorder, key: blood_core.OutputKey, expected: bl
             if !(out.answer is .Ready(_)) { return false }
             let digest = r.memo.digests.get_cloned(key) ?? blood_core.projection(out).digest
             return digest == expected
+        }
+        if r.cold_blobs.contains(key) {
+            if r.memo.digests.get_cloned(key) is .Some(digest) { return digest == expected }
         }
         return false
     }
@@ -1636,7 +1652,16 @@ fn read_settled(h: Horizon, at: blood_core.SnapshotId, selector: blood_core.Sele
                 }
                 return std_front_summary(h.front_raw, h.store.genesis_table(at), at, key)
             }
-            rows_read(rows.view_of(), h.digests.get_cloned(key), key)
+            let dig = h.digests.get_cloned(key)
+            if rows_read(rows.view_of(), dig, key) is .Some(found) { return .Some(found) }
+            if dig is .Some(d) {
+                if h.cold_blobs.get_view(key) is .Some(blob) {
+                    if cold_blob_decompress(blob) is .Some(plain) {
+                        return .Some(SettledRead { answer: .Some(.Ready(move plain)), seen: .Present(d) })
+                    }
+                }
+            }
+            .None
         }
     }
 }
@@ -1721,12 +1746,14 @@ fn settled_decode_ready<T>(seen: blood_core.Presence, volatile: bool, raw: [u8],
 /// before returning a match, matching `read_settled` on missing, absent, blocked, non-ready, and
 /// digest-only entries.
 fn settled_output_with<T>(h: Horizon, at: blood_core.SnapshotId, key: blood_core.OutputKey, decode: |[u8]| -> Option<T> from {}) -> HorizonDecode<T> from {} {
-    output_with_in(h.computed, h.saved, h.digests, h.store, h.front_raw, at, key, decode)
+    output_with_in(h.computed, h.cold_blobs, h.saved, h.digests, h.store, h.front_raw, at, key, decode)
 }
 
 /// `settled_output_with` over the settled tables themselves, wherever they are held.
 fn output_with_in<T>(
-    computed: Map<blood_core.Product, Vec<blood_core.Output>>, saved: Map<blood_core.OutputKey, Option<blood_core.Answer>>,
+    computed: Map<blood_core.Product, Vec<blood_core.Output>>,
+    cold_blobs: Map<blood_core.OutputKey, ColdBlob>,
+    saved: Map<blood_core.OutputKey, Option<blood_core.Answer>>,
     digests: Map<blood_core.OutputKey, blood_core.ContentDigest>, store: blood.store_v2.Store,
     front_raw: u64, at: blood_core.SnapshotId,
     key: blood_core.OutputKey, decode: |[u8]| -> Option<T> from {},
@@ -1742,7 +1769,18 @@ fn output_with_in<T>(
         }
         return genesis_decode(front_raw, store.genesis_table(at), at, key, decode)
     }
-    rows_decode(rows.view_of(), digests.get_cloned(key), key, decode)
+    let dig = digests.get_cloned(key)
+    let res = rows_decode(rows.view_of(), dig, key, decode)
+    if res.kind is .Missing {
+        if dig is .Some(d) {
+            if cold_blobs.get_view(key) is .Some(blob) {
+                if cold_blob_decompress(blob) is .Some(plain) {
+                    return settled_decode_ready(.Present(d), false, plain.view_of(), decode)
+                }
+            }
+        }
+    }
+    res
 }
 
 /// `settled_output_with` of `key` in a mapped (`front_raw != 0`) or owned `std.front` table.
@@ -2032,6 +2070,7 @@ struct Horizon {
     store: blood.store_v2.Store
     parameters: Map<blood_core.InputKey, Vec<u8>>
     computed: Map<blood_core.Product, Vec<blood_core.Output>>
+    priv cold_blobs: Map<blood_core.OutputKey, ColdBlob> = Map.new()
     digests: Map<blood_core.OutputKey, blood_core.ContentDigest>
     admitted: Map<blood_core.InputKey, AdmittedInput> = Map.new()
     saved: Map<blood_core.OutputKey, Option<blood_core.Answer>> = Map.new()
@@ -2122,6 +2161,7 @@ struct Ticket {
     obs: ObsPre = ObsPre {}
     // First refused provider that triggered `Finished.Blocked`, when observed via an `.Output` read.
     priv blocked_provider: Option<blood_core.Product> = .None
+    priv cold_blobs: Vec<(blood_core.Facet, ColdBlob)> = []
 }
 struct Replies { tickets: Vec<Ticket> = [], timing: PhaseStats = PhaseStats {}, warm_programs: Vec<blood_core.DefId> = [] }
 
@@ -2375,6 +2415,8 @@ fn frontier_worker<S: blood_core.Stage<WaveRecorder> + std.Copy>(job: FrontierJo
     lane.programs = []
     let scratch = move lane.scratch
     lane.scratch = LaneScratch {}
+    let zstd_scratch = std.compress.zstd.CompressScratch.new()
+    let zstd_buf: Vec<u8> = []
     // The last `groups.len` claims are sink heads, after any single claims.
     let split = job.tasks.len - job.groups.len
     // Give each lane a cost-ranked claim before sharing the remaining work.
@@ -2428,12 +2470,30 @@ fn frontier_worker<S: blood_core.Stage<WaveRecorder> + std.Copy>(job: FrontierJo
         let probe = blood_core.Probe { domain: job.domains.at(product.phase), product }
         let answer = finish_ticket(mut r, job.fence, probe, move result)
         reclaim_scratch(mut scratch, mut r)
+        let ticket_cold_blobs: Vec<(blood_core.Facet, ColdBlob)> = []
         let obs = ObsPre {}
-        if answer is .Ready(proposal) {
-            if proposal.evidence is .Tracked(entry) { obs = horizon_obs_pre(job.horizon, job.dag, product, entry.key.reads.view_of(), true) }
+        let answer = match move answer {
+            .Ready(proposal) => {
+                if proposal.evidence is .Tracked(entry) { obs = horizon_obs_pre(job.horizon, job.dag, product, entry.key.reads.view_of(), true) }
+                if job.reconcile && !outputs_refused(proposal.outputs.view_of()) {
+                    for oi in 0..proposal.outputs.len() {
+                        if !cold_blob_eligible(product, proposal.outputs[oi].facet) { continue }
+                        let compressed: Option<ColdBlob> = match proposal.outputs[oi].answer {
+                            .Ready(bytes) => cold_blob_compress_into(bytes.view_of(), mut zstd_scratch, mut zstd_buf)
+                            _ => .None
+                        }
+                        if move compressed is .Some(blob) {
+                            ticket_cold_blobs.push((proposal.outputs[oi].facet, move blob))
+                            proposal.outputs[oi].answer = blood_core.Answer.Ready([])
+                        }
+                    }
+                }
+                Finished.Ready(move proposal)
+            }
+            other => move other
         }
         let pack_ns = std.rt.monotonic_ns() - end
-        done.tickets.push(Ticket { index, answer, gap, worker_ns: end - begin, cpu_ns, pack_ns, access, bir_verify_ns, follow_budget, follow_target_mask, hints, obs, blocked_provider })
+        done.tickets.push(Ticket { index, answer, gap, worker_ns: end - begin, cpu_ns, pack_ns, access, bir_verify_ns, follow_budget, follow_target_mask, hints, obs, blocked_provider, cold_blobs: move ticket_cold_blobs })
         done.timing.pack_ns += pack_ns
     }
     lane.memo = move memo
@@ -2532,6 +2592,11 @@ fn claim_costs(wave: Wave, tasks: [Claim]) -> Vec<u64> {
         if !wave_computed_with(wave, input, |rows: [blood_core.Output]| {
             for row in rows { if row.facet == facet { size += answer_len(row.answer) } }
         }) { continue }
+        if size == 0 {
+            if wave.cold_blobs.get_view(output_key(input, facet)) is .Some(blob) {
+                size = blob.plain_len.to_u64()
+            }
+        }
         cost[i] -= size
     }
     cost
@@ -2560,7 +2625,7 @@ fn frontier_batch<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut owner: blood
     let share_front = wave.gap is .None && wave.issues.len() == 0
     let snapshot = Horizon {
         store: owner.swap_view(blood.store_v2.Store.new(0, "")), parameters: move wave.parameters
-        computed: move wave.computed, digests: move wave.memo.digests
+        computed: move wave.computed, cold_blobs: move wave.cold_blobs, digests: move wave.memo.digests
         admitted: move wave.admitted, saved: move f.saved
         param_digests: move wave.memo.param_digests
         obs: move wave.obs
@@ -2573,6 +2638,7 @@ fn frontier_batch<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut owner: blood
     wave.shared_front = SharedFrontCache {}
     wave.parameters = Map.new()
     wave.computed = Map.new()
+    wave.cold_blobs = Map.new()
     wave.memo.digests = Map.new()
     wave.memo.param_digests = Map.new()
     wave.memo.param_sealed = 0
@@ -2635,6 +2701,7 @@ fn frontier_batch<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut owner: blood
     let _ = owner.swap_view(move back.store)
     wave.parameters = move back.parameters
     wave.computed = move back.computed
+    wave.cold_blobs = move back.cold_blobs
     wave.memo.digests = move back.digests
     wave.memo.param_digests = move back.param_digests
     wave.memo.param_sealed = param_sealed

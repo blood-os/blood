@@ -1,0 +1,185 @@
+namespace blood.query;
+
+test "cold_blob compress/decompress round-trip, thresholds, and exact wire packing" {
+    let sc = std.compress.zstd.CompressScratch.new()
+    let ds = std.compress.zstd.DecompressScratch.new()
+    let scratch_buf: Vec<u8> = []
+    let out_buf: Vec<u8> = []
+
+    // Below COLD_BLOB_MIN returns .None.
+    let small: Vec<u8> = Vec.filled(COLD_BLOB_MIN - 1u64, 0x41u8)
+    assert cold_blob_compress_into(small.view_of(), mut sc, mut scratch_buf) is .None
+
+    // Incompressible pseudo-random bytes return .None.
+    let noisy = std.rand.stream_bytes(901u64, 2048u64)
+    assert cold_blob_compress_into(noisy.view_of(), mut sc, mut scratch_buf) is .None
+
+    // Compressible payload round-trips and matches bind.Pack Output byte-for-byte.
+    let plain: Vec<u8> = Vec.with_capacity(4096u64)
+    for i in 0..4096u64 { plain.push((i % 7u64).to_u8()) }
+    let blob = cold_blob_compress_into(plain.view_of(), mut sc, mut scratch_buf) ?? fail NotFound {}
+    assert blob.plain_len == 4096u32
+    assert blob.zstd.len() > 0u64 && blob.zstd.len() < 4096u64
+    assert cold_blob_decompress_into(blob, mut ds, mut out_buf)
+    assert out_buf.view_of() == plain.view_of()
+    assert cold_blob_decompress(blob) == .Some(plain.clone())
+
+    // Stub (empty zstd) fails decompression cleanly.
+    let stub = ColdBlob { plain_len: blob.plain_len, zstd: [] }
+    assert !cold_blob_decompress_into(stub, mut ds, mut out_buf)
+
+    for facet in [blood_core.Facet.TypedCore, blood_core.Facet.CheckedUnit] {
+        let out_item = blood_core.Output { facet, answer: .Ready(plain.clone()) }
+        let want_bytes = blood_core.packed(out_item)
+        assert cold_blob_packed_output_len(blob) == want_bytes.len()
+
+        let prod = member_product(blood_core.DefId { hi: 300u64, lo: 1u64 }, if facet is .TypedCore { .Check } else { .Access })
+        let key = output_key(prod, facet)
+        let computed = Map.new<blood_core.Product, Vec<blood_core.Output>>()
+        let calls_out = blood_core.Output { facet: .Calls, answer: .Ready([1u8, 2u8, 3u8]) }
+        computed.insert(prod, [calls_out.clone()])
+        let cold = Map.new<blood_core.OutputKey, ColdBlob>()
+        cold.insert(key, blob.clone())
+
+        let facets: Vec<CachedFacet> = [
+            CachedFacet { facet, blob: BlobRef { digest: blood_core.ContentDigest.zero() } },
+            CachedFacet { facet: .Calls, blob: BlobRef { digest: blood_core.ContentDigest.zero() } },
+        ]
+        let lens: Vec<LentPiece> = []
+        output_lens_in(computed, cold, prod, facets, mut lens)
+        assert lens.len() == 2u64
+        assert lens[0].index == -1i32 && lens[0].len == want_bytes.len()
+        assert lens[1].index == 0i32 && lens[1].len == packed_output_len(calls_out)
+
+        let part = PendingBlock {
+            raw: []
+            pieces: [PendingItem.Cold { key }, PendingItem.Ref { product: prod, index: 0u32 }]
+            size: want_bytes.len() + packed_output_len(calls_out)
+        }
+        let packed_block: Vec<u8> = []
+        assert materialize_block_with(computed, cold, part, mut ds, mut out_buf, mut packed_block)
+        let expected_block = want_bytes.clone()
+        expected_block.push_bytes(blood_core.packed(calls_out).view_of())
+        assert packed_block.view_of() == expected_block.view_of()
+
+        // Existing materialize_block_with helper fails cleanly on PendingItem.Cold with empty map.
+        let empty_cold = Map.new<blood_core.OutputKey, ColdBlob>()
+        let empty_block: Vec<u8> = []
+        assert !materialize_block_with(computed, empty_cold, part, mut ds, mut out_buf, mut empty_block)
+    }
+
+    assert cold_blob_eligible(member_product(blood_core.DefId { hi: 1, lo: 1 }, .Check), .TypedCore)
+    assert cold_blob_eligible(member_product(blood_core.DefId { hi: 1, lo: 1 }, .Access), .CheckedUnit)
+    assert cold_blob_eligible(member_product(blood_core.DefId { hi: 1, lo: 1 }, .Instance), .CheckedUnit)
+    assert !cold_blob_eligible(member_product(blood_core.DefId { hi: 1, lo: 1 }, .Contract), .Signature)
+    assert !cold_blob_eligible(member_product(blood_core.DefId { hi: 1, lo: 1 }, .Instance), .Calls)
+}
+
+test "cold_blobs survive multi-worker cold run_query, install_log, output, output_digest, copy_answers, and close" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let main_id = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let root = member_product(main_id, .Link)
+            let req = QueryRequest { copy_answers: true, ..image_request(main_id, .Link) }
+            let src = "pub fn main() -> u64 { helper(1) + helper(2) + helper(3) + helper(4) }\nfn helper(x: u64) -> u64 {\n  let a = x + 1\n  let b = a + 2\n  let c = b + 3\n  let d = c + 4\n  let e = d + 5\n  let f = e + 6\n  let g = f + 7\n  let h = g + 8\n  a + b + c + d + e + f + g + h\n}\n"
+
+            let cs = real_check(src, req)?
+            defer cs.close()
+            assert cs.is_clean() && cs.complete_selection()
+            assert cs.reader.cache.stats.install_failures == 0u64
+
+            let link = cs.selected_link(root)?
+            let cs_ref = cold_at_tip(req)?
+            defer cs_ref.close()
+            let want_bundle = cs_ref.closed(root)?
+
+            // Verify cs.output and cs.output_digest match fresh cold session on every unit and check.
+            for row in link.units {
+                let inst = row.key.instance()
+                let got_cu = cs.output(inst, .CheckedUnit)? ?? fail NotFound {}
+                let want_cu = cs_ref.output(inst, .CheckedUnit)? ?? fail NotFound {}
+                assert got_cu == want_cu
+                assert cs.output_digest(inst, .CheckedUnit)? == cs_ref.output_digest(inst, .CheckedUnit)?
+            }
+            for ans in cs.result.answers {
+                if ans.product.phase is .Check {
+                    let want_tc = cs_ref.output(ans.product, .TypedCore)?
+                    let got_tc: Option<Vec<u8>> = for o in ans.outputs {
+                        if o.facet is .TypedCore { if o.answer is .Ready(b) { break .Some(b.clone()) } else { break .None } }
+                    } else { .None }
+                    assert got_tc == want_tc
+                }
+            }
+
+            // Reopen from memo.pack and confirm installed bytes match uncompressed reference.
+            let warm_owner = blood.store_v2.recover_tip("/store")?
+            let warm = QuerySession.check(move warm_owner, req)?
+            defer warm.close()
+            assert warm.is_clean() && warm.complete_selection()
+            for row in link.units {
+                let inst = row.key.instance()
+                assert warm.output(inst, .CheckedUnit)? == cs_ref.output(inst, .CheckedUnit)?
+                assert warm.output_digest(inst, .CheckedUnit)? == cs_ref.output_digest(inst, .CheckedUnit)?
+            }
+
+            // Close works cleanly even when instances are drained out of cold_blobs + computed.
+            cs.trim_for_close()
+            let got_bundle = cs.closed_with_link(root, link)?
+            assert_closed_bundle_exact(got_bundle, want_bundle)
+        }
+    }
+}
+
+test "predecode_close_units_draining handles valid and corrupt ColdBlob entries" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let main_id = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let root = member_product(main_id, .Link)
+            let req = image_request(main_id, .Link)
+            let src = "pub fn main() -> u64 { helper() }\nfn helper() -> u64 { 31 }\n"
+
+            let cs = real_check(src, req)?
+            defer cs.close()
+            let link = cs.selected_link(root)?
+            assert link.units.len() >= 1u64
+            let valid_key = link.units[0].key
+            let valid_inst = valid_key.instance()
+            let raw_checked = cs.output(valid_inst, .CheckedUnit)? ?? fail NotFound {}
+            let sc = std.compress.zstd.CompressScratch.new()
+            let scratch_buf: Vec<u8> = []
+            // Pad trailing zeros if the test unit happens to be < COLD_BLOB_MIN; wait, bind.Pack
+            // ignores nothing so test with a real unit blob when compressible.
+            let compressed = cold_blob_compress_into(raw_checked.view_of(), mut sc, mut scratch_buf)
+            if move compressed is .Some(blob) {
+                let .Some(existing) = cs.reader.wave.computed.remove(valid_inst) else { fail NotFound {} }
+                let without_cu: Vec<blood_core.Output> = []
+                for out in move existing {
+                    if !(out.facet is .CheckedUnit) { without_cu.push(move out) }
+                }
+                cs.reader.wave.computed.insert(valid_inst, move without_cu)
+                cs.reader.wave.cold_blobs.insert(output_key(valid_inst, .CheckedUnit), move blob)
+            }
+
+            let bad_key = DevKey { id: blood_core.DefId { hi: IMAGE_WRITER, lo: 9998u64 }, specialization: .None }
+            let bad_inst = bad_key.instance()
+            cs.reader.wave.computed.insert(bad_inst, [blood_core.Output { facet: .Calls, answer: .Ready([0u8]) }])
+            cs.reader.wave.cold_blobs.insert(output_key(bad_inst, .CheckedUnit), ColdBlob { plain_len: 1024u32, zstd: [0xFFu8, 0xFEu8, 0xFDu8] })
+
+            let keys: Vec<DevKey> = [valid_key, bad_key]
+            let pre = predecode_close_units_draining(mut cs.reader.wave, keys.view_of())?
+            assert pre.slots.len() == 2u64
+            assert pre.slots[0] is .Some(_)
+            assert pre.slots[1] is .None
+            assert !cs.reader.wave.computed.contains(valid_inst)
+            assert !cs.reader.wave.cold_blobs.contains(output_key(valid_inst, .CheckedUnit))
+            assert cs.reader.wave.computed.contains(bad_inst)
+            assert cs.reader.wave.cold_blobs.contains(output_key(bad_inst, .CheckedUnit))
+        }
+    }
+}

@@ -107,6 +107,8 @@ priv struct DagOverlay {
     priv dirty: Vec<blood_core.Product> = []
     /// Products `accept_ticket` settled again, restaged next epoch.
     priv retired: Vec<blood_core.Product> = []
+    /// Cold-blob keys inserted or removed since the last `dag_sync`.
+    priv cold_dirty: Vec<blood_core.OutputKey> = []
     /// True during a cold reconcile wave (at any width) so gaps and issues stay independent of
     /// admission order (`wave_note_gap`, `dag_canonical_issues`).
     priv canonical: bool = false
@@ -118,6 +120,7 @@ priv fn DagOverlay.clear_live(mut d: DagOverlay) {
     d.computed = EbrView {}
     d.dirty = []
     d.retired = []
+    d.cold_dirty = []
 }
 
 /// Check whether `key` is resident in `loan`'s lent image without faulting a page.
@@ -236,6 +239,7 @@ priv struct DagSched {
     priv by_digest: Map<blood_core.ContentDigest, DagProgram> = Map.new()
     // How much of each append-only wave table the epochs already hold.
     priv computed: u64 = 0
+    priv cold_blobs_seeded: bool = false
     priv digests: u64 = 0
     priv admitted: u64 = 0
     priv params: u64 = 0
@@ -263,6 +267,7 @@ priv struct DagSched {
 /// Every box a DAG wave lends its workers.
 linear struct DagState {
     computed: EbrMap<blood_core.Product, Vec<blood_core.Output>>
+    cold_blobs: EbrMap<blood_core.OutputKey, ColdBlob>
     digests: EbrMap<blood_core.OutputKey, blood_core.ContentDigest>
     admitted: EbrMap<blood_core.InputKey, AdmittedInput>
     params: EbrMap<blood_core.InputKey, DagParam>
@@ -295,6 +300,7 @@ linear struct DagState {
 fn DagState.new() -> DagState {
     DagState {
         computed: EbrMap.new<blood_core.Product, Vec<blood_core.Output>>()
+        cold_blobs: EbrMap.new<blood_core.OutputKey, ColdBlob>()
         digests: EbrMap.new<blood_core.OutputKey, blood_core.ContentDigest>()
         admitted: EbrMap.new<blood_core.InputKey, AdmittedInput>()
         params: EbrMap.new<blood_core.InputKey, DagParam>()
@@ -320,9 +326,10 @@ fn DagState.new() -> DagState {
 
 /// Release every box. The owner's image is back already unless the wave failed mid-lend.
 fn DagState.close_par(move s: DagState, workers: u64) {
-    let DagState { computed, digests, admitted, params, signatures, fields, loans, buckets, bindings, programs, sig_chunks, progs, obs, obs_outs, obs_ins, obs_buckets, views, store, .. } = move s
+    let DagState { computed, cold_blobs, digests, admitted, params, signatures, fields, loans, buckets, bindings, programs, sig_chunks, progs, obs, obs_outs, obs_ins, obs_buckets, views, store, .. } = move s
     let budget = std.num.min(workers, dag_pool_width())
     EbrMap.close_par<blood_core.Product, Vec<blood_core.Output>>(move computed, budget)
+    EbrMap.close_par<blood_core.OutputKey, ColdBlob>(move cold_blobs, budget)
     EbrMap.close_par<blood_core.OutputKey, blood_core.ContentDigest>(move digests, budget)
     EbrMap.close_par<blood_core.InputKey, AdmittedInput>(move admitted, budget)
     EbrMap.close_par<blood_core.InputKey, DagParam>(move params, budget)
@@ -1151,6 +1158,37 @@ priv fn dag_sync(mut sched: DagSched, mut state: DagState, mut wave: Wave) fails
         }
         sched.computed = total
     }
+    if !sched.cold_blobs_seeded {
+        sched.cold_blobs_seeded = true
+        let cks = wave.cold_blobs.keys_view()
+        let cvs = wave.cold_blobs.values_view()
+        for i in 0..cks.len() {
+            if cvs[i].zstd.len() != 0 { wave.dag.cold_dirty.push(cks[i]) }
+        }
+    }
+    if wave.dag.cold_dirty.len() != 0 {
+        let cdirty = std.mem.replace<Vec<blood_core.OutputKey>>(mut wave.dag.cold_dirty, [])
+        let cdirty_n = cdirty.len()
+        let cseen: Set<blood_core.OutputKey> = Set.new()
+        for k in cdirty.view_of() {
+            if cdirty_n > 1 && !cseen.insert(k) { continue }
+            match wave.cold_blobs.index_of_opt(k) {
+                .Some(i) => {
+                    let vals: [ColdBlob] = wave.cold_blobs.values_view_mut()
+                    if vals[i].zstd.len() != 0 {
+                        let plain_len = vals[i].plain_len
+                        let zstd = std.mem.replace<Vec<u8>>(mut vals[i].zstd, [])
+                        state.cold_blobs.put(k, ColdBlob { plain_len, zstd: move zstd })
+                    }
+                }
+                .None => state.cold_blobs.remove(k)
+            }
+        }
+        if cdirty_n <= EBR_SCRATCH_MAX {
+            cdirty.clear()
+            wave.dag.cold_dirty = move cdirty
+        }
+    }
     let dk = wave.memo.digests.keys_view(); let dv = wave.memo.digests.values_view()
     for i in sched.digests..dk.len() { state.digests.put(dk[i], dv[i]) }
     sched.digests = dk.len()
@@ -1175,6 +1213,7 @@ priv fn dag_evict(
     mut sched: DagSched, mut state: DagState, facets: [blood_core.Facet], p: blood_core.Product,
 ) {
     for facet in facets { state.digests.remove(output_key(p, facet)) }
+    if cold_blob_key_for_phase(p) is .Some(ck) { state.cold_blobs.remove(ck) }
     let .Member(id) = p.subject else { return }
     match p.phase {
         .Contract => {
@@ -1380,6 +1419,19 @@ priv fn dag_computed_back(mut sched: DagSched, mut state: DagState, mut wave: Wa
         |rows: Vec<blood_core.Output>| -> Vec<blood_core.Output> { rows.clone() },
     )
     if old_table != 0 { state.computed.tables.retire(old_table, sched.epoch) }
+    if state.cold_blobs.table != 0 || state.cold_blobs.staged() != 0 {
+        for ck in wave.dag.cold_dirty.view_of() { state.cold_blobs.remove(ck) }
+        let _ = state.cold_blobs.publish(sched.epoch)
+        let old_cold = state.cold_blobs.table
+        ebr_drain_live<blood_core.OutputKey, ColdBlob>(
+            mut state.cold_blobs,
+            mut wave.cold_blobs,
+            |k: blood_core.OutputKey| -> blood_core.OutputKey { k },
+            |b: ColdBlob| -> ColdBlob { b.clone() },
+        )
+        if old_cold != 0 { state.cold_blobs.tables.retire(old_cold, sched.epoch) }
+    }
+    sched.cold_blobs_seeded = false
     sched.computed = 0
     sched.republish = true
 }
@@ -1475,6 +1527,7 @@ priv fn dag_publish(mut sched: DagSched, mut state: DagState, store: u64, mut wa
     let changed = sched.view == 0 || sched.republish
     let force = changed || sched.in_flight == 0 || sched.front_gen != sched.retire_gen
     if state.computed.publish(last) { changed = true }
+    if state.cold_blobs.publish(last) { changed = true }
     if wave.dag.live { wave.dag.computed = state.computed.view() }
     if state.digests.publish(last) { changed = true }
     if state.admitted.publish(last) { changed = true }
@@ -1502,7 +1555,7 @@ priv fn dag_publish(mut sched: DagSched, mut state: DagState, store: u64, mut wa
         front_raw: wave.front_raw
         obs: sched.obs_raw
         obs_delta: ObsDelta { outs: state.obs_outs.view(), ins: state.obs_ins.view(), buckets: state.obs_buckets.view() }
-        computed: state.computed.view(), digests: state.digests.view(), admitted: state.admitted.view(), params: state.params.view()
+        computed: state.computed.view(), cold_blobs: state.cold_blobs.view(), digests: state.digests.view(), admitted: state.admitted.view(), params: state.params.view()
         signatures: if share { state.signatures.view() } else { none }
         fields: if share { state.fields.view() } else { none }
         loans: if share { state.loans.view() } else { none }
@@ -1597,6 +1650,7 @@ priv fn dag_reclaim(sched: DagSched, mut state: DagState) {
     let eps = sched.ep_live.keys_view()
     for i in 0..eps.len() { if eps[i] < oldest { oldest = eps[i] } }
     state.computed.reclaim(oldest)
+    state.cold_blobs.reclaim(oldest)
     state.digests.reclaim(oldest)
     state.admitted.reclaim(oldest)
     state.params.reclaim(oldest)

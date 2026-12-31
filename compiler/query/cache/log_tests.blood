@@ -2627,7 +2627,7 @@ test "write_answers isolates outputs at or above limit into their own block" {
             defer std.sys.close_quiet(move fd)
             let w = Writer { selection: false, kind: .Base, slot: .Main, dir: dir }
             let moved: Vec<Relocation> = []
-            let lens: Vec<u64> = []
+            let lens: Vec<LentPiece> = []
             assert w.keep == 0u64 && w.remap.len() == 0u64
             write_answers_with(fd, mut w, mut opened, row, .Body, mut moved, mut lens, empty_diag_vec_digest(), Option<Set<blood_core.ContentDigest>>.None)?
             assert moved.len() == 3u64

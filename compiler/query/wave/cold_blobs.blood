@@ -1,0 +1,81 @@
+namespace blood.query;
+
+/// Minimum raw payload size (bytes) eligible for in-memory cold-facet ZSTD compression.
+priv const COLD_BLOB_MIN: u64 = 512
+
+/// ZSTD-compressed cold reconcile facet payload (`Check.TypedCore`, `Access.CheckedUnit`,
+/// `Instance.CheckedUnit`). `zstd` is empty only in a temporary `Wave.cold_blobs` stub while
+/// `DagState.cold_blobs` owns the compressed bytes during an active DAG wave.
+priv struct ColdBlob {
+    priv plain_len: u32
+    priv zstd: Vec<u8>
+}
+
+priv impl ClearPayload for ColdBlob {
+    fn clear_payload(mut item: Self) { item.zstd = [] }
+}
+
+/// Whether `(product, facet)` is eligible for in-memory cold-facet compression.
+priv fn cold_blob_eligible(product: blood_core.Product, facet: blood_core.Facet) -> bool {
+    match product.phase {
+        .Check => facet is .TypedCore
+        .Access | .Instance => facet is .CheckedUnit
+        _ => false
+    }
+}
+
+/// The single compressible output key belonging to `product`, if its phase carries one.
+priv fn cold_blob_key_for_phase(product: blood_core.Product) -> Option<blood_core.OutputKey> {
+    match product.phase {
+        .Check => .Some(output_key(product, .TypedCore))
+        .Access | .Instance => .Some(output_key(product, .CheckedUnit))
+        _ => .None
+    }
+}
+
+/// Compresses `raw` into a tightly sized `ColdBlob` using reusable `scratch` and `buf`.
+/// Returns `.None` when `raw` is below `COLD_BLOB_MIN`, exceeds `u32::MAX`, or does not shrink.
+priv fn cold_blob_compress_into(
+    raw: [u8],
+    mut scratch: std.compress.zstd.CompressScratch,
+    mut buf: Vec<u8>,
+) -> Option<ColdBlob> {
+    if raw.len < COLD_BLOB_MIN || raw.len > std.u32.MAX.to_u64() { return .None }
+    buf.clear()
+    let len = frame_into(raw, mut scratch, mut buf)
+    if len == 0 || len >= raw.len { return .None }
+    // Copy tightly so `ColdBlob.zstd` never retains `buf`'s oversized scratch capacity.
+    let zstd = buf.view_of()[0..len].to_vec()
+    .Some(ColdBlob { plain_len: raw.len.to_u32(), zstd: move zstd })
+}
+
+/// Decompresses `blob` into `out` (cleared first) using reusable `scratch`.
+/// Returns `false` when `blob` is a stub, fails to decompress, or disagrees with `plain_len`.
+priv fn cold_blob_decompress_into(
+    blob: ColdBlob,
+    mut scratch: std.compress.zstd.DecompressScratch,
+    mut out: Vec<u8>,
+) -> bool {
+    if blob.zstd.len() == 0 { return false }
+    let plain_len = blob.plain_len.to_u64()
+    out.clear()
+    let ok = (try std.compress.zstd.decompress_with_scratch_into(
+        blob.zstd.view_of(), plain_len, mut scratch, mut out,
+    )).is_ok()
+    zstd_scratch_maybe_shrink(mut scratch, blob.zstd.len(), plain_len)
+    ok && out.len() == plain_len
+}
+
+/// Convenience wrapper returning a freshly allocated decompressed payload for `blob`.
+priv fn cold_blob_decompress(blob: ColdBlob) -> Option<Vec<u8>> {
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let out: Vec<u8> = []
+    if !cold_blob_decompress_into(blob, mut scratch, mut out) { return .None }
+    .Some(move out)
+}
+
+/// Exact `bind.Pack` byte length of `blood_core.Output { facet, answer: .Ready(plain) }`.
+priv fn cold_blob_packed_output_len(blob: ColdBlob) -> u64 {
+    let n = blob.plain_len.to_u64()
+    2u64 + bind.varint_len(n) + n
+}

@@ -99,21 +99,30 @@ pub fn PinnedQuery.trim_for_close(mut r: PinnedQuery, retain_evidence: bool, cle
         let entries = Map.into_entries(move old)
         let kept = Map.with_capacity<blood_core.Product, Vec<blood_core.Output>>(entries.len())
         let dropped: Vec<Vec<blood_core.Output>> = []
+        let dropped_cold: Vec<ColdBlob> = []
         for entry in move entries {
             let (prod, outs) = move entry
             if trim_computed_evict(prod.phase, evict_non_close, evict_unit_link, evict_instance) {
                 dropped.push(move outs)
+                if r.wave.cold_blobs.len() != 0 {
+                    if cold_blob_key_for_phase(prod) is .Some(ck) {
+                        if r.wave.cold_blobs.remove(ck) is .Some(blob) {
+                            dropped_cold.push(move blob)
+                        }
+                    }
+                }
             } else {
                 kept.insert(prod, move outs)
             }
         }
         r.wave.computed = move kept
-        if dropped.len() != 0 {
+        if dropped.len() != 0 || dropped_cold.len() != 0 {
             evicted_any = true
-            let width = if dropped.len() >= RELEASE_PAR_MIN { dag_pool_width() } else { 1u64 }
+            let width = if dropped.len() >= RELEASE_PAR_MIN || dropped_cold.len() >= RELEASE_PAR_MIN { dag_pool_width() } else { 1u64 }
             if width >= 2 {
                 provide { std.tasks.Tasks = std.tasks.PoolTasks } {
                     release_vec<Vec<blood_core.Output>>(mut dropped, width)
+                    release_vec<ColdBlob>(mut dropped_cold, width)
                 }
             }
         }
@@ -186,7 +195,7 @@ priv fn release_is_big(r: PinnedQuery) -> bool {
         r.cache.ordinals.from_ord.len() >= RELEASE_PAR_MIN || r.members.len() >= RELEASE_PAR_MIN {
         return true
     }
-    if r.wave.computed.len() >= RELEASE_PAR_MIN || r.wave.ranks.len() >= RELEASE_PAR_MIN ||
+    if r.wave.computed.len() >= RELEASE_PAR_MIN || r.wave.cold_blobs.len() >= RELEASE_PAR_MIN || r.wave.ranks.len() >= RELEASE_PAR_MIN ||
         r.wave.produced.len() >= RELEASE_PAR_MIN || r.wave.memo.digests.len() >= RELEASE_PAR_MIN ||
         r.wave.memo.signatures.len() >= RELEASE_PAR_MIN || r.wave.memo.fields.len() >= RELEASE_PAR_MIN ||
         r.wave.memo.bindings.len() >= RELEASE_PAR_MIN || r.wave.memo.inputs.len() >= RELEASE_PAR_MIN ||
@@ -208,6 +217,7 @@ priv fn release_is_big(r: PinnedQuery) -> bool {
 priv fn release_entries_par(mut r: PinnedQuery, width: u64) needs { std.tasks.Tasks } {
     release_vec<Row>(mut r.cache.rows, width)
     release_map<blood_core.Product, Vec<blood_core.Output>>(mut r.wave.computed, width)
+    release_map<blood_core.OutputKey, ColdBlob>(mut r.wave.cold_blobs, width)
     release_map<blood_core.DefId, HotSignature>(mut r.wave.memo.signatures, width)
     release_map<blood_core.DefId, HotFields>(mut r.wave.memo.fields, width)
     release_map<blood_core.DefId, (blood_core.Read, SigShellRow)>(mut r.wave.shared_front.signatures, width)
@@ -341,6 +351,7 @@ priv enum ReleaseSlot {
     Memo(FrontMemo)
     SharedFront(SharedFrontCache)
     Computed(Map<blood_core.Product, Vec<blood_core.Output>>)
+    ColdBlobs(Map<blood_core.OutputKey, ColdBlob>)
     Digests(Map<blood_core.OutputKey, blood_core.ContentDigest>)
     Obs(ObsTables)
     Ranks(Map<blood_core.Product, u32>)
@@ -366,6 +377,9 @@ priv fn release_bulk_par(mut r: PinnedQuery, domains: StageDomains) needs { std.
     let bulk: Vec<ReleaseSlot> = Vec.with_capacity<ReleaseSlot>(20)
     if r.wave.computed.len() != 0 {
         bulk.push(ReleaseSlot.Computed(std.mem.replace<Map<blood_core.Product, Vec<blood_core.Output>>>(mut r.wave.computed, Map.new<blood_core.Product, Vec<blood_core.Output>>())))
+    }
+    if r.wave.cold_blobs.len() != 0 {
+        bulk.push(ReleaseSlot.ColdBlobs(std.mem.replace<Map<blood_core.OutputKey, ColdBlob>>(mut r.wave.cold_blobs, Map.new<blood_core.OutputKey, ColdBlob>())))
     }
     if r.wave.memo.digests.len() != 0 {
         bulk.push(ReleaseSlot.Digests(std.mem.replace<Map<blood_core.OutputKey, blood_core.ContentDigest>>(mut r.wave.memo.digests, Map.new<blood_core.OutputKey, blood_core.ContentDigest>())))
@@ -733,6 +747,14 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(
         for i in 0..count {
             let product = wave.computed.keys_view()[i]
             let outputs = wave.computed.get_cloned(product) ?? fail QueryFault.Invalid
+            if wave.cold_blobs.len() != 0 {
+                if cold_blob_key_for_phase(product) is .Some(ck) {
+                    if wave.cold_blobs.get_view(ck) is .Some(blob) {
+                        let plain = cold_blob_decompress(blob) ?? fail QueryFault.Cache(.Damaged)
+                        outputs.push(blood_core.Output { facet: ck.facet, answer: .Ready(move plain) })
+                    }
+                }
+            }
             answers.push(ProductAnswer { product: product, outputs })
         }
         let result = QueryResult { evaluated: pin, owner: published, issues: move wave.issues, answers, stats, replayed_from }

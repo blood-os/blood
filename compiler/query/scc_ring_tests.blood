@@ -390,9 +390,22 @@ fn scc_ring_loan_sig(wave: Wave, id: blood_core.DefId) -> blood.FactsSig fails {
     blood.own.empty_sig(0)
 }
 
+priv fn scc_ring_access_outputs(wave: Wave, p: blood_core.Product) -> Vec<blood_core.Output> {
+    let out = wave.computed.get_cloned(p) ?? []
+    if cold_blob_key_for_phase(p) is .Some(ck) {
+        if wave.cold_blobs.get_view(ck) is .Some(blob) {
+            if cold_blob_decompress(blob) is .Some(plain) {
+                out.push(blood_core.Output { facet: ck.facet, answer: .Ready(move plain) })
+            }
+        }
+    }
+    out.sort_by_key(|o: blood_core.Output| -> u8 { o.facet.tag() })
+    out
+}
+
 fn scc_ring_assert_loan_parity(warm: Wave, cold: Wave, id: blood_core.DefId, expect_total: bool) fails { blood_core.ReadFault } {
     let p = member_product(id, .Access)
-    assert warm.computed.get_cloned(p) == cold.computed.get_cloned(p)
+    assert scc_ring_access_outputs(warm, p) == scc_ring_access_outputs(cold, p)
     let ws = scc_ring_loan_sig(warm, id)?
     let cs = scc_ring_loan_sig(cold, id)?
     assert ws.total == expect_total && cs.total == expect_total
