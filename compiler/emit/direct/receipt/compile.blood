@@ -270,7 +270,8 @@ priv fn emit_receipt_publish_built_glue(
     workers: u64,
 ) -> (Vec<Option<blood.Hash>>, Set<blood.Hash>, Set<blood.Hash>) needs { std.os.Libc } {
     let _ = receipts.ensure_dir()
-    let host_rcpts: Option<ObjectReceipts> = if host_pub_dir != "" && built.len() > 0u64 {
+    let has_glue = built.len() > 0u64 || match presealed { .Some(sb) => sb.sealed.len() > 0u64, .None => false }
+    let host_rcpts: Option<ObjectReceipts> = if host_pub_dir != "" && has_glue {
         emit_host_receipts_ensure(host_pub_dir, objs_dir)
     } else {
         .None
@@ -507,21 +508,6 @@ priv fn emit_receipt_cold_spec(kind: ShardKind, spec_digest: blood.Hash, glue_sp
     Option.Some { value: glue.0 }
 }
 
-/// Key every cold shard's receipt spec from `cold_glue` and drop `cold_glue` plus the temporary
-/// bucket-spec map before returning, so pooled glue does not stay live across glue sealing or
-/// native compilation.
-priv fn emit_receipt_cold_specs(
-    folded: ShardPlan,
-    move cold_glue: DirectColdGlue,
-    emitter: compiler.UnitEmitterId,
-    locate: compiler.LocateMode,
-) -> Vec<Option<blood.Hash>> {
-    // `emit_direct_cold_plan` already pooled every built shard's glue (keyed by `ParGlueRef.def`,
-    // first key per symbol in `built` order), so the buckets are keyed from that one pool.
-    let glue_specs = emit_receipt_glue_specs(folded.shards, cold_glue.refs, cold_glue.pool.defs, cold_glue.pool.types, cold_glue.pool.decls, cold_glue.pool.attrs, folded.target, emitter, locate)
-    [emit_receipt_cold_spec(s.kind, s.spec_digest, glue_specs) for s in folded.shards]
-}
-
 /// Cold half of `emit_closed_shards`: assemble every shard in a private scratch directory (reusing
 /// `inp.host_cache` only when `keep_evidence` is true so oracle/remarks/profile runs stay isolated),
 /// compile it, publish each object into the CAS object directory (allowing Windows receipt fallback
@@ -563,11 +549,11 @@ priv fn emit_receipt_cold(folded: ShardPlan, mut inp: DirectEmitInput, receipts:
     inp.objs_dir = scratch.clone()
     inp.host_cache = Option<str>.None
     inp.backing_objs = Option<str>.None
-    let rendered_and_built = emit_direct_cold_plan(folded, mut inp, false)?
+    let cold = emit_direct_cold_plan_receipt(folded, mut inp, emitter, locate, keep_evidence)?
     emit_release_direct_input(mut inp)
     let t_publish = std.rt.monotonic_ns()
-    let (rendered, built, cold_glue) = rendered_and_built
-    let n_built = built.len()
+    let DirectColdReceipt { plan: rendered, built_at, presealed, spec_of, refs_agree } = move cold
+    let n_built = built_at.len()
     let n = rendered.units.len()
     // `skip_empty_glue` is false above, so `rendered.units` must stay aligned 1:1 with `folded.shards`.
     let n_shards = folded.shards.len()
@@ -578,19 +564,15 @@ priv fn emit_receipt_cold(folded: ShardPlan, mut inp: DirectEmitInput, receipts:
     let workers = inp.workers
     let cold_memo_ok = keep_evidence && !remarks && !cc_is_profile(cc) && receipts.dir != ""
         && emit_shards_have_glue(folded.shards)
-        && emit_cold_glue_refs_agree(built.view_of(), cold_glue.refs)
-    let spec_of = emit_receipt_cold_specs(folded, move cold_glue, emitter, locate)
-    let built_at = Map.with_capacity<ShardBucket, u64>(n_built)
-    for i in 0..n_built { built_at.insert(built[i].bucket, i) }
+        && refs_agree
     // Every distinct glue bundle lands once before any receipt that names it; profile/remarks runs
     // keep no ordinary evidence, so they write no bundle.
     let host_pub_dir: str = (move cold_host_pub) ?? ""
     let (glue_keys, written_glue, host_written_glue) = if keep_evidence {
         emit_receipt_publish_built_glue(
-            receipts, objs_dir, host_pub_dir, move built, .None, Map.new(), workers,
+            receipts, objs_dir, host_pub_dir, [], move presealed, Map.new(), workers,
         )
     } else {
-        let _dead = move built
         (
             Vec.filled<Option<blood.Hash>>(n_built, .None),
             Set.new<blood.Hash>(),
