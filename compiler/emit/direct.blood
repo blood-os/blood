@@ -746,7 +746,7 @@ pub fn emit_closed_shards(plan: ShardPlan, mut inp: DirectEmitInput, receipts: O
 /// and borrows `sources` lazily, attaching `UnitSource` only to missed function buckets (and
 /// their release leaves) on the partial path, or to all units before a cold or bypassed emit.
 /// Callers passing a non-empty `sources` map must leave every unit's `source` as `Option.None`.
-priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInput, receipts: ObjectReceipts, sources: EmitSources) -> DirectEmitResult needs { std.os.Libc, UnitSourceLoader } fails { EmitFault } {
+priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInput, receipts: ObjectReceipts, move sources: EmitSources) -> DirectEmitResult needs { std.os.Libc, UnitSourceLoader } fails { EmitFault } {
     let sanitized = inp.sanitizer.is_enabled()
     let plain_cc = if sanitized {
         if inp.cc.backend is CcBackend.LibLlvm {
@@ -833,7 +833,9 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
                 inp.leaf_plan = std.mem.replace<Option<ReleaseLeafPlan>>(mut release_leaves, Option.None)
                 folded.shards = []
                 folded.target = ""
+                sources = EmitSources.Attached
                 emit_release_direct_input(mut inp)
+                if blood.query.release_should_trim(std.perf.rss_bytes()) { let _ = std.rt.trim_heap() }
                 emit_history_commit(move hist_save, history, mut res.breakdown)
                 return res
             }
@@ -844,6 +846,7 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
                 inp.leaf_plan = std.mem.replace<Option<ReleaseLeafPlan>>(mut release_leaves, Option.None)
                 folded.shards = []
                 folded.target = ""
+                sources = EmitSources.Attached
                 emit_release_direct_input(mut inp)
                 let res = emit_receipt_finish_partial(move work, receipts, scope, plain_cc, sanitized, mut bd)?
                 res.leaves = leaves
@@ -856,6 +859,7 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
     }
     emit_materialize_all_fn_units(mut inp)?
     emit_attach_all_sources(mut inp, mut release_leaves, sources)?
+    sources = EmitSources.Attached
     inp.leaf_plan = release_leaves
     let cold = emit_receipt_cold(folded, mut inp, receipts, scope, !bypass, plain_cc, sanitized, host_corrupt)?
     cold.leaves = leaves

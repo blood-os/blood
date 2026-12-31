@@ -377,7 +377,7 @@ priv fn emit_receipt_compile_and_publish(
         host_fence_dir, host_corrupt, keep_ir, save_glue_set, merge, t_publish,
     } = move tail
     let n_units = plan.units.len()
-    if emit_trim_before_compile(n_units, cfg, policy.plain_cc, policy.sanitized) {
+    if n_units >= EMIT_TRIM_MIN_SHARDS && emit_trim_before_compile(n_units, std.perf.rss_bytes()) {
         let _ = std.rt.trim_heap()
     }
     let host_publish: HostPublish = if host_pub_dir != "" {

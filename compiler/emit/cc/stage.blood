@@ -188,8 +188,10 @@ priv fn emit_stage_jobs(
             .None
         }
         let stage_level: i32 = if n > 1u64 { scans[i].1 } else { emit_unit_opt_level(u, cfg.cc) }
-        let unit_ir = compiler.lower_bare_tls_ir(u.ir, cfg.cc.target)
+        let job_size: u64 = u.ir.len
         let tmp_ll: str = if write_ll {
+            let unit_ir = compiler.lower_bare_tls_ir(u.ir, cfg.cc.target)
+            job_size = unit_ir.len
             if !dir_ready {
                 stage_dir = match stage_root {
                     .Some(d) => emit_make_stage_dir(d, pid, nonce)?
@@ -213,7 +215,7 @@ priv fn emit_stage_jobs(
         } else {
             ""
         }
-        st.jobs.push(CcJob { unit: i, ll: tmp_ll, obj, obj_name, cached: cached_opt, label: u.name.clone(), size: unit_ir.len, level: stage_level, remarks: remarks_path })
+        st.jobs.push(CcJob { unit: i, ll: tmp_ll, obj, obj_name, cached: cached_opt, label: u.name.clone(), size: job_size, level: stage_level, remarks: remarks_path })
     }
     st
 }
