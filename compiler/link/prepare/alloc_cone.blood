@@ -323,7 +323,7 @@ priv fn nominal_interior_mut_set_with(nominals: Map<LayoutId, NominalLayout>, de
 /// Deep transitive interior-mutability set: matches `compiler.interior_mut` by traversing
 /// `View`/`Mut`/`Slice`/`Buf`, zero-length arrays, and all enum variants, failing closed on
 /// missing targets or out-of-range indices, in `O(V + E)`.
-priv fn nominal_deep_interior_mut_set(nominals: Map<LayoutId, NominalLayout>) -> Set<LayoutId> {
+pub fn nominal_deep_interior_mut_set(nominals: Map<LayoutId, NominalLayout>) -> Set<LayoutId> {
     nominal_interior_mut_set_with(nominals, InteriorMutDepth.Deep)
 }
 

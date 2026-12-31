@@ -611,7 +611,9 @@ priv fn emit_scan_flags_specialized_with(
     let may_sink: Vec<bool> = [r.may_sink for r in rs.rows]
     if prog.has_body_store() {
         let any_sink = for ms in may_sink { if ms { break true } } else { false }
-        if any_sink { emit_materialize_all_bundle(mut prog)? }
+        if any_sink {
+            emit_materialize_specialize_owned(mut prog, may_sink)?
+        }
     }
     let (touched, orig_n) = emit_specialize_owned(mut prog, may_sink)
     if touched.len() > 0u64 || prog.units.len() > orig_n {
@@ -620,6 +622,122 @@ priv fn emit_scan_flags_specialized_with(
     let sc = emit_scan_merge(prog, true, move rs, mut cache)?
     if prog.units.len() > orig_n { emit_stamp_twin_fail_owners(prog, orig_n, mut cache) }
     sc
+}
+
+/// Materializes only the lazy units `emit_specialize_owned` can inspect: units with a nonzero
+/// `sink_mask_of_unit` (plus their direct `ref` targets for twin header projection) and callers
+/// whose eager `symbol`/`refs` pass `sink_unit_site_eligible`. `may_sink` candidates whose mask
+/// evaluates to `0` are restored back to lazy immediately after each batch.
+priv fn emit_materialize_specialize_owned(
+    mut prog: blood.query.ClosedBundle,
+    may_sink: [bool],
+) needs { std.os.Libc } fails { EmitFault } {
+    let orig_n = prog.units.len()
+    if orig_n < 2u64 || may_sink.len != orig_n { return }
+    let skip: Set<blood.Hash> = Set.with_capacity(prog.runtime.len() + 4u64)
+    match prog.entry {
+        blood.query.BundleEntry.Main { entry_unit, .. } => {
+            if entry_unit < orig_n { let _ = skip.insert(prog.units[entry_unit].content) }
+        }
+        blood.query.BundleEntry.Tests { cases, dispatch_unit } => {
+            if dispatch_unit < orig_n { let _ = skip.insert(prog.units[dispatch_unit].content) }
+            for tc in cases {
+                if prog.unit_by_id.get_cloned(tc.unit_id) is Option.Some(i) && i < orig_n {
+                    let _ = skip.insert(prog.units[i].content)
+                }
+            }
+        }
+        blood.query.BundleEntry.Exports { exports } => {
+            for ex in exports {
+                if prog.unit_by_id.get_cloned(ex.unit_id) is Option.Some(i) && i < orig_n {
+                    let _ = skip.insert(prog.units[i].content)
+                }
+            }
+        }
+    }
+    for r in prog.runtime {
+        if r.unit_index < orig_n { let _ = skip.insert(prog.units[r.unit_index].content) }
+    }
+    let deep_im = blood.link.nominal_deep_interior_mut_set(prog.nominals)
+    let masks: Vec<u64> = Vec.filled(orig_n, 0u64)
+    let cand_idxs: Vec<u64> = [i for i in 0u64..orig_n if may_sink[i]]
+    let batch: u64 = 4096u64
+    let lo: u64 = 0u64
+    while lo < cand_idxs.len() {
+        let hi = std.num.min<u64>(lo + batch, cand_idxs.len())
+        let need: Vec<u64> = []
+        let saved: Vec<(u64, blood.query.LazyUnitBody)> = []
+        for k in lo..hi {
+            let idx = cand_idxs[k]
+            if prog.units[idx].is_lazy() {
+                if prog.units[idx].take_lazy() is Option.Some(lb) {
+                    saved.push((idx, lb.clone()))
+                    prog.units[idx].restore_lazy(move lb)
+                    need.push(idx)
+                }
+            }
+        }
+        if !need.is_empty() {
+            emit_materialize_bundle_indices(mut prog, need.view_of())?
+        }
+        for k in lo..hi {
+            let idx = cand_idxs[k]
+            masks[idx] = blood.link.sink_mask_of_unit(
+                prog.units[idx].unit, skip, prog.nominals, deep_im,
+            )
+        }
+        for pair in move saved {
+            let (idx, lb) = move pair
+            if masks[idx] == 0u64 {
+                prog.units[idx].restore_lazy(move lb)
+            }
+        }
+        lo = hi
+    }
+    let any_mask = for m in masks { if m != 0u64 { break true } } else { false }
+    if !any_mask { return }
+    let by_id: Map<blood.Hash, u64> = Map.new()
+    for i in 0u64..orig_n {
+        let uid = prog.units[i].unit.id
+        if masks[i] != 0u64 { by_id.insert(uid, i) } else if by_id.len() > 0u64 { let _ = by_id.remove(uid) }
+    }
+    let links: Vec<blood.link.LinkUnit> = Vec.with_capacity(orig_n)
+    for i in 0u64..orig_n {
+        let lu = prog.units[i].unit
+        links.push(blood.link.LinkUnit {
+            id: lu.id,
+            unit: blood.Unit {
+                hash: lu.unit.hash, strings: [], types: [], refs: [], body: [], type_args: [],
+            },
+            refs: lu.refs.clone(),
+            symbol: lu.symbol.clone(),
+            origin: lu.origin.clone(),
+            inst_digest: lu.inst_digest,
+            stub_marks: lu.stub_marks,
+        })
+    }
+    let need_sites: Vec<u64> = []
+    for i in 0u64..orig_n {
+        if prog.units[i].is_lazy() && blood.link.sink_unit_site_eligible(links, i, masks, by_id) {
+            need_sites.push(i)
+        }
+    }
+    // Also materialize direct refs of nonzero-mask candidates so twin header projection works.
+    let seen_need: Set<u64> = Set.with_capacity(need_sites.len())
+    for idx in need_sites.view_of() { let _ = seen_need.insert(idx) }
+    for i in 0u64..orig_n {
+        if masks[i] == 0u64 { continue }
+        for r in prog.units[i].unit.refs {
+            if r is Option.Some(h) {
+                if prog.unit_by_hash.get_cloned(h) is Option.Some(ti) && ti < orig_n && prog.units[ti].is_lazy() && seen_need.insert(ti) {
+                    need_sites.push(ti)
+                }
+            }
+        }
+    }
+    if !need_sites.is_empty() {
+        emit_materialize_bundle_indices(mut prog, need_sites.view_of())?
+    }
 }
 
 /// Stamps each fallible `$own` twin's cached failure set (`prog.units[orig_n..]`) with the base

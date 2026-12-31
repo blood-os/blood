@@ -64,6 +64,16 @@ pub fn FinalUnit.take_lazy(mut fu: FinalUnit) -> Option<LazyUnitBody> {
     std.mem.take(mut fu.lazy)
 }
 
+/// Drops `fu.unit.unit` payload vectors and restores its verified `LazyUnitBody` handle after a
+/// read-only scan pass, keeping `fu` backed by `ClosedBundle.body_store`.
+pub fn FinalUnit.restore_lazy(mut fu: FinalUnit, move lb: LazyUnitBody) {
+    let unit_hash = lb.handle.unit_hash
+    fu.unit.unit = blood.Unit {
+        hash: unit_hash, strings: [], types: [], refs: [], body: [], type_args: [],
+    }
+    fu.lazy = .Some(move lb)
+}
+
 pub fn FinalUnit.body_len(fu: FinalUnit) -> u64 {
     match fu.lazy {
         .Some(lb) => lb.handle.body_len.to_u64()
