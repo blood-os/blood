@@ -779,6 +779,9 @@ priv fn emit_direct_global_buf_facts_cached_in(
         return Option.None
     }
     if emit_receipt_oracle(inp.cold_oracle) || inp.remarks || inp.locate is compiler.LocateMode.Profile || inp.objs_dir == "" {
+        if inp.body_store is Option.Some(store) && emit_buf_any_lazy(all) {
+            return emit_direct_global_buf_facts_lazy_streaming(graph, inp, walks_all, maps, store)?
+        }
         if has_maps {
             return emit_direct_global_buf_facts_walked_keep_with(graph, inp, walks_all, maps, keep_n, mut kept)?
         }

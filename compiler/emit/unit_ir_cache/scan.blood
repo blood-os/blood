@@ -619,6 +619,20 @@ priv fn emit_scan_flags_specialized_with(
     if touched.len() > 0u64 || prog.units.len() > orig_n {
         emit_scan_patch_units(prog, const_by_hash, emitter, workers, cache, mut rs, touched, orig_n)?
     }
+    if prog.has_body_store() {
+        let hook_idxs: Vec<u64> = []
+        for i in 0..rs.rows.len() {
+            if i < n && prog.units[i].is_lazy() &&
+                rs.rows[i].target_reach.export_name is .Some(cname) &&
+                std_archive_is_rt_hook_name(cname)
+            {
+                hook_idxs.push(i)
+            }
+        }
+        if !hook_idxs.is_empty() {
+            emit_materialize_bundle_indices(mut prog, hook_idxs.view_of())?
+        }
+    }
     let sc = emit_scan_merge(prog, true, move rs, mut cache)?
     if prog.units.len() > orig_n { emit_stamp_twin_fail_owners(prog, orig_n, mut cache) }
     sc

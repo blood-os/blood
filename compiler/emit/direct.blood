@@ -942,9 +942,6 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
             }
         }
     }
-    if inp.purpose is blood.drive_core.EmitPurpose.Release {
-        emit_materialize_all_fn_units(mut inp)?
-    }
     let t_leaves = std.rt.monotonic_ns()
     let taken_leaf_plan: Option<ReleaseLeafPlan> = std.mem.replace<Option<ReleaseLeafPlan>>(mut inp.leaf_plan, Option.None)
     let release_leaves: Option<ReleaseLeafPlan> = match inp.purpose {
@@ -1012,6 +1009,7 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
         }
         emit_history_prepare_save(mut hist_save, history, folded.shards, inp.fn_units, inp.workers)
     }
+    emit_materialize_all_leaf_pool(mut release_leaves, mut inp)?
     emit_materialize_all_fn_units(mut inp)?
     emit_attach_all_sources(mut inp, mut release_leaves, sources)?
     sources = EmitSources.Attached

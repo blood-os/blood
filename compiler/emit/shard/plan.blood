@@ -997,8 +997,11 @@ priv fn emit_build_direct_input_scanned_labeled_for(
     }
     let const_by_hash = Map.with_capacity<blood.Hash, blood.link.UnitId>(prog.consts.len()); for c in prog.consts { const_by_hash.insert(c.baked.def, c.id) }
     let cache = Map.new<blood.link.UnitId, ResolvedCallee>(); let collect = purpose is blood.drive_core.EmitPurpose.Release
-    // Release specialization, leaf/buffer-fact planning, and uncached scans stay eager.
-    if collect || !disk_cached { emit_materialize_all_bundle(mut prog)? }
+    // Uncached scans and Wasm Release branch pruning stay eager; cached non-Wasm Release builds
+    // stream lazy `CloseBodyStore` payloads on demand.
+    if !disk_cached || (collect && compiler.target_is_wasm(target)) {
+        emit_materialize_all_bundle(mut prog)?
+    }
     if collect {
         emit_materialize_release_dbg(mut prog)?
         emit_prepare_release_bundle(mut prog)?
@@ -1340,9 +1343,6 @@ priv fn emit_finish_direct_input_with(
     // merges all bitcode into one module with no ThinLTO cache, so extra shards only add overhead.
     let keep_stamps: RowStampRetention = if apple_objc { .Drop } else { row_stamps }
     let body_store = prog.take_body_store()
-    if is_rel && body_store is .Some(_) {
-        fail EmitFault.BodyGap { item: "closed bundle", reason: "release emit requires materialized unit bodies" }
-    }
     let (fn_units, shards, shared_rt, fn_rows, dep_idx, save_stamps) = emit_build_fn_shards(
         move prog, move all_refs, move label_by_id, flags, table, rt_key, const_digests,
         entry_unit.key, purpose, shard_hints, workers, keep_rows, move cached_stamps,
