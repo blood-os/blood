@@ -1017,8 +1017,9 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
                     dropped_computed = []
                     wave.cold_blobs = Map.new()
                     let kept_bindings = std.mem.replace<Map<blood_core.DefId, HotBinding>>(mut wave.memo.bindings, Map.new())
+                    let kept_inputs = std.mem.replace<Map<blood_core.InputKey, HotInput>>(mut wave.memo.inputs, Map.new())
                     let kept_digests = std.mem.replace<Map<blood_core.OutputKey, blood_core.ContentDigest>>(mut wave.memo.digests, Map.new())
-                    wave.memo = FrontMemo { bindings: move kept_bindings, digests: move kept_digests }
+                    wave.memo = FrontMemo { bindings: move kept_bindings, inputs: move kept_inputs, digests: move kept_digests }
                     wave.produced = Set.new()
                     wave.ranks = Map.new()
                     wave.lazy_facets = Set.new()
