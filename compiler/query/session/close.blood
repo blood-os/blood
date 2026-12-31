@@ -982,7 +982,24 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
                 pre.slots = []
                 if drop_resident_checked {
                     wave.shared_front = SharedFrontCache {}
-                    let big = wave.computed.len() >= RELEASE_PAR_MIN
+                    // Keep `.Link` and `.Bake` rows plus `memo.bindings`/`memo.digests`:
+                    // `build_product_prepare_save` reads the link digest, runtime constant baked
+                    // digests, and closure bindings right after close, and a miss reloads
+                    // `memo.pack` and every binding from disk.
+                    let old_computed = std.mem.replace<Map<blood_core.Product, Vec<blood_core.Output>>>(mut wave.computed, Map.new())
+                    let entries = Map.into_entries(move old_computed)
+                    let kept_computed = Map.new<blood_core.Product, Vec<blood_core.Output>>()
+                    let dropped_computed: Vec<Vec<blood_core.Output>> = []
+                    for entry in move entries {
+                        let (prod, outs) = move entry
+                        if prod.phase is .Link | .Bake {
+                            kept_computed.insert(prod, move outs)
+                        } else {
+                            dropped_computed.push(move outs)
+                        }
+                    }
+                    wave.computed = move kept_computed
+                    let big = dropped_computed.len() >= RELEASE_PAR_MIN
                         || wave.cold_blobs.len() >= RELEASE_PAR_MIN
                         || wave.memo.signatures.len() >= RELEASE_PAR_MIN
                         || wave.memo.fields.len() >= RELEASE_PAR_MIN
@@ -990,18 +1007,15 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
                         let width = dag_pool_width()
                         if width >= 2 {
                             provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-                                release_map<blood_core.Product, Vec<blood_core.Output>>(mut wave.computed, width)
+                                release_vec<Vec<blood_core.Output>>(mut dropped_computed, width)
                                 release_map<blood_core.OutputKey, ColdBlob>(mut wave.cold_blobs, width)
                                 release_map<blood_core.DefId, HotSignature>(mut wave.memo.signatures, width)
                                 release_map<blood_core.DefId, HotFields>(mut wave.memo.fields, width)
                             }
                         }
                     }
-                    wave.computed = Map.new()
+                    dropped_computed = []
                     wave.cold_blobs = Map.new()
-                    // Keep `bindings` and `digests`: `build_product_prepare_save` resolves every closure
-                    // definition's binding and the link digest right after close, and a miss reloads
-                    // them all from disk.
                     let kept_bindings = std.mem.replace<Map<blood_core.DefId, HotBinding>>(mut wave.memo.bindings, Map.new())
                     let kept_digests = std.mem.replace<Map<blood_core.OutputKey, blood_core.ContentDigest>>(mut wave.memo.digests, Map.new())
                     wave.memo = FrontMemo { bindings: move kept_bindings, digests: move kept_digests }
