@@ -1,0 +1,97 @@
+name: Fork bootstrap seed
+
+# Builds a fork-native bootstrap seed (blood + matching sealed std-store) on native GitHub-hosted
+# runners via .github/release/build-fork-seed.sh, smoke-tests the exact archive contents against
+# ci.yml's seed commands, then publishes release v0.0.28 on this repository and pins seed.json
+# SHA-256 digests. Temporary bridge until upstream or a fork-cut release provides a seed natively.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Create release v0.0.28 with seed archives and commit updated seed.json"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-seed-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  seed:
+    name: Build and smoke fork seed (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-latest
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+          - platform: macos-arm64
+            os: macos-15
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Bridge-build and smoke-test seed archive
+        run: bash .github/release/build-fork-seed.sh "${{ matrix.platform }}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fork-seed-${{ matrix.platform }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/fork-seed-out/blood-0.0.28-${{ matrix.platform }}.tar.gz
+            ${{ runner.temp }}/fork-seed-out/${{ matrix.platform }}.sha256
+
+  publish:
+    name: Publish fork seed release and update seed.json
+    if: ${{ inputs.publish }}
+    needs: [seed]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.ref_name }}
+          persist-credentials: true
+      - name: Download, verify, and publish seed archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="${{ github.repository }}"
+          mkdir -p assets
+          for p in linux-x86_64 linux-arm64 macos-arm64; do
+            mkdir -p "assets/$p"
+            gh run download "${{ github.run_id }}" -R "$repo" -n "fork-seed-$p" -D "assets/$p"
+            (cd "assets/$p" && echo "$(cat "$p.sha256")  blood-0.0.28-$p.tar.gz" | sha256sum -c -)
+          done
+          if ! gh release view v0.0.28 -R "$repo" >/dev/null 2>&1; then
+            gh release create v0.0.28 --target "${{ github.sha }}" \
+              --title "v0.0.28 (fork bootstrap seed)" \
+              --notes "Bootstrap seed built from fork commit ${{ github.sha }} so CI's pinned v0.0.28 seed supports fork std.os.Os variants and @target masks." \
+              -R "$repo"
+          fi
+          gh release upload v0.0.28 -R "$repo" --clobber \
+            assets/linux-x86_64/blood-0.0.28-linux-x86_64.tar.gz \
+            assets/linux-arm64/blood-0.0.28-linux-arm64.tar.gz \
+            assets/macos-arm64/blood-0.0.28-macos-arm64.tar.gz
+          lx=$(cat assets/linux-x86_64/linux-x86_64.sha256)
+          la=$(cat assets/linux-arm64/linux-arm64.sha256)
+          ma=$(cat assets/macos-arm64/macos-arm64.sha256)
+          tmp=$(mktemp)
+          jq --arg lx "$lx" --arg la "$la" --arg ma "$ma" \
+            '.sha256["linux-x86_64"]=$lx | .sha256["linux-arm64"]=$la | .sha256["macos-arm64"]=$ma' \
+            .github/release/seed.json > "$tmp"
+          mv "$tmp" .github/release/seed.json
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .github/release/seed.json
+          git commit -m "ci(seed): pin fork-native v0.0.28 bootstrap seed digests"
+          git push origin "HEAD:${{ github.ref_name }}"
