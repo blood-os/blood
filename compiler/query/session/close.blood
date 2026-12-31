@@ -982,6 +982,29 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
                 pre.slots = []
                 if drop_resident_checked {
                     wave.shared_front = SharedFrontCache {}
+                    let big = wave.computed.len() >= RELEASE_PAR_MIN
+                        || wave.cold_blobs.len() >= RELEASE_PAR_MIN
+                        || wave.memo.signatures.len() >= RELEASE_PAR_MIN
+                        || wave.memo.fields.len() >= RELEASE_PAR_MIN
+                        || wave.memo.bindings.len() >= RELEASE_PAR_MIN
+                    if big {
+                        let width = dag_pool_width()
+                        if width >= 2 {
+                            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                                release_map<blood_core.Product, Vec<blood_core.Output>>(mut wave.computed, width)
+                                release_map<blood_core.OutputKey, ColdBlob>(mut wave.cold_blobs, width)
+                                release_map<blood_core.DefId, HotSignature>(mut wave.memo.signatures, width)
+                                release_map<blood_core.DefId, HotFields>(mut wave.memo.fields, width)
+                                release_map<blood_core.DefId, HotBinding>(mut wave.memo.bindings, width)
+                            }
+                        }
+                    }
+                    wave.computed = Map.new()
+                    wave.cold_blobs = Map.new()
+                    wave.memo = FrontMemo {}
+                    wave.produced = Set.new()
+                    wave.ranks = Map.new()
+                    wave.lazy_facets = Set.new()
                     if release_should_trim(std.perf.rss_bytes()) { let _ = std.rt.trim_heap() }
                 }
                 let pending: Option<PendingCloseWrite> = if track_reads {

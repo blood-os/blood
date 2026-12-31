@@ -1213,7 +1213,7 @@ priv fn dag_evict(
     mut sched: DagSched, mut state: DagState, facets: [blood_core.Facet], p: blood_core.Product,
 ) {
     for facet in facets { state.digests.remove(output_key(p, facet)) }
-    if cold_blob_key_for_phase(p) is .Some(ck) { state.cold_blobs.remove(ck) }
+    for f in cold_blob_facets_for_phase(p.phase) { state.cold_blobs.remove(output_key(p, f)) }
     let .Member(id) = p.subject else { return }
     match p.phase {
         .Contract => {

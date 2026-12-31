@@ -151,6 +151,19 @@ test "repeated close, memoized bindings and stamp-only replay agree, and a tampe
             for row in link.units {
                 if tampered { break }
                 let p = row.key.projection(row.counted)
+                let ck = output_key(p, .DevInput)
+                if cs.reader.wave.cold_blobs.remove(ck) is .Some(blob) {
+                    if cold_blob_decompress(blob) is .Some(bytes) && bytes.len() != 0 {
+                        let flipped = bytes.clone()
+                        flipped[0] = flipped[0] ^ 1u8
+                        let rows = cs.reader.wave.computed.remove(p) ?? []
+                        rows.push(blood_core.Output { facet: .DevInput, answer: .Ready(flipped) })
+                        cs.reader.wave.computed.insert(p, rows)
+                        tampered = true
+                        continue
+                    }
+                    cs.reader.wave.cold_blobs.insert(ck, move blob)
+                }
                 let .Some(rows) = cs.reader.wave.computed.remove(p) else { continue }
                 let kept: Vec<blood_core.Output> = []
                 for out in rows {

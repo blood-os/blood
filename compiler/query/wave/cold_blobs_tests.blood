@@ -71,8 +71,17 @@ test "cold_blob compress/decompress round-trip, thresholds, and exact wire packi
     assert cold_blob_eligible(member_product(blood_core.DefId { hi: 1, lo: 1 }, .Check), .TypedCore)
     assert cold_blob_eligible(member_product(blood_core.DefId { hi: 1, lo: 1 }, .Access), .CheckedUnit)
     assert cold_blob_eligible(member_product(blood_core.DefId { hi: 1, lo: 1 }, .Instance), .CheckedUnit)
+    assert cold_blob_eligible(member_product(blood_core.DefId { hi: 1, lo: 1 }, .Instance), .Body)
+    assert cold_blob_eligible(member_product(blood_core.DefId { hi: 1, lo: 1 }, .Unit), .DevInput)
+    assert cold_blob_eligible(member_product(blood_core.DefId { hi: 1, lo: 1 }, .CountedUnit), .DevInput)
     assert !cold_blob_eligible(member_product(blood_core.DefId { hi: 1, lo: 1 }, .Contract), .Signature)
     assert !cold_blob_eligible(member_product(blood_core.DefId { hi: 1, lo: 1 }, .Instance), .Calls)
+    assert cold_blob_facets_for_phase(.Check) == [.TypedCore]
+    assert cold_blob_facets_for_phase(.Access) == [.CheckedUnit]
+    assert cold_blob_facets_for_phase(.Instance) == [.CheckedUnit, .Body]
+    assert cold_blob_facets_for_phase(.Unit) == [.DevInput]
+    assert cold_blob_facets_for_phase(.CountedUnit) == [.DevInput]
+    assert cold_blob_facets_for_phase(.Contract).len() == 0u64
 }
 
 test "cold_blobs survive multi-worker cold run_query, install_log, output, output_digest, copy_answers, and close" {

@@ -1805,17 +1805,18 @@ priv fn has_complete_resident_facets(wave: Wave, p: blood_core.Product) -> bool 
 /// wave may leave a product unasked (a blocked member never demands its own contract), and there
 /// its absence is the observation; a clean wave that lost one is incomplete.
 priv fn observed_facets(mut r: PinnedQuery, p: blood_core.Product, clean: bool) -> Vec<blood_core.Projection> needs { std.sys.Fs } fails { QueryFault } {
-    let cold_key: Option<blood_core.OutputKey> = if r.wave.cold_blobs.len() != 0 {
-        match cold_blob_key_for_phase(p) {
-            .Some(ck) => if r.wave.cold_blobs.contains(ck) { .Some(ck) } else { .None }
-            .None => .None
+    let cold_keys: Vec<blood_core.OutputKey> = []
+    if r.wave.cold_blobs.len() != 0 {
+        for f in cold_blob_facets_for_phase(p.phase) {
+            let ck = output_key(p, f)
+            if r.wave.cold_blobs.contains(ck) { cold_keys.push(ck) }
         }
-    } else { .None }
+    }
     if r.wave.computed.get_view(p) is .Some(outputs) && has_complete_resident_facets(r.wave, p) &&
-        (cold_key is .None || r.cache.mode is .Cold)
+        (cold_keys.len() == 0 || r.cache.mode is .Cold)
     {
         let out = [blood_core.projection(row) for row in outputs.view_of()]
-        if cold_key is .Some(ck) {
+        for ck in cold_keys {
             if r.wave.memo.digests.get_cloned(ck) is .Some(digest) {
                 out.push(blood_core.Projection { facet: ck.facet, digest })
             } else {
@@ -1845,21 +1846,21 @@ priv fn observed_facets(mut r: PinnedQuery, p: blood_core.Product, clean: bool) 
 /// `BlobRef.digest` entries via [[pack_memo_projections]], without opening answer blobs. Matches
 /// [[observed_facets]] on missing memos, empty memos, and non-empty `.Cold` cached slots.
 priv fn pack_observed_memo_facets(mut r: PinnedQuery, p: blood_core.Product, clean: bool, mut out: Vec<u8>) needs { std.sys.Fs } fails { QueryFault } {
-    let cold_key: Option<blood_core.OutputKey> = if r.wave.cold_blobs.len() != 0 {
-        match cold_blob_key_for_phase(p) {
-            .Some(ck) => if r.wave.cold_blobs.contains(ck) { .Some(ck) } else { .None }
-            .None => .None
+    let cold_keys: Vec<blood_core.OutputKey> = []
+    if r.wave.cold_blobs.len() != 0 {
+        for f in cold_blob_facets_for_phase(p.phase) {
+            let ck = output_key(p, f)
+            if r.wave.cold_blobs.contains(ck) { cold_keys.push(ck) }
         }
-    } else { .None }
+    }
     if r.wave.computed.get_view(p) is .Some(outputs) && has_complete_resident_facets(r.wave, p) &&
-        (cold_key is .None || r.cache.mode is .Cold)
+        (cold_keys.len() == 0 || r.cache.mode is .Cold)
     {
-        let extra = if cold_key is .Some(_) { 1u64 } else { 0u64 }
-        bind.Pack.pack(outputs.len() + extra, mut out.items)
+        bind.Pack.pack(outputs.len() + cold_keys.len(), mut out.items)
         for row in outputs.view_of() {
             bind.Pack.pack(blood_core.projection(row), mut out.items)
         }
-        if cold_key is .Some(ck) {
+        for ck in cold_keys {
             let digest = match r.wave.memo.digests.get_cloned(ck) {
                 .Some(d) => d
                 .None => {

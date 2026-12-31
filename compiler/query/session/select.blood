@@ -275,6 +275,10 @@ priv fn dev_input(mut r: PinnedQuery, item: DevRow) -> compiler.UnitInput needs 
             }
         }
     }
+    if r.wave.cold_blobs.get_view(key) is .Some(blob) {
+        let plain = cold_blob_decompress(blob) ?? fail QueryFault.Invalid
+        return decode_answer<compiler.UnitInput>(plain.view_of()) ?? fail QueryFault.Invalid
+    }
     let saved = cached_facet(mut r.cache, r.wave.domains, key)?
     let .Ready(bytes) = saved.answer else { fail QueryFault.Invalid }
     if blood.digest(DEV_UNIT_DOMAIN, bytes.view_of()) != item.stamp { fail QueryFault.Invalid }
@@ -309,6 +313,11 @@ priv fn verify_dev_input_stamp(mut r: PinnedQuery, key: DevKey, counted: bool, s
                 return
             }
         }
+    }
+    if r.wave.cold_blobs.get_view(output_key(product, .DevInput)) is .Some(blob) {
+        let plain = cold_blob_decompress(blob) ?? fail QueryFault.Invalid
+        verify_dev_input_bytes(plain.view_of(), stamp)?
+        return
     }
     let saved = try { cached_facet(mut r.cache, r.wave.domains, output_key(product, .DevInput))? } catch {
         QueryFault.Cache(.Missing) => fail QueryFault.Invalid

@@ -1488,7 +1488,8 @@ priv fn begin_settle_product(
         }
     }
     if may_retire && wave.cold_blobs.len() != 0 {
-        if cold_blob_key_for_phase(product) is .Some(ck) {
+        for facet in cold_blob_facets_for_phase(product.phase) {
+            let ck = output_key(product, facet)
             if wave.cold_blobs.remove(ck) is .Some(_) && wave.dag.live {
                 wave.dag.cold_dirty.push(ck)
             }

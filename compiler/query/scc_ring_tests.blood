@@ -392,7 +392,8 @@ fn scc_ring_loan_sig(wave: Wave, id: blood_core.DefId) -> blood.FactsSig fails {
 
 priv fn scc_ring_access_outputs(wave: Wave, p: blood_core.Product) -> Vec<blood_core.Output> {
     let out = wave.computed.get_cloned(p) ?? []
-    if cold_blob_key_for_phase(p) is .Some(ck) {
+    for f in cold_blob_facets_for_phase(p.phase) {
+        let ck = output_key(p, f)
         if wave.cold_blobs.get_view(ck) is .Some(blob) {
             if cold_blob_decompress(blob) is .Some(plain) {
                 out.push(blood_core.Output { facet: ck.facet, answer: .Ready(move plain) })

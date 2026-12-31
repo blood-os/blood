@@ -105,8 +105,8 @@ pub fn PinnedQuery.trim_for_close(mut r: PinnedQuery, retain_evidence: bool, cle
             if trim_computed_evict(prod.phase, evict_non_close, evict_unit_link, evict_instance) {
                 dropped.push(move outs)
                 if r.wave.cold_blobs.len() != 0 {
-                    if cold_blob_key_for_phase(prod) is .Some(ck) {
-                        if r.wave.cold_blobs.remove(ck) is .Some(blob) {
+                    for f in cold_blob_facets_for_phase(prod.phase) {
+                        if r.wave.cold_blobs.remove(output_key(prod, f)) is .Some(blob) {
                             dropped_cold.push(move blob)
                         }
                     }
@@ -137,6 +137,10 @@ pub fn PinnedQuery.trim_for_close(mut r: PinnedQuery, retain_evidence: bool, cle
             }
         }
         note_computed_removed(mut r.wave)
+    }
+    if !retain_evidence && r.wave.ranks.len() != 0 {
+        r.wave.ranks = Map.new()
+        evicted_any = true
     }
     r.wave.memo.inputs = Map.new()
     let trimmed_cache = false
@@ -748,7 +752,8 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(
             let product = wave.computed.keys_view()[i]
             let outputs = wave.computed.get_cloned(product) ?? fail QueryFault.Invalid
             if wave.cold_blobs.len() != 0 {
-                if cold_blob_key_for_phase(product) is .Some(ck) {
+                for f in cold_blob_facets_for_phase(product.phase) {
+                    let ck = output_key(product, f)
                     if wave.cold_blobs.get_view(ck) is .Some(blob) {
                         let plain = cold_blob_decompress(blob) ?? fail QueryFault.Cache(.Damaged)
                         outputs.push(blood_core.Output { facet: ck.facet, answer: .Ready(move plain) })

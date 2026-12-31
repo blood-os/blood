@@ -19,17 +19,21 @@ priv impl ClearPayload for ColdBlob {
 priv fn cold_blob_eligible(product: blood_core.Product, facet: blood_core.Facet) -> bool {
     match product.phase {
         .Check => facet is .TypedCore
-        .Access | .Instance => facet is .CheckedUnit
+        .Access => facet is .CheckedUnit
+        .Instance => facet is .CheckedUnit | .Body
+        .Unit | .CountedUnit => facet is .DevInput
         _ => false
     }
 }
 
-/// The single compressible output key belonging to `product`, if its phase carries one.
-priv fn cold_blob_key_for_phase(product: blood_core.Product) -> Option<blood_core.OutputKey> {
-    match product.phase {
-        .Check => .Some(output_key(product, .TypedCore))
-        .Access | .Instance => .Some(output_key(product, .CheckedUnit))
-        _ => .None
+/// Compressible output facets belonging to `phase`.
+priv fn cold_blob_facets_for_phase(phase: blood_core.Phase) -> Vec<blood_core.Facet> {
+    match phase {
+        .Check => [.TypedCore]
+        .Access => [.CheckedUnit]
+        .Instance => [.CheckedUnit, .Body]
+        .Unit | .CountedUnit => [.DevInput]
+        _ => []
     }
 }
 
