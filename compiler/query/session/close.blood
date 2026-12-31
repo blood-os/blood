@@ -459,7 +459,7 @@ priv fn predecode_close_units_draining(mut wave: Wave, keys: [DevKey]) -> CloseP
         } else {
             let sh = std.sync.Shared.new<CloseDrainRows>(CloseDrainRows { rows: move batch_rows, cold: move batch_cold })
             let raw_rows = std.rt.shared_raw_ptr<CloseDrainRows>(sh)
-            let batch_slots = std.buf.slice_mut<Option<PredecodedUnit>>(mut slots.items, lo, batch_len)
+            let batch_slots = std.buf.slice_mut<Option<PredecodedUnit>>(mut slots.items, lo, hi)
             provide { std.tasks.Tasks = std.tasks.PoolTasks } {
                 std.tasks.par_for_chunks_mut<Option<PredecodedUnit>>(mut batch_slots, CLOSE_PREDECODE_CHUNK, |chunk_idx: u64, mut chunk: [Option<PredecodedUnit>]| {
                     let base = chunk_idx * CLOSE_PREDECODE_CHUNK

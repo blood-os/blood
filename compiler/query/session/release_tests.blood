@@ -1709,6 +1709,15 @@ test "predecode_close_units_draining drops decoded instances and restores unread
             assert pre.slots[1] is .None
             assert !cs.reader.wave.computed.contains(valid_key.instance())
             assert cs.reader.wave.computed.contains(bad_inst)
+
+            // Multi-batch regression: second parallel batch (`lo = CLOSE_DRAIN_BATCH`) slices `[lo, hi)`.
+            let multi_n = CLOSE_DRAIN_BATCH + CLOSE_PREDECODE_PAR_MIN + 8u64
+            let multi_keys: Vec<DevKey> = Vec.with_capacity(multi_n)
+            for i in 0..multi_n {
+                multi_keys.push(DevKey { id: blood_core.DefId { hi: IMAGE_WRITER, lo: 50_000u64 + i }, specialization: .None })
+            }
+            let multi_pre = predecode_close_units_draining(mut cs.reader.wave, multi_keys.view_of())?
+            assert multi_pre.slots.len() == multi_n
         }
     }
 }
