@@ -1644,11 +1644,11 @@ fn qv2_artifacts(
         let receipt_from_sites = false
         blood.drive_core.advance_span(mut prof, mut phase, .Close)
         if env.roots.len() == 1 { cs.trim_for_close() }
-        // Without a dev scan table every unit misses the scan and must be decoded anyway, so stay
-        // on the single-pass parallel eager close instead of materializing every bucket lazily.
-        let lazy_close = env.close_mode is .Default && dev && !blood.emit.emit_receipt_oracle(cold_oracle)
+        // Without a matching scan table every unit misses the scan and must be decoded anyway, so
+        // stay on the single-pass parallel eager close instead of materializing every bucket lazily.
+        let lazy_close = env.close_mode is .Default && !blood.emit.emit_receipt_oracle(cold_oracle)
             && emit_header is .None
-            && (std.sys.Fs.exists(blood.emit.emit_scan_file_path("${env.db}/k2-objects", false)) ?? false)
+            && (std.sys.Fs.exists(blood.emit.emit_scan_file_path("${env.db}/k2-objects", !dev)) ?? false)
         let prog = try {
             if lazy_close {
                 cs.closed_with_link_lazy(root.product, link)?

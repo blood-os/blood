@@ -841,29 +841,29 @@ priv fn emit_prune_release_branches(mut prog: blood.query.ClosedBundle) {
     }
 }
 
-/// Moves `prog.units` out into parallel `(id, content, content_digest)` headers
+/// Moves `prog.units` out into parallel `(id, content, content_digest, lazy)` headers
 /// and `LinkUnit` bodies for in-place `blood.link` rewrite passes.
 priv fn emit_unpack_final_units(
     mut prog: blood.query.ClosedBundle,
-) -> (Vec<(blood.link.UnitId, blood.Hash, blood.Hash)>, Vec<blood.link.LinkUnit>) {
+) -> (Vec<(blood.link.UnitId, blood.Hash, blood.Hash, Option<blood.query.LazyUnitBody>)>, Vec<blood.link.LinkUnit>) {
     let old = std.mem.take(mut prog.units)
     let n = old.len()
-    let kept: Vec<(blood.link.UnitId, blood.Hash, blood.Hash)> = Vec.with_capacity(n)
+    let kept: Vec<(blood.link.UnitId, blood.Hash, blood.Hash, Option<blood.query.LazyUnitBody>)> = Vec.with_capacity(n)
     let links: Vec<blood.link.LinkUnit> = Vec.with_capacity(n)
     for fu in move old {
-        let blood.query.FinalUnit { id, content, content_digest, unit } = move fu
-        kept.push((id, content, content_digest))
+        let blood.query.FinalUnit { id, content, content_digest, unit, lazy } = move fu
+        kept.push((id, content, content_digest, move lazy))
         links.push(move unit)
     }
     (move kept, move links)
 }
 
-/// Rebuilds `prog.units` from `kept` and `links`, refreshing `content_digest`
-/// for indices in `touched` and indexing any newly appended rows past
-/// `kept.len()`. Returns the new `prog.units.len()`.
+/// Rebuilds `prog.units` from `kept` and `links`, preserving `LazyUnitBody` handles on untouched
+/// units, refreshing `content_digest` for indices in `touched`, and indexing any newly appended
+/// rows past `kept.len()`. Returns the new `prog.units.len()`.
 priv fn emit_repack_final_units(
     mut prog: blood.query.ClosedBundle,
-    kept: Vec<(blood.link.UnitId, blood.Hash, blood.Hash)>,
+    move kept: Vec<(blood.link.UnitId, blood.Hash, blood.Hash, Option<blood.query.LazyUnitBody>)>,
     move links: Vec<blood.link.LinkUnit>,
     touched: [u64],
 ) -> u64 {
@@ -877,14 +877,24 @@ priv fn emit_repack_final_units(
     let i: u64 = 0
     for lu in move links {
         if i < orig_n {
-            let digest = if dirty.get(i) {
+            let is_dirty = dirty.get(i)
+            let digest = if is_dirty {
                 blood.query.raw_unit_content_digest(lu.unit)
             } else {
                 kept[i].2
             }
-            prog.units.push(blood.query.FinalUnit {
+            let lazy_opt = if is_dirty {
+                Option<blood.query.LazyUnitBody>.None
+            } else {
+                std.mem.take(mut kept[i].3)
+            }
+            let fu = blood.query.FinalUnit {
                 id: kept[i].0, content: kept[i].1, content_digest: digest, unit: move lu,
-            })
+            }
+            if move lazy_opt is Option.Some(lb) {
+                fu.restore_lazy(move lb)
+            }
+            prog.units.push(move fu)
         } else {
             let uid = blood.link.unit_id_of(lu)
             let content = lu.id
