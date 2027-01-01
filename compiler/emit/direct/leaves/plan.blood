@@ -265,13 +265,19 @@ priv fn emit_direct_plan_release_leaves_on(plan: ShardPlan, inp: DirectEmitInput
     emit_direct_plan_release_leaves_finish(inp, all, move prep, move gbf)
 }
 
+/// Maximum unit count for which a single-lane cold wave parks decoded BIR bodies in
+/// `ReleaseLeafPlan.predecoded`. Larger single-lane builds (such as `BLOOD_JOBS=1` or wasm32
+/// bootstraps) stream-decode per bucket instead of holding every decoded body alongside
+/// `DirectEmitInput`.
+priv const EMIT_PREDECODED_KEEP_MAX: u64 = 1024u64
+
 priv fn emit_direct_plan_release_leaves_cached_on(plan: ShardPlan, inp: DirectEmitInput, all: [DirectFnUnit], kept_n: u64) -> ReleaseLeafPlan needs { std.os.Libc } fails { EmitFault } {
     let .Some(prep) = emit_direct_plan_release_leaves_prep_on(plan, inp, all, kept_n)? else { return emit_direct_empty_release_leaves() }
-    // Keep decoded bodies only for single-lane cold waves (matching `emit_direct_run_wave`'s
-    // `width > 1`). On multi-lane plans, freeing them right after the buffer walk avoids holding
-    // them through folding, receipt probing, and wave setup, and avoids heavy allocator
-    // contention measured on glibc when lanes drop them while emitting IR.
-    let keep_n: u64 = if inp.workers > 1u64 && prep.fn_buckets.len() > 1u64 { 0u64 } else { kept_n }
+    // Keep decoded bodies only for small single-lane cold waves (matching `emit_direct_run_wave`'s
+    // `width > 1` and bounded by `EMIT_PREDECODED_KEEP_MAX`). On multi-lane or large single-lane
+    // plans, freeing them right after the buffer walk avoids holding them through folding,
+    // receipt probing, and wave setup, and prevents multi-GiB RSS spikes during emit.
+    let keep_n: u64 = if (inp.workers > 1u64 && prep.fn_buckets.len() > 1u64) || kept_n > EMIT_PREDECODED_KEEP_MAX { 0u64 } else { kept_n }
     let kept: Vec<blood.link.DecodedClosed> = []
     let gbf = if prep.unique_all {
         emit_direct_global_buf_facts_cached_in(

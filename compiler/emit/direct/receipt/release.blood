@@ -31,14 +31,12 @@ priv fn emit_receipt_release_ir_part(mut part: [EmittedUnit]) {
 }
 
 /// Whether `emit_closed_shards` trims freed heap pages before compiling `n` fresh shards: from
-/// `EMIT_TRIM_MIN_SHARDS`, unless every shard compiles in-process under `CcBackend.LibLlvm`
-/// (`cfg.cc` without remarks and, under a sanitizer, `plain_cc` too), where no `clang` child
-/// is spawned and the trim would only stall the compile.
-priv fn emit_trim_before_compile(n: u64, cfg: EmitConfig, plain_cc: CcIdentity, sanitized: bool) -> bool {
-    if n < EMIT_TRIM_MIN_SHARDS { return false }
-    let cfg_in_process = cfg.cc.backend is CcBackend.LibLlvm && !cfg.remarks
-    let plain_in_process = !sanitized || plain_cc.backend is CcBackend.LibLlvm
-    !(cfg_in_process && plain_in_process)
+/// `EMIT_TRIM_MIN_SHARDS` when RSS is at least `blood.query.RELEASE_TRIM_MIN_RSS` (or unknown).
+/// Applies to both `clang` child batches and in-process `CcBackend.LibLlvm` batches so freed
+/// lowering pages are returned before LLVM allocates its pass and codegen arenas, while small
+/// incremental builds and low-RSS processes stay zero-overhead.
+priv fn emit_trim_before_compile(n: u64, rss: Option<u64>) -> bool {
+    n >= EMIT_TRIM_MIN_SHARDS && blood.query.release_should_trim(rss)
 }
 
 /// Minimum released IR bytes that still triggers a post-release trim below `EMIT_TRIM_MIN_SHARDS`

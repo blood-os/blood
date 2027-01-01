@@ -693,7 +693,7 @@ pub fn emit_with_sources_for_build(
 ) -> (DirectEmitResult, CcIdentity) needs { std.os.Libc } fails { EmitFault } {
     let feed = EmitSources.Eager { sources: sources.clone() }
     provide { UnitSourceLoader.Empty } {
-        emit_with_sources_for_build_archived(move prog, purpose, kind, cc_path, objs_dir, receipts, emitter, host_cache, host_cache_access, feed, locate, cold_oracle, nominal_labels, [], sanitizer, knobs, move backing_objs, Option<StdArchiveRef>.None)?
+        emit_with_sources_for_build_archived(move prog, purpose, kind, cc_path, objs_dir, receipts, emitter, host_cache, host_cache_access, move feed, locate, cold_oracle, nominal_labels, [], sanitizer, knobs, move backing_objs, Option<StdArchiveRef>.None)?
     }
 }
 
@@ -707,7 +707,7 @@ pub fn emit_with_sources_for_build(
 pub fn emit_with_sources_for_build_archived(
     move prog: blood.query.ClosedBundle, purpose: blood.drive_core.EmitPurpose, kind: blood.drive_core.LinkKind,
     cc_path: str, objs_dir: str, receipts: ObjectReceipts, emitter: compiler.UnitEmitterId,
-    host_cache: Option<str>, host_cache_access: HostCacheAccess, sources: EmitSources, locate: compiler.LocateMode,
+    host_cache: Option<str>, host_cache_access: HostCacheAccess, move sources: EmitSources, locate: compiler.LocateMode,
     cold_oracle: bool, nominal_labels: Map<blood.link.LayoutId, str>, move debug_labels: Vec<(blood.link.LayoutId, str)>, sanitizer: compiler.Sanitizer, knobs: blood.drive_core.BuildKnobs,
     move backing_objs: Option<str>, move std_archive: Option<StdArchiveRef>
 ) -> (DirectEmitResult, CcIdentity) needs { std.os.Libc, UnitSourceLoader } fails { EmitFault } {
@@ -755,7 +755,7 @@ pub fn emit_with_sources_for_build_archived(
     inp.foreign_leaf_units = []
     emit_fold_shard_sources(mut plan.shards, inp.fn_units, inp.leaf_plan, sources, inp.workers)?
     let t_leaves_end = std.rt.monotonic_ns()
-    let res = emit_closed_shards_in_place(move plan, mut inp, receipts, sources)?
+    let res = emit_closed_shards_in_place(move plan, mut inp, receipts, move sources)?
     res.std_archive = std_archive_path
     res.breakdown.probe_ns += blood.drive_core.profile_since_ns(t_probe, t_scan)
     res.breakdown.scan_ns += scan.ns

@@ -6,7 +6,7 @@ namespace blood.drive;
 /// when a second-chance miss already computed it. Never runs or writes under `--frozen`.
 /// `sources` is the caller's complete [[blood.emit.EmitSources]] for `link.units`, or `.None` to
 /// read directly from `sites` (for example after a lazy `sites` restore).
-fn build_product_prepare_save(mut product: BuildProduct, mut cs: blood.query.QuerySession, disk: blood.drive_core.Disk, inv: CliInvocation, root_dir: str, lib: QueryStd, identity: blood.emit.BinaryIdentity, request: blood.query.QueryRequest, root: V2Root, shape: V2BuildShape, source_request: blood.emit.SourceRequest, sites: ImportSites, sources: Option<blood.emit.EmitSources>, program: blood.drive_core.PkgProgram, link: blood.query.LinkInputs, prog: blood.query.ClosedBundle, digests: Vec<blood_core.ContentDigest>, extra_paths: Map<blood_core.DefName, str>, move pre_closure: Option<BuildClosurePre>) needs { std.os.Libc, std.sys.Fs } {
+fn build_product_prepare_save(mut product: BuildProduct, mut cs: blood.query.QuerySession, disk: blood.drive_core.Disk, inv: CliInvocation, root_dir: str, lib: QueryStd, identity: blood.emit.BinaryIdentity, request: blood.query.QueryRequest, root: V2Root, shape: V2BuildShape, source_request: blood.emit.SourceRequest, sites: ImportSites, sources: Option<blood.emit.EmitSources>, program: blood.drive_core.PkgProgram, link: blood.query.LinkInputs, prog: blood.query.ClosedBundle, digests: Vec<blood_core.ContentDigest>, extra_paths: Map<blood_core.DefName, str>, move pre_closure: Option<BuildClosurePre>, pre_link_digest: Option<blood_core.ContentDigest> = .None) needs { std.os.Libc, std.sys.Fs } {
     if inv.read_only_store || product.slot is .None || product.key is .None { return }
     if product.effective is .Some(_) && product.closure is .Some(_) { return }
     if !cs.complete_selection() { return }
@@ -14,8 +14,13 @@ fn build_product_prepare_save(mut product: BuildProduct, mut cs: blood.query.Que
     let (_, base) = build_product_base(disk, inv, root_dir, lib, identity, request) ?? return
     if product.effective is .None && !(link.request.roots is .Tests) {
         if !request.parameters.contains(blood.query.close_target_key()) { return }
-        let link_digest_opt = (try cs.output_digest(root.product, .LinkInputs)).ok() ?? return
-        let link_digest = link_digest_opt ?? return
+        let link_digest = match pre_link_digest {
+            .Some(d) => d
+            .None => {
+                let link_digest_opt = (try cs.output_digest(root.product, .LinkInputs)).ok() ?? return
+                link_digest_opt ?? return
+            }
+        }
         let cached_rt = build_product_rt_consts_from_closed(mut cs, link, prog) ?? return
         if build_product_effective(mut cs, base, inv, request, root, shape, source_request, sites, sources, program, link, link_digest, .Some(move cached_rt)) is .Some((eff, _, rt_defs)) {
             product.effective = .Some(eff)

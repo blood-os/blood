@@ -826,7 +826,7 @@ priv fn qv2_binary_archived(
     dir: str,
     dest: str,
     cmd: Command,
-    sources: blood.emit.EmitSources,
+    move sources: blood.emit.EmitSources,
     nominal_labels: Map<blood.link.LayoutId, str>,
     move debug_labels: Vec<(blood.link.LayoutId, str)>,
     host_cache: Option<str>,
@@ -903,7 +903,7 @@ priv fn qv2_binary_archived(
                 provide { LazyUnitSourceLoader(move slot) } {
                     blood.emit.emit_with_sources_for_build_archived(
                         move prog, purpose, kind, cc_path, dir, receipts, emitter, eff_host_cache,
-                        host_cache_access, sources, locate, cold_oracle, nominal_labels, move debug_labels,
+                        host_cache_access, move sources, locate, cold_oracle, nominal_labels, move debug_labels,
                         sanitizer, knobs, move backing_objs, move staged_archive,
                     )?
                 }
@@ -911,7 +911,7 @@ priv fn qv2_binary_archived(
             .None => provide { blood.emit.UnitSourceLoader.Empty } {
                 blood.emit.emit_with_sources_for_build_archived(
                     move prog, purpose, kind, cc_path, dir, receipts, emitter, eff_host_cache,
-                    host_cache_access, sources, locate, cold_oracle, nominal_labels, move debug_labels,
+                    host_cache_access, move sources, locate, cold_oracle, nominal_labels, move debug_labels,
                     sanitizer, knobs, move backing_objs, move staged_archive,
                 )?
             }
@@ -1554,6 +1554,7 @@ fn qv2_artifacts(
             lazy = Qv2LazySites {}
             sites = ImportSites {}
             blood.drive_core.advance_span(mut prof, mut phase, .Close)
+            if env.roots.len() == 1 { cs.trim_for_close() }
             let prog = try { cs.closed_with_link(root.product, link)? } catch {
                 why => fail HostRefusal { text: "${root.name}: ${qv2_query_fault_text(why)}" }
             }
@@ -1642,11 +1643,19 @@ fn qv2_artifacts(
         }
         let receipt_from_sites = false
         blood.drive_core.advance_span(mut prof, mut phase, .Close)
-        // Without a dev scan table every unit misses the scan and must be decoded anyway, so stay
-        // on the single-pass parallel eager close instead of materializing every bucket lazily.
-        let lazy_close = env.close_mode is .Default && dev && !blood.emit.emit_receipt_oracle(cold_oracle)
+        // Capture the `.LinkInputs` digest before `trim_for_close` evicts `.Link` and `cache.rows`,
+        // avoiding a full `memo.pack` row-table reload (~670 MiB, ~8s) in `product_prep`.
+        let pre_link_digest: Option<blood_core.ContentDigest> = if !env.inv.read_only_store && product.slot is .Some(_) && product.key is .Some(_) && product.effective is .None && !(link.request.roots is .Tests) && root.path != "" && root.product.phase is .Link {
+            (try cs.output_digest(root.product, .LinkInputs)).ok() ?? .None
+        } else {
+            .None
+        }
+        if env.roots.len() == 1 { cs.trim_for_close() }
+        // Without a matching scan table every unit misses the scan and must be decoded anyway, so
+        // stay on the single-pass parallel eager close instead of materializing every bucket lazily.
+        let lazy_close = env.close_mode is .Default && !blood.emit.emit_receipt_oracle(cold_oracle)
             && emit_header is .None
-            && (std.sys.Fs.exists(blood.emit.emit_scan_file_path("${env.db}/k2-objects", false)) ?? false)
+            && (std.sys.Fs.exists(blood.emit.emit_scan_file_path("${env.db}/k2-objects", !dev)) ?? false)
         let prog = try {
             if lazy_close {
                 cs.closed_with_link_lazy(root.product, link)?
@@ -1715,9 +1724,9 @@ fn qv2_artifacts(
                 let empty_paths = Map.new<blood_core.DefName, str>()
                 let no_sources: Option<blood.emit.EmitSources> = .None
                 if lazy.active && lazy.paths is .Some(map) {
-                    build_product_prepare_save(mut product, mut cs, disk, env.inv, env.checkout, env.lib, env.identity, env.request, root, env.shape, env.source_request, sites, if receipt_from_sites { no_sources } else { emit_sources }, env.program, link, prog, env.digests, map, move pre_closure)
+                    build_product_prepare_save(mut product, mut cs, disk, env.inv, env.checkout, env.lib, env.identity, env.request, root, env.shape, env.source_request, sites, if receipt_from_sites { no_sources } else { emit_sources }, env.program, link, prog, env.digests, map, move pre_closure, pre_link_digest)
                 } else {
-                    build_product_prepare_save(mut product, mut cs, disk, env.inv, env.checkout, env.lib, env.identity, env.request, root, env.shape, env.source_request, sites, if receipt_from_sites { no_sources } else { emit_sources }, env.program, link, prog, env.digests, empty_paths, move pre_closure)
+                    build_product_prepare_save(mut product, mut cs, disk, env.inv, env.checkout, env.lib, env.identity, env.request, root, env.shape, env.source_request, sites, if receipt_from_sites { no_sources } else { emit_sources }, env.program, link, prog, env.digests, empty_paths, move pre_closure, pre_link_digest)
                 }
             } else {
                 product.slot = .None
@@ -1832,7 +1841,7 @@ fn qv2_artifacts(
         } else {
             .None
         }
-        qv2_binary_archived(mut disk, library, built, env.identity.emitter, dir, out, env.cmd, final_sources, nominal_labels, move debug_labels, env.host_cache.clone(), qv2_host_cache_access(env.inv.read_only_store), cold_oracle, state, export_symbols, header, mut prof, mut phase, mut product, move backing_objs, move std_archive, env.output_mode, move lazy_loader)?
+        qv2_binary_archived(mut disk, library, built, env.identity.emitter, dir, out, env.cmd, move final_sources, nominal_labels, move debug_labels, env.host_cache.clone(), qv2_host_cache_access(env.inv.read_only_store), cold_oracle, state, export_symbols, header, mut prof, mut phase, mut product, move backing_objs, move std_archive, env.output_mode, move lazy_loader)?
         return .Built { text: "ok: built ${root.name} -> $out\n" }
     }
     fail HostRefusal { text: "expected exactly one build entry" }

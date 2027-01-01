@@ -133,6 +133,7 @@ pub struct Wave {
     deferred: Vec<blood_core.Product> = []
     scheduled: Set<blood_core.Product> = Set.new()
     computed: Map<blood_core.Product, Vec<blood_core.Output>> = Map.new()
+    priv cold_blobs: Map<blood_core.OutputKey, ColdBlob> = Map.new()
     // Validated clean facets served during `settle_selection_cutoff`, handed to
     // `ReadyFrontier.saved` at `run_frontier` entry so later phases reuse them
     // (including library-folded reads).
@@ -1328,6 +1329,7 @@ priv fn attempt_task<S: blood_core.Stage<WaveRecorder>>(
             return (move r, [diagnostic])
         }
         r.settled = move wave.computed
+        r.cold_blobs = move wave.cold_blobs
         r.pinned = move wave.parameters
         r.ring = move state.current
         r.programs = move wave.programs
@@ -1370,6 +1372,8 @@ priv fn attempt_task<S: blood_core.Stage<WaveRecorder>>(
         }
         wave.computed = move r.settled
         r.settled = Map.new()
+        wave.cold_blobs = move r.cold_blobs
+        r.cold_blobs = Map.new()
         wave.parameters = move r.pinned
         r.pinned = Map.new()
         state.current = move r.ring
@@ -1483,6 +1487,14 @@ priv fn begin_settle_product(
             if lazy { let _ = wave.lazy_facets.remove(key) }
         }
     }
+    if may_retire && wave.cold_blobs.len() != 0 {
+        for facet in cold_blob_facets_for_phase(product.phase) {
+            let ck = output_key(product, facet)
+            if wave.cold_blobs.remove(ck) is .Some(_) && wave.dag.live {
+                wave.dag.cold_dirty.push(ck)
+            }
+        }
+    }
     if may_retire { .Retire } else { .Fresh }
 }
 
@@ -1517,6 +1529,7 @@ priv fn accept_ticket(
     mut cache: Cache, mut wave: Wave, product: blood_core.Product,
     move proposal: blood_core.Proposal, move pre: ObsPre,
     mut saved: Map<blood_core.OutputKey, Option<blood_core.Answer>>, mode: SavedOperands,
+    move cold_blobs: Vec<(blood_core.Facet, ColdBlob)> = [],
 ) needs { std.sys.Fs } fails { QueryFault } {
     let retire = begin_settle_product(mut cache, mut wave, product)
     let failed = false
@@ -1569,6 +1582,22 @@ priv fn accept_ticket(
             mut cache, mut wave, probe, proposal.evidence, proposal.outputs, move pre,
             mut saved, mode,
         )?
+    }
+    if cold_blobs.len() != 0 {
+        let kept = Vec.with_capacity<blood_core.Output>(proposal.outputs.len())
+        for out in move proposal.outputs {
+            let stripped = for pair in cold_blobs.view_of() {
+                if pair.0 == out.facet { break true }
+            } else { false }
+            if !stripped { kept.push(move out) }
+        }
+        proposal.outputs = move kept
+        for pair in move cold_blobs {
+            let (facet, blob) = move pair
+            let key = output_key(product, facet)
+            wave.cold_blobs.insert(key, move blob)
+            if wave.dag.live { wave.dag.cold_dirty.push(key) }
+        }
     }
     finish_settle_product(mut cache, mut wave, product, move proposal.outputs, retire)
 }
@@ -4617,10 +4646,13 @@ priv fn finish_wave_scratch(mut wave: Wave, is_roots: bool) {
     // A later proof on this pin can read a lazy facet from a different root, and a `.Roots`
     // close records every resident unit's digest: keep the witnesses so neither re-hashes a
     // facet. `release_for_emit` drops them with the rest of the wave.
-    if wave.lazy_facets.len() != 0 || is_roots { kept.digests = move wave.memo.digests }
+    if wave.lazy_facets.len() != 0 || wave.cold_blobs.len() != 0 || is_roots { kept.digests = move wave.memo.digests }
     wave.memo = move kept
     wave.pending = []
     if wave.issues.len() != 0 || wave.gap is .Some { wave.planner = PlannerTrace {} }
+    if wave.reconcile && release_should_trim(std.perf.rss_bytes()) {
+        let _ = std.rt.trim_heap()
+    }
 }
 
 /// Evaluate additional deduplicated `.Roots` on a clean, pinned `.ReadOnly` wave without
@@ -7038,7 +7070,9 @@ priv fn frontier_ticket<S: blood_core.Stage<WaveRecorder>>(mut f: ReadyFrontier,
                 }
             }
             let saved_mode = saved_operand_mode(f, wave, p)
-            accept_ticket(mut cache, mut wave, p, move proposal, move pre, mut f.saved, saved_mode)?
+            let ticket_cold = move t.cold_blobs
+            t.cold_blobs = []
+            accept_ticket(mut cache, mut wave, p, move proposal, move pre, mut f.saved, saved_mode, move ticket_cold)?
             cache.stats.work.pool_ready += 1
             let band = frontier_band(p.phase)
             cache.stats.phases[band].ready += 1
@@ -7531,6 +7565,7 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
     defer blood.store_v2.Session.ReadScope.close(move read_scope)
     let tile = frontier_tile(width)
     let check_band = member_rank(.Check)
+    let inst_band = member_rank(.Instance)
     let target_bakes_pending = wave.bake.mode is .Workspace && wave.target_affected.len() != 0
     let woken_bakes_dirty = target_bakes_pending ||
         (wave.bake.mode is .Workspace && wave.deferred.len() != 0)
@@ -7541,6 +7576,10 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
         cache.stats.prof.lap(PROF_WAKE, t0)
         let next = frontier_advance_rank_cap(mut f, mut cache, mut wave)?
         if next is .Some(band) {
+            if band >= inst_band && wave.reconcile && wave.decoded_programs.items.len() != 0 && wave.pending_programs.len() == 0 {
+                wave.decoded_programs = DecodedProgramStore {}
+                if release_should_trim(std.perf.rss_bytes()) { let _ = std.rt.trim_heap() }
+            }
             let tasks: Vec<Claim> = []
             let warm_group: u64 = 0
             // A short band is not a barrier. Fill a cold round with any other ready work.
@@ -7795,7 +7834,8 @@ priv fn access_outputs_ready_for_const(wave: Wave, product: blood_core.Product, 
         if out.facet is .CheckedUnit && out.answer is .Ready(_) { has_unit = true }
     }
     // Replayed clean `.Access` memos keep `.CheckedUnit` lazy when `!wave.copy_answers`.
-    has_unit || wave.lazy_facets.contains(output_key(product, .CheckedUnit))
+    has_unit || wave.lazy_facets.contains(output_key(product, .CheckedUnit)) ||
+        wave.cold_blobs.contains(output_key(product, .CheckedUnit))
 }
 
 priv fn wave_skip_const_bake(mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, id: blood_core.DefId) -> bool needs { std.sys.Fs } fails { QueryFault } {

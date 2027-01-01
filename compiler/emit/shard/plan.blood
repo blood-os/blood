@@ -755,6 +755,20 @@ pub fn emit_build_direct_input(move prog: blood.query.ClosedBundle, purpose: blo
     emit_build_direct_input_labeled(move prog, purpose, cc_path, cc, objs_dir, emitter, workers, host_cache, Map.new<blood.link.LayoutId, str>())?
 }
 
+/// Materializes only lazy trusted `std.dbg` units in `prog` ahead of pure `emit_strip_release_dbg`.
+priv fn emit_materialize_release_dbg(mut prog: blood.query.ClosedBundle) needs { std.os.Libc } fails { EmitFault } {
+    if !prog.has_body_store() { return }
+    let dbg_idxs: Vec<u64> = []
+    for i in 0u64..prog.units.len() {
+        if prog.units[i].is_lazy() && blood.link.is_release_dbg_unit(prog.units[i].unit) {
+            dbg_idxs.push(i)
+        }
+    }
+    if !dbg_idxs.is_empty() {
+        emit_materialize_bundle_indices(mut prog, dbg_idxs.view_of())?
+    }
+}
+
 /// Rewrites every trusted `std.dbg` unit in `prog` to return its moved value without calling
 /// `std.Show` or `std.rt.diag_write`. Fails closed with `EmitFault.Malformed` if a matched
 /// `std.dbg` unit cannot be stripped so release builds can never silently keep debug printing.
@@ -827,29 +841,29 @@ priv fn emit_prune_release_branches(mut prog: blood.query.ClosedBundle) {
     }
 }
 
-/// Moves `prog.units` out into parallel `(id, content, content_digest)` headers
+/// Moves `prog.units` out into parallel `(id, content, content_digest, lazy)` headers
 /// and `LinkUnit` bodies for in-place `blood.link` rewrite passes.
 priv fn emit_unpack_final_units(
     mut prog: blood.query.ClosedBundle,
-) -> (Vec<(blood.link.UnitId, blood.Hash, blood.Hash)>, Vec<blood.link.LinkUnit>) {
+) -> (Vec<(blood.link.UnitId, blood.Hash, blood.Hash, Option<blood.query.LazyUnitBody>)>, Vec<blood.link.LinkUnit>) {
     let old = std.mem.take(mut prog.units)
     let n = old.len()
-    let kept: Vec<(blood.link.UnitId, blood.Hash, blood.Hash)> = Vec.with_capacity(n)
+    let kept: Vec<(blood.link.UnitId, blood.Hash, blood.Hash, Option<blood.query.LazyUnitBody>)> = Vec.with_capacity(n)
     let links: Vec<blood.link.LinkUnit> = Vec.with_capacity(n)
     for fu in move old {
-        let blood.query.FinalUnit { id, content, content_digest, unit } = move fu
-        kept.push((id, content, content_digest))
+        let blood.query.FinalUnit { id, content, content_digest, unit, lazy } = move fu
+        kept.push((id, content, content_digest, move lazy))
         links.push(move unit)
     }
     (move kept, move links)
 }
 
-/// Rebuilds `prog.units` from `kept` and `links`, refreshing `content_digest`
-/// for indices in `touched` and indexing any newly appended rows past
-/// `kept.len()`. Returns the new `prog.units.len()`.
+/// Rebuilds `prog.units` from `kept` and `links`, preserving `LazyUnitBody` handles on untouched
+/// units, refreshing `content_digest` for indices in `touched`, and indexing any newly appended
+/// rows past `kept.len()`. Returns the new `prog.units.len()`.
 priv fn emit_repack_final_units(
     mut prog: blood.query.ClosedBundle,
-    kept: Vec<(blood.link.UnitId, blood.Hash, blood.Hash)>,
+    move kept: Vec<(blood.link.UnitId, blood.Hash, blood.Hash, Option<blood.query.LazyUnitBody>)>,
     move links: Vec<blood.link.LinkUnit>,
     touched: [u64],
 ) -> u64 {
@@ -863,14 +877,24 @@ priv fn emit_repack_final_units(
     let i: u64 = 0
     for lu in move links {
         if i < orig_n {
-            let digest = if dirty.get(i) {
+            let is_dirty = dirty.get(i)
+            let digest = if is_dirty {
                 blood.query.raw_unit_content_digest(lu.unit)
             } else {
                 kept[i].2
             }
-            prog.units.push(blood.query.FinalUnit {
+            let lazy_opt = if is_dirty {
+                Option<blood.query.LazyUnitBody>.None
+            } else {
+                std.mem.take(mut kept[i].3)
+            }
+            let fu = blood.query.FinalUnit {
                 id: kept[i].0, content: kept[i].1, content_digest: digest, unit: move lu,
-            })
+            }
+            if move lazy_opt is Option.Some(lb) {
+                fu.restore_lazy(move lb)
+            }
+            prog.units.push(move fu)
         } else {
             let uid = blood.link.unit_id_of(lu)
             let content = lu.id
@@ -983,9 +1007,15 @@ priv fn emit_build_direct_input_scanned_labeled_for(
     }
     let const_by_hash = Map.with_capacity<blood.Hash, blood.link.UnitId>(prog.consts.len()); for c in prog.consts { const_by_hash.insert(c.baked.def, c.id) }
     let cache = Map.new<blood.link.UnitId, ResolvedCallee>(); let collect = purpose is blood.drive_core.EmitPurpose.Release
-    // Release specialization, leaf/buffer-fact planning, and uncached scans stay eager.
-    if collect || !disk_cached { emit_materialize_all_bundle(mut prog)? }
-    if collect { emit_prepare_release_bundle(mut prog)? }
+    // Uncached scans and Wasm Release branch pruning stay eager; cached non-Wasm Release builds
+    // stream lazy `CloseBodyStore` payloads on demand.
+    if !disk_cached || (collect && compiler.target_is_wasm(target)) {
+        emit_materialize_all_bundle(mut prog)?
+    }
+    if collect {
+        emit_materialize_release_dbg(mut prog)?
+        emit_prepare_release_bundle(mut prog)?
+    }
     let path = if disk_cached { emit_scan_file_path(objs_dir, collect) } else { "" }
     let loaded = if disk_cached {
         emit_scan_file_load_verified(path)
@@ -1178,6 +1208,17 @@ priv fn emit_is_release_lto(purpose: blood.drive_core.EmitPurpose, cc: CcIdentit
 /// `LinkOrigin.Instance`/`Lifted` and cannot declare `@export`/`@c_fn`), `inst: Some`, synthetic
 /// `$$own` twins, and empty/stringless units before falling back to `blood.link.decode_unit_body`
 /// (without cloning `unit.types`) and propagating `EmitFault`.
+/// Whether `cu` is a `LinkOrigin.Plain` non-`$$own` symbol unit that may declare `@export`/`@c_fn`.
+priv fn emit_unit_may_export(cu: blood.query.FinalUnit) -> bool {
+    if !(cu.id is blood.link.UnitId.Symbol) { return false }
+    if !(cu.unit.origin is blood.link.LinkOrigin.Plain) { return false }
+    match cu.unit.symbol {
+        Option.Some(compiler.SymbolName.Public { inst: Option.None, .. }) => true
+        Option.Some(compiler.SymbolName.Private { file, inst: Option.None, .. }) => file != "$$own"
+        _ => false
+    }
+}
+
 priv fn emit_collect_export_units(prog: blood.query.ClosedBundle) -> Vec<blood.link.UnitId> fails { EmitFault } {
     let out: Vec<blood.link.UnitId> = []
     let sig_n = prog.sigs.sig_count()
@@ -1189,13 +1230,7 @@ priv fn emit_collect_export_units(prog: blood.query.ClosedBundle) -> Vec<blood.l
             }
             continue
         }
-        if !(cu.unit.origin is blood.link.LinkOrigin.Plain) { continue }
-        let may_export: bool = match cu.unit.symbol {
-            Option.Some(compiler.SymbolName.Public { inst: Option.None, .. }) => true
-            Option.Some(compiler.SymbolName.Private { file, inst: Option.None, .. }) => file != "$$own"
-            _ => false
-        }
-        if !may_export { continue }
+        if !emit_unit_may_export(cu) { continue }
         if cu.unit.unit.body.len() == 0u64 || cu.unit.unit.strings.len() == 0u64 { continue }
         let f: compiler.BirFunction = try {
             blood.link.decode_unit_body(cu.unit)?
@@ -1318,9 +1353,6 @@ priv fn emit_finish_direct_input_with(
     // merges all bitcode into one module with no ThinLTO cache, so extra shards only add overhead.
     let keep_stamps: RowStampRetention = if apple_objc { .Drop } else { row_stamps }
     let body_store = prog.take_body_store()
-    if is_rel && body_store is .Some(_) {
-        fail EmitFault.BodyGap { item: "closed bundle", reason: "release emit requires materialized unit bodies" }
-    }
     let (fn_units, shards, shared_rt, fn_rows, dep_idx, save_stamps) = emit_build_fn_shards(
         move prog, move all_refs, move label_by_id, flags, table, rt_key, const_digests,
         entry_unit.key, purpose, shard_hints, workers, keep_rows, move cached_stamps,

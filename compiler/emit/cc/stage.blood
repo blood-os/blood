@@ -39,11 +39,31 @@ priv fn emit_cc_argv(cc_path: str, cc: CcIdentity, ll_path: str, tmp_obj: str, r
     argv
 }
 
-/// Verifies one unit's `bytes_hex` against `u.ir` and computes its tiered opt level
-/// (`(bytes_ok, opt_level)`) without touching non-`shareable` services.
+priv fn emit_plan_ir_file(plan: EmitPlan, idx: u64) -> Option<str> {
+    if idx < plan.ir_files.len() { plan.ir_files[idx].clone() } else { .None }
+}
+
+priv fn emit_plan_ir_len(plan: EmitPlan, idx: u64) -> u64 {
+    if idx < plan.ir_lens.len() && plan.ir_lens[idx] > 0u64 { plan.ir_lens[idx] } else { plan.units[idx].ir.len }
+}
+
+/// Verifies one unit's `bytes_hex` against `u.ir` (or its spilled `.ll` file) and computes its
+/// tiered opt level (`(bytes_ok, opt_level)`) without touching non-`shareable` services.
 priv fn emit_stage_scan_unit(u: EmittedUnit, is_libllvm: bool, plan_level: i32) -> (bool, i32) {
     if u.bytes_hex != emit_bytes_hex(u.ir) { return (false, 0i32) }
     (true, emit_unit_opt_level_for(u, is_libllvm, plan_level))
+}
+
+priv fn emit_stage_scan_unit_spilled(u: EmittedUnit, ir_file: Option<str>, is_libllvm: bool, plan_level: i32) -> (bool, i32) {
+    match ir_file {
+        .None => emit_stage_scan_unit(u, is_libllvm, plan_level)
+        .Some(path) => {
+            let text_res = provide { std.os.Libc } { try emit_read_spilled_ir(path) }
+            let .Ok(text) = move text_res else { return (false, 0i32) }
+            if u.bytes_hex != emit_bytes_hex(text) { return (false, 0i32) }
+            (true, emit_unit_opt_level_for_ir(u.name, text, is_libllvm, plan_level))
+        }
+    }
 }
 
 /// Return the eligible portable backing-object spec when `backing_objs` is present and the build
@@ -100,10 +120,19 @@ priv fn emit_stage_jobs(
     let scans: Vec<(bool, i32)> = if n > 1u64 {
         let is_libllvm: bool = cfg.cc.backend is CcBackend.LibLlvm
         let plan_level: i32 = emit_llvm_options(cfg.cc).level
-        let out: Vec<(bool, i32)> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-            std.tasks.par_map(plan.units.view_of(), |u: EmittedUnit| -> (bool, i32) {
-                emit_stage_scan_unit(u, is_libllvm, plan_level)
-            })
+        let out: Vec<(bool, i32)> = if plan.ir_files.is_empty() {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_map(plan.units.view_of(), |u: EmittedUnit| -> (bool, i32) {
+                    emit_stage_scan_unit(u, is_libllvm, plan_level)
+                })
+            }
+        } else {
+            let idxs: Vec<u64> = [k for k: u64 in 0..n]
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_map(idxs.view_of(), |k: u64| -> (bool, i32) {
+                    emit_stage_scan_unit_spilled(plan.units[k], emit_plan_ir_file(plan, k), is_libllvm, plan_level)
+                })
+            }
         }
         for i: u64 in 0..out.len() {
             if !out[i].0 {
@@ -117,8 +146,15 @@ priv fn emit_stage_jobs(
     }
     for i: u64 in 0..n {
         let u = plan.units[i]
-        if n <= 1u64 && u.bytes_hex != emit_bytes_hex(u.ir) {
-            fail EmitFault.StoreCorrupt { what: "unit bytes_hex mismatch: ${u.name}", at: i }
+        let ir_file = emit_plan_ir_file(plan, i)
+        if n <= 1u64 {
+            let check_text = match ir_file {
+                .Some(p) => emit_read_spilled_ir(p)?
+                .None => u.ir.clone()
+            }
+            if u.bytes_hex != emit_bytes_hex(check_text) {
+                fail EmitFault.StoreCorrupt { what: "unit bytes_hex mismatch: ${u.name}", at: i }
+            }
         }
         let key_hash = blood.Hash.of_def(emit_obj_key(cfg.cc, u.bytes_hex))
         if !st.seen.insert(key_hash) { continue }
@@ -187,9 +223,25 @@ priv fn emit_stage_jobs(
         } else {
             .None
         }
-        let stage_level: i32 = if n > 1u64 { scans[i].1 } else { emit_unit_opt_level(u, cfg.cc) }
-        let unit_ir = compiler.lower_bare_tls_ir(u.ir, cfg.cc.target)
+        let stage_level: i32 = if n > 1u64 {
+            scans[i].1
+        } else {
+            match ir_file {
+                .Some(p) => {
+                    let t = emit_read_spilled_ir(p)?
+                    emit_unit_opt_level_for_ir(u.name, t, cfg.cc.backend is CcBackend.LibLlvm, emit_llvm_options(cfg.cc).level)
+                }
+                .None => emit_unit_opt_level(u, cfg.cc)
+            }
+        }
+        let job_size: u64 = emit_plan_ir_len(plan, i)
         let tmp_ll: str = if write_ll {
+            let src_ir: str = match ir_file {
+                .Some(p) => emit_read_spilled_ir(p)?
+                .None => u.ir.clone()
+            }
+            let unit_ir = compiler.lower_bare_tls_ir(src_ir, cfg.cc.target)
+            job_size = unit_ir.len
             if !dir_ready {
                 stage_dir = match stage_root {
                     .Some(d) => emit_make_stage_dir(d, pid, nonce)?
@@ -213,7 +265,7 @@ priv fn emit_stage_jobs(
         } else {
             ""
         }
-        st.jobs.push(CcJob { unit: i, ll: tmp_ll, obj, obj_name, cached: cached_opt, label: u.name.clone(), size: unit_ir.len, level: stage_level, remarks: remarks_path })
+        st.jobs.push(CcJob { unit: i, ll: tmp_ll, obj, obj_name, cached: cached_opt, label: u.name.clone(), size: job_size, level: stage_level, remarks: remarks_path })
     }
     st
 }
@@ -469,6 +521,8 @@ pub struct CompileObjectsResult {
     /// Aggregated PGO staleness findings from this batch's notes; empty unless the compile used a
     /// Clang `-fprofile-use=` identity.
     pub pgo: PgoReport = PgoReport {}
+    /// IR bytes already tallied and released during streaming in-process compilation.
+    pub released_ir: u64 = 0u64
 }
 
 /// On POSIX, removes any `obj_digests` entry whose owned scratch object is no longer a
@@ -513,15 +567,29 @@ priv fn compile_objects_keeping(plan: EmitPlan, cfg: EmitConfig, objs_dir: str, 
     compile_objects_backed(plan, cfg, objs_dir, keep_stage, Option.None)?
 }
 
-priv fn compile_objects_backed(
+priv struct CompileSetup {
+    priv st: CcStage
+    priv host_write: HostObjWrite
+    priv stage_dir: str
+    priv in_process: bool
+    priv eff_cc: str
+    priv cc_target: Option<blood.drive_core.Target>
+    priv pgo_builder: PgoReportBuilder
+    priv pid: i32
+    priv nonce: u64
+    priv host_pub: Option<str>
+    priv total: u64
+}
+
+priv fn emit_compile_prepare(
     plan: EmitPlan,
     cfg: EmitConfig,
     objs_dir: str,
     keep_stage: bool,
     backing_objs: Option<str>,
-    host_publish: HostPublish = .FromConfig,
-    stage_root: Option<str> = .None,
-) -> CompileObjectsResult needs { std.os.Libc } fails { EmitFault } {
+    host_publish: HostPublish,
+    stage_root: Option<str>,
+) -> CompileSetup needs { std.os.Libc } fails { EmitFault } {
     let started = std.rt.monotonic_ns()
     let objs_fd: std.os.DirFd = emit_ensure_real_dir(objs_dir)?
     defer std.os.DirFd.close_quiet(move objs_fd)
@@ -587,24 +655,151 @@ priv fn compile_objects_backed(
     )?
     let total = st.jobs.len()
     blood.drive_core.test_phase_trace("clang_stage jobs=$total reused=${st.reused}", started)
-    if total == 0 {
-        return CompileObjectsResult {
-            compiled: 0u64, reused: st.reused, local_hits: st.local_hits,
-            backing_hits: st.backing_hits, host_hits: st.host_hits, host_misses: st.host_misses,
-            backing_paths: move st.backing_paths, host_paths: move st.host_paths,
-            pgo: PgoReportBuilder.finish(move pgo_builder),
-        }
-    }
     let any_host_job = for job in st.jobs {
         if job.cached is .Some { break true }
     } else { false }
-    let host_write: HostObjWrite = if any_host_job
+    let host_write: HostObjWrite = if total > 0u64 && any_host_job
         && host_pub_cfg is .Some((d, replace))
         && emit_host_pub_dir_ready(d) {
         .Host { replace }
     } else {
         .LocalOnly
     }
+    CompileSetup {
+        st, host_write, stage_dir, in_process, eff_cc, cc_target, pgo_builder, pid, nonce, host_pub, total,
+    }
+}
+
+priv fn emit_compile_empty_result(move st: CcStage, move pgo_builder: PgoReportBuilder) -> CompileObjectsResult {
+    CompileObjectsResult {
+        compiled: 0u64, reused: st.reused, local_hits: st.local_hits,
+        backing_hits: st.backing_hits, host_hits: st.host_hits, host_misses: st.host_misses,
+        backing_paths: move st.backing_paths, host_paths: move st.host_paths,
+        pgo: PgoReportBuilder.finish(move pgo_builder),
+    }
+}
+
+priv fn compile_objects_backed(
+    plan: EmitPlan,
+    cfg: EmitConfig,
+    objs_dir: str,
+    keep_stage: bool,
+    backing_objs: Option<str>,
+    host_publish: HostPublish = .FromConfig,
+    stage_root: Option<str> = .None,
+) -> CompileObjectsResult needs { std.os.Libc } fails { EmitFault } {
+    let setup = emit_compile_prepare(plan, cfg, objs_dir, keep_stage, backing_objs, host_publish, stage_root)?
+    if setup.total == 0u64 { return emit_compile_empty_result(move setup.st, move setup.pgo_builder) }
+    emit_compile_finish_buffered(plan, cfg, objs_dir, keep_stage, move setup)?
+}
+
+priv fn compile_objects_streaming(
+    mut plan: EmitPlan,
+    cfg: EmitConfig,
+    objs_dir: str,
+    keep_stage: bool,
+    backing_objs: Option<str>,
+    host_publish: HostPublish,
+    stage_root: Option<str>,
+    keep_ir: bool,
+) -> CompileObjectsResult needs { std.os.Libc } fails { EmitFault } {
+    let setup = emit_compile_prepare(plan, cfg, objs_dir, keep_stage, backing_objs, host_publish, stage_root)?
+    if setup.total == 0u64 { return emit_compile_empty_result(move setup.st, move setup.pgo_builder) }
+    if setup.in_process && !keep_ir {
+        let CompileSetup { st, host_write, stage_dir, pgo_builder, total, .. } = move setup
+        let cc_start_ns = blood.drive_core.clock_now_ns()
+        let released_ir: u64 = 0u64
+        for k: u64 in 0..plan.units.len() { released_ir += emit_plan_ir_len(plan, k) }
+        let job_irs: Vec<str> = Vec.with_capacity(total)
+        let specs: Vec<LlvmStreamSpec> = Vec.with_capacity(total)
+        for j: u64 in 0..total {
+            let job = st.jobs[j].clone()
+            let u_idx = job.unit
+            let level = job.level
+            let label = job.label.clone()
+            let ir_file = emit_plan_ir_file(plan, u_idx)
+            let ir_len = emit_plan_ir_len(plan, u_idx)
+            let ir = if ir_file is .Some(_) {
+                ""
+            } else {
+                std.mem.replace<str>(mut plan.units[u_idx].ir, "")
+            }
+            job_irs.push(move ir)
+            specs.push(LlvmStreamSpec {
+                bytes_hex: plan.units[u_idx].bytes_hex.clone(),
+                job,
+                level,
+                ir_len,
+                label,
+                ir_file,
+            })
+        }
+        // Drop any remaining IR from reused or duplicate units before libLLVM allocates.
+        for k: u64 in 0..plan.units.len() {
+            if plan.units[k].ir.len != 0u64 { plan.units[k].ir = "" }
+        }
+        let tiles: Vec<LlvmStreamTile> = try {
+            let l = libllvm_load()?
+            let o = emit_llvm_options(cfg.cc)
+            libllvm_compile_and_write_tiered(l, move job_irs, specs.view_of(), host_write, o)?
+        } catch {
+            LlvmFault { msg } => {
+                emit_finish_stage(stage_dir, keep_stage)
+                fail EmitFault.CcFailed { at: st.jobs[0].label.clone(), exit: 1u32, stderr: msg }
+            }
+        }
+        // Preserve strict lowest-index fault precedence: compile errors first, then write errors.
+        for j: u64 in 0..total {
+            if tiles[j] is LlvmStreamTile.CompileErr { msg } {
+                emit_finish_stage(stage_dir, keep_stage)
+                fail EmitFault.CcFailed { at: st.jobs[j].label.clone(), exit: 1u32, stderr: msg.clone() }
+            }
+        }
+        let obj_digests: Map<str, (u64, blood.Hash)> = Map.with_capacity(total)
+        let owned: Vec<bool> = Vec.filled<bool>(total, false)
+        for j: u64 in 0..total {
+            match tiles[j] {
+                LlvmStreamTile.Ok { bytes_len, write } => {
+                    if write.in_host && st.jobs[j].cached is .Some(cp) {
+                        st.host_paths.insert(st.jobs[j].obj_name.clone(), cp.clone())
+                    }
+                    if write.digest is .Some(dig) {
+                        obj_digests.insert(st.jobs[j].obj_name.clone(), (bytes_len, dig))
+                        owned[j] = true
+                    }
+                }
+                LlvmStreamTile.WriteErr { fault } => {
+                    emit_finish_stage(stage_dir, keep_stage)
+                    fail fault.clone()
+                }
+                LlvmStreamTile.CompileErr { .. } => ()
+            }
+        }
+        let cc_ns = blood.drive_core.profile_since_ns(cc_start_ns, blood.drive_core.clock_now_ns())
+        if host_write is .Host { .. } {
+            emit_drop_shared_obj_digests(st.jobs, owned, mut obj_digests, st.host_paths)
+        }
+        emit_finish_stage(stage_dir, keep_stage)
+        return CompileObjectsResult {
+            compiled: total, cc_start_ns, cc_ns, reused: st.reused, local_hits: st.local_hits,
+            backing_hits: st.backing_hits, host_hits: st.host_hits, host_misses: st.host_misses,
+            staged_dir: stage_dir, obj_digests, backing_paths: move st.backing_paths,
+            host_paths: move st.host_paths, pgo: PgoReportBuilder.finish(move pgo_builder),
+            released_ir,
+        }
+    }
+    emit_compile_finish_buffered(plan, cfg, objs_dir, keep_stage, move setup)?
+}
+
+priv fn emit_compile_finish_buffered(
+    plan: EmitPlan,
+    cfg: EmitConfig,
+    objs_dir: str,
+    keep_stage: bool,
+    move setup: CompileSetup,
+) -> CompileObjectsResult needs { std.os.Libc } fails { EmitFault } {
+    let CompileSetup { st, host_write, stage_dir, in_process, eff_cc, cc_target, pgo_builder, pid, nonce, host_pub, total } = move setup
+    let pgo_use = cc_is_pgo_use(cfg.cc)
     if in_process {
         let cc_start_ns = blood.drive_core.clock_now_ns()
         let raw: Vec<LlvmEmitResult> = try {

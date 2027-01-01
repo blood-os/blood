@@ -272,6 +272,162 @@ pub fn emit_direct_cold_plan(plan: ShardPlan, mut inp: DirectEmitInput, skip_emp
     emit_direct_cold_plan_with(plan, mut inp, skip_empty_glue, true)?
 }
 
+/// Pre-sealed glue and receipt specs produced by [[emit_direct_cold_plan_receipt]], keeping zero
+/// uncompressed `DirectBuiltShard.glue_defs` live across side-shard rendering or compilation.
+priv struct DirectColdReceipt {
+    priv plan: EmitPlan
+    priv built_at: Map<ShardBucket, u64>
+    priv presealed: Option<SealedBuiltGlue>
+    priv spec_of: Vec<Option<blood.Hash>>
+    priv refs_agree: bool
+}
+
+/// Cold receipt assembly: seals each function shard's glue bundle and frees raw glue bodies before
+/// rendering side shards, and computes `spec_of` directly from the sorted glue buckets without
+/// rebuilding `pool.defs`.
+priv fn emit_direct_cold_plan_receipt(
+    plan: ShardPlan,
+    mut inp: DirectEmitInput,
+    emitter: compiler.UnitEmitterId,
+    locate: compiler.LocateMode,
+    keep_evidence: bool,
+    ir_spill_dir: Option<str> = .None,
+) -> DirectColdReceipt fails { EmitFault } {
+    if inp.sanitizer.is_enabled() {
+        inp.table.emitter = compiler.unit_emitter_id_sanitizer(inp.table.emitter, inp.sanitizer)
+    }
+    let taken_leaves: Option<ReleaseLeafPlan> = std.mem.replace<Option<ReleaseLeafPlan>>(mut inp.leaf_plan, Option.None)
+    let leaves: Option<ReleaseLeafPlan> = if inp.purpose is blood.drive_core.EmitPurpose.Release {
+        Option.Some { value: match taken_leaves {
+            Option.Some { value: rlp } => rlp
+            Option.None => emit_direct_plan_release_leaves(plan, mut inp)?
+        } }
+    } else { Option.None }
+    emit_release_prep_inputs(mut inp)
+    let fn_idxs: Vec<u64> = []
+    for i: u64 in 0..plan.shards.len() {
+        if plan.shards[i].kind is ShardKind.FnShard { .. } { fn_idxs.push(i) }
+    }
+    let (built, wave_glue): (Vec<DirectBuiltShard>, WaveGlueResult) = if fn_idxs.len() == 0u64 {
+        inp.fn_units = Map.new()
+        leaves = Option.None
+        inp.table = emit_empty_frozen_table(inp.table)
+        (Vec.new<DirectBuiltShard>(), WaveGlueResult {})
+    } else {
+        emit_direct_run_fn_specs_take_folded(
+            mut inp.table, plan.shards, fn_idxs, mut inp.fn_units, mut leaves,
+            inp.locate, inp.sanitizer, direct_emit_opt_mode(inp.cc), inp.workers,
+            .Cold { seal: keep_evidence }, ir_spill_dir,
+        )?
+    }
+    let WaveGlueResult { pool, refs: glue_keys, presealed, refs_agree, .. } = move wave_glue
+    let n_built = built.len()
+    let fns = Map.with_capacity<ShardBucket, EmittedUnit>(n_built)
+    let fn_spills = Map.with_capacity<ShardBucket, (Option<str>, u64)>(n_built)
+    let renders: u64 = 0
+    let built_at = Map.with_capacity<ShardBucket, u64>(n_built)
+    let bi: u64 = n_built
+    while built.len() > 0 {
+        let b = built.pop() ?? break
+        bi -= 1u64
+        renders += b.renders
+        let ir = std.mem.replace<str>(mut b.ir, "")
+        let bucket = b.bucket
+        if b.ir_file is .Some(_) {
+            fn_spills.insert(bucket, (move b.ir_file, b.ir_len))
+        }
+        fns.insert(bucket, EmittedUnit { name: b.name.clone(), ir: move ir, key: b.key, bytes_hex: b.bytes_hex.clone(), shared: [] })
+        if keep_evidence {
+            built_at.insert(bucket, bi)
+        }
+    }
+    let total_defs = pool.defs.len()
+    let glue_cap = total_defs / EMIT_GLUE_SHARD_COUNT.to_u64()
+    let glue: Vec<Vec<compiler.IrGlueDef>> = [Vec.with_capacity<compiler.IrGlueDef>(glue_cap) for _i in 0..EMIT_GLUE_SHARD_COUNT.to_u64()]
+    if total_defs > 0u64 {
+        let drained = std.mem.replace<Map<str, compiler.IrGlueDef>>(mut pool.defs, Map.new())
+        let entries = Map.into_entries(move drained)
+        for entry in move entries {
+            let (sym, def) = move entry
+            glue[compiler.shard_index(sym, EMIT_GLUE_SHARD_COUNT).to_u64()].push(move def)
+        }
+        emit_sort_glue_buckets(mut glue, total_defs, inp.workers)
+    }
+    let glue_specs = emit_receipt_glue_specs_from_buckets(
+        plan.shards, glue_keys, glue, pool.types, pool.decls, pool.attrs,
+        plan.target, emitter, locate,
+    )
+    let spec_of: Vec<Option<blood.Hash>> = [emit_receipt_cold_spec(s.kind, s.spec_digest, glue_specs) for s in plan.shards]
+    glue_specs = Map.new()
+    glue_keys = Map.new()
+    let side_at = emit_cold_side_at(plan.shards, glue, inp.const_units, inp.pending, false)
+    let side = emit_cold_side_units(plan.shards, side_at, glue, pool, inp.pending, inp.rt_unit.key, plan.target, inp.table.emitter)
+    assert side.len() == side_at.len()
+    side_at.reverse()
+    side.reverse()
+    // Release pooled glue definitions and support tables right after side shards finish rendering.
+    glue = []
+    pool = GluePool {}
+    let fresh = inp.pending is Option.Some { .. }
+    let units: Vec<EmittedUnit> = Vec.with_capacity(plan.shards.len())
+    let has_spills = !fn_spills.is_empty()
+    let ir_files: Vec<Option<str>> = if has_spills { Vec.with_capacity(plan.shards.len()) } else { [] }
+    let ir_lens: Vec<u64> = if has_spills { Vec.with_capacity(plan.shards.len()) } else { [] }
+    for plan_idx: u64 in 0..plan.shards.len() {
+        let spec = plan.shards[plan_idx]
+        match spec.kind {
+            .FnShard { bucket } => {
+                units.push(fns.remove(bucket) ?? fail EmitFault.BodyGap { item: "shard_${bucket.label()}", reason: "missing built shard" })
+                if has_spills {
+                    match fn_spills.remove(bucket) {
+                        .Some((fp, flen)) => { ir_files.push(move fp); ir_lens.push(flen) }
+                        .None => { ir_files.push(.None); ir_lens.push(0u64) }
+                    }
+                }
+            }
+            .ConstShard { bucket } => {
+                match inp.const_units.get_view(bucket) {
+                    Option.Some { value: ready } => {
+                        if ready.len() != 1u64 { fail EmitFault.BodyGap { item: "const_shard_${bucket}", reason: "rendered const shard holds ${ready.len()} units" } }
+                        units.push(ready[0].clone())
+                    }
+                    Option.None => {
+                        if !fresh { fail EmitFault.BodyGap { item: "shards", reason: "missing fresh runtime and constants" } }
+                        units.push(emit_cold_side_next_at(mut side_at, mut side, plan_idx)?)
+                    }
+                }
+                if has_spills { ir_files.push(.None); ir_lens.push(0u64) }
+            }
+            .RtShard => {
+                if !fresh { fail EmitFault.BodyGap { item: "shards", reason: "missing fresh runtime and constants" } }
+                units.push(emit_cold_side_next_at(mut side_at, mut side, plan_idx)?)
+                if has_spills { ir_files.push(.None); ir_lens.push(0u64) }
+            }
+            .GlueShard { bucket } => {
+                if bucket.to_u32() >= EMIT_GLUE_SHARD_COUNT {
+                    fail EmitFault.BodyGap { item: "glue_shard_${bucket}", reason: "glue bucket out of range" }
+                }
+                if emit_cold_side_eligible(spec, glue, inp.const_units, fresh, false) {
+                    units.push(emit_cold_side_next_at(mut side_at, mut side, plan_idx)?)
+                    if has_spills { ir_files.push(.None); ir_lens.push(0u64) }
+                }
+            }
+            .EntryShard => {
+                units.push(inp.entry_unit.clone())
+                if has_spills { ir_files.push(.None); ir_lens.push(0u64) }
+            }
+        }
+    }
+    assert side_at.len() == 0u64 && side.len() == 0u64
+    DirectColdReceipt {
+        plan: EmitPlan { target: plan.target.clone(), renders, units, hits: 0, ir_files, ir_lens },
+        built_at,
+        presealed,
+        spec_of,
+        refs_agree,
+    }
+}
+
 priv fn emit_direct_cold_plan_with(plan: ShardPlan, mut inp: DirectEmitInput, skip_empty_glue: bool, keep_built: bool) -> (EmitPlan, Vec<DirectBuiltShard>, DirectColdGlue) fails { EmitFault } {
     if inp.sanitizer.is_enabled() {
         inp.table.emitter = compiler.unit_emitter_id_sanitizer(inp.table.emitter, inp.sanitizer)
@@ -746,7 +902,7 @@ pub fn emit_closed_shards(plan: ShardPlan, mut inp: DirectEmitInput, receipts: O
 /// and borrows `sources` lazily, attaching `UnitSource` only to missed function buckets (and
 /// their release leaves) on the partial path, or to all units before a cold or bypassed emit.
 /// Callers passing a non-empty `sources` map must leave every unit's `source` as `Option.None`.
-priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInput, receipts: ObjectReceipts, sources: EmitSources) -> DirectEmitResult needs { std.os.Libc, UnitSourceLoader } fails { EmitFault } {
+priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInput, receipts: ObjectReceipts, move sources: EmitSources) -> DirectEmitResult needs { std.os.Libc, UnitSourceLoader } fails { EmitFault } {
     let sanitized = inp.sanitizer.is_enabled()
     let plain_cc = if sanitized {
         if inp.cc.backend is CcBackend.LibLlvm {
@@ -787,9 +943,6 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
             }
         }
     }
-    if inp.purpose is blood.drive_core.EmitPurpose.Release {
-        emit_materialize_all_fn_units(mut inp)?
-    }
     let t_leaves = std.rt.monotonic_ns()
     let taken_leaf_plan: Option<ReleaseLeafPlan> = std.mem.replace<Option<ReleaseLeafPlan>>(mut inp.leaf_plan, Option.None)
     let release_leaves: Option<ReleaseLeafPlan> = match inp.purpose {
@@ -822,7 +975,9 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
     let hist_save = if bypass { ShardHistorySave.Skip } else { ShardHistorySave.IfAbsent }
     let host_corrupt = false
     if !bypass {
-        match emit_receipt_prepare_partial_with(folded, mut inp, receipts, scope, mut release_leaves, history, mut hist_save, mut bd, mut host_corrupt, sources)? {
+        let ir_spill_dir: Option<str> = .None
+        defer { if ir_spill_dir is .Some(d) { std.os.remove_all(d) ?? () } }
+        match emit_receipt_prepare_partial_spilling(folded, mut inp, receipts, scope, mut release_leaves, history, mut hist_save, mut bd, mut host_corrupt, sources, mut ir_spill_dir)? {
             Option.Some { value: ReceiptPartialPlan.Done { result } } => {
                 emit_release_leaves_free_predecoded(mut release_leaves, inp.workers)
                 let res = result
@@ -833,7 +988,9 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
                 inp.leaf_plan = std.mem.replace<Option<ReleaseLeafPlan>>(mut release_leaves, Option.None)
                 folded.shards = []
                 folded.target = ""
+                sources = EmitSources.Attached
                 emit_release_direct_input(mut inp)
+                if blood.query.release_should_trim(std.perf.rss_bytes()) { let _ = std.rt.trim_heap() }
                 emit_history_commit(move hist_save, history, mut res.breakdown)
                 return res
             }
@@ -844,6 +1001,7 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
                 inp.leaf_plan = std.mem.replace<Option<ReleaseLeafPlan>>(mut release_leaves, Option.None)
                 folded.shards = []
                 folded.target = ""
+                sources = EmitSources.Attached
                 emit_release_direct_input(mut inp)
                 let res = emit_receipt_finish_partial(move work, receipts, scope, plain_cc, sanitized, mut bd)?
                 res.leaves = leaves
@@ -854,8 +1012,10 @@ priv fn emit_closed_shards_in_place(move plan: ShardPlan, mut inp: DirectEmitInp
         }
         emit_history_prepare_save(mut hist_save, history, folded.shards, inp.fn_units, inp.workers)
     }
+    emit_materialize_all_leaf_pool(mut release_leaves, mut inp)?
     emit_materialize_all_fn_units(mut inp)?
     emit_attach_all_sources(mut inp, mut release_leaves, sources)?
+    sources = EmitSources.Attached
     inp.leaf_plan = release_leaves
     let cold = emit_receipt_cold(folded, mut inp, receipts, scope, !bypass, plain_cc, sanitized, host_corrupt)?
     cold.leaves = leaves

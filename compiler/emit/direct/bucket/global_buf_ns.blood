@@ -469,3 +469,458 @@ priv fn emit_buf_collect_ns_finals(
     }
     guards
 }
+
+priv fn emit_buf_fn_value_range_streaming(
+    all: [DirectFnUnit],
+    cands: [u64],
+    ref_idxs: Vec<Vec<u32>>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+    w_order: Vec<u64>,
+    span: ChunkSpan,
+    seed_ns: Map<blood.link.UnitId, u64>,
+    seed_ns_arr: [u64],
+) -> Result<Vec<(u64, Vec<blood.link.UnitId>)>, EmitFault> {
+    let out: Vec<(u64, Vec<blood.link.UnitId>)> = []
+    for pos in span.start.to_u64()..span.end.to_u64() {
+        let i = cands[w_order[pos]]
+        let fu = all[i]
+        let dec = match (try emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)) {
+            Result.Ok(v) => v
+            Result.Err(error) => return Result.Err(error)
+        }
+        let tids = emit_buf_seeded_fn_values(dec, ref_idxs[i].view_of(), seed_ns, seed_ns_arr)
+        if tids.len() > 0u64 { out.push((i, tids)) }
+    }
+    Result.Ok(out)
+}
+
+priv fn emit_buf_drop_fn_value_seeds_streaming(
+    all: [DirectFnUnit],
+    cands: [u64],
+    ref_idxs: Vec<Vec<u32>>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+    seed_ns: Map<blood.link.UnitId, u64>,
+    seed_ns_arr: [u64],
+    w_n: u64,
+    mut ns: Map<blood.link.UnitId, u64>,
+    mut sensitive_flag: Vec<bool>,
+) -> Set<blood.link.UnitId> fails { EmitFault } {
+    let has_fn_val = Set.new<blood.link.UnitId>()
+    if cands.len == 0u64 { return has_fn_val }
+    if w_n <= 1u64 || cands.len < 64u64 || std.perf.steps() != 0u64 {
+        for i in cands {
+            let fu = all[i]
+            let dec = emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)?
+            for tid in emit_buf_seeded_fn_values(dec, ref_idxs[i].view_of(), seed_ns, seed_ns_arr) {
+                ns.insert(tid, 0u64); has_fn_val.insert(tid); sensitive_flag[i] = true
+            }
+        }
+        return has_fn_val
+    }
+    let weights: Vec<u64> = [all[i].unit.body.len() + 256u64 for i in cands]
+    let (w_order, spans) = partition_weighted(weights, w_n)
+    let vals = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Result<Vec<(u64, Vec<blood.link.UnitId>)>, EmitFault> {
+            emit_buf_fn_value_range_streaming(
+                all, cands, ref_idxs, rt_by_name, w_order, span, seed_ns, seed_ns_arr,
+            )
+        })
+    }
+    for oc in move vals {
+        match oc {
+            Result.Ok(part) => {
+                for (i, tids) in part {
+                    for tid in tids { ns.insert(tid, 0u64); has_fn_val.insert(tid); () }
+                    sensitive_flag[i] = true
+                }
+            }
+            Result.Err(error) => fail error
+        }
+    }
+    has_fn_val
+}
+
+priv fn emit_buf_ns_init_range_streaming(
+    all: [DirectFnUnit],
+    cands: [u64],
+    ref_idxs: Vec<Vec<u32>>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+    no_buf_noms: Set<blood.link.LayoutId>,
+    w_order: Vec<u64>,
+    span: ChunkSpan,
+    seed_ns_arr: [u64],
+    ns_arr: [u64],
+    clean_arr: [u64],
+) -> Result<(Vec<(u64, u64, Vec<u32>)>, Vec<(u64, u64)>), EmitFault> {
+    let rows: Vec<(u64, u64, Vec<u32>)> = []
+    let local = Map.new<u64, u64>()
+    for pos in span.start.to_u64()..span.end.to_u64() {
+        let i = cands[w_order[pos]]
+        let ridx = ref_idxs[i].view_of()
+        let fu = all[i]
+        let dec = match (try emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)) {
+            Result.Ok(v) => v
+            Result.Err(error) => return Result.Err(error)
+        }
+        let no_buf = emit_ref_no_buf(dec.refs.view_of(), no_buf_noms)
+        let defs = compiler.buf_fresh_defs(dec.function)
+        let own = ns_arr[i]
+        let roots = compiler.buf_never_static_roots_dense(dec.function, dec.types.view_of(), no_buf.view_of(), own, defs, ridx, clean_arr)
+        if emit_buf_scan_ns_calls_idx(dec, ridx, seed_ns_arr, ns_arr, roots, mut local) {
+            rows.push((i, own, move roots))
+        }
+    }
+    let ks = local.keys_view(); let ms = local.values_view()
+    let pairs: Vec<(u64, u64)> = [(ks[k], ms[k]) for k in 0..ks.len()]
+    Result.Ok((rows, pairs))
+}
+
+priv fn emit_buf_collect_ns_sites_streaming(
+    all: [DirectFnUnit],
+    ids: Vec<blood.link.UnitId>,
+    cands: [u64],
+    ref_idxs: Vec<Vec<u32>>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+    no_buf_noms: Set<blood.link.LayoutId>,
+    masks: BufNsMasks,
+    seed_ns_len: u64,
+    w_n: u64,
+) -> BufNsState fails { EmitFault } {
+    let seed_ns_arr = masks.seed_ns_arr
+    let ns_arr = masks.ns_arr
+    let clean_arr = masks.clean_arr
+    let n = all.len
+    let has_cand_call: Vec<bool> = Vec.filled(n, false)
+    let init_own: Vec<u64> = Vec.filled(n, 0u64)
+    let init_roots: Vec<Vec<u32>> = [Vec.new<u32>() for _i in 0..n]
+    let sites = Map.with_capacity<blood.link.UnitId, u64>(seed_ns_len)
+    if cands.len == 0u64 {
+        return BufNsState { has_cand_call, init_own, init_roots, sites }
+    }
+    if w_n <= 1u64 || cands.len < 64u64 || std.perf.steps() != 0u64 {
+        let local = Map.with_capacity<u64, u64>(seed_ns_len)
+        for i in cands {
+            let ridx = ref_idxs[i].view_of()
+            let fu = all[i]
+            let dec = emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)?
+            let no_buf = emit_ref_no_buf(dec.refs.view_of(), no_buf_noms)
+            let defs = compiler.buf_fresh_defs(dec.function)
+            let own = ns_arr[i]
+            let roots = compiler.buf_never_static_roots_dense(dec.function, dec.types.view_of(), no_buf.view_of(), own, defs, ridx, clean_arr)
+            if emit_buf_scan_ns_calls_idx(dec, ridx, seed_ns_arr, ns_arr, roots, mut local) {
+                has_cand_call[i] = true; init_own[i] = own; init_roots[i] = move roots
+            }
+        }
+        let ks = local.keys_view(); let ms = local.values_view()
+        for k in 0..ks.len() { sites.insert(ids[ks[k]], ms[k]) }
+        return BufNsState { has_cand_call, init_own, init_roots, sites }
+    }
+    let weights: Vec<u64> = [all[i].unit.body.len() + 256u64 for i in cands]
+    let (w_order, spans) = partition_weighted(weights, w_n)
+    let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Result<(Vec<(u64, u64, Vec<u32>)>, Vec<(u64, u64)>), EmitFault> {
+            emit_buf_ns_init_range_streaming(
+                all, cands, ref_idxs, rt_by_name, no_buf_noms, w_order, span,
+                seed_ns_arr, ns_arr, clean_arr,
+            )
+        })
+    }
+    for oc in move parts {
+        match oc {
+            Result.Ok(part) => {
+                let (rows, pairs) = move part
+                for row in move rows {
+                    let (i, own, roots) = move row
+                    has_cand_call[i] = true; init_own[i] = own; init_roots[i] = move roots
+                }
+                for (ti, m) in pairs {
+                    if ns_arr[ti] != 0u64 {
+                        emit_buf_and_site(mut sites, ids[ti], m)
+                    }
+                }
+            }
+            Result.Err(error) => fail error
+        }
+    }
+    BufNsState { has_cand_call, init_own, init_roots, sites }
+}
+
+priv fn emit_buf_propagate_ns_range_streaming(
+    all: [DirectFnUnit],
+    ref_idxs: Vec<Vec<u32>>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+    no_buf_noms: Set<blood.link.LayoutId>,
+    clean_arr: [u64],
+    ns_arr: [u64],
+    wave: Vec<u64>,
+    w_order: Vec<u64>,
+    span: ChunkSpan,
+) -> Result<(Vec<(u64, u64, Vec<u32>)>, Vec<(u64, u64)>), EmitFault> {
+    let start = span.start.to_u64()
+    let end = span.end.to_u64()
+    let updated: Vec<(u64, u64, Vec<u32>)> = Vec.with_capacity(end - start)
+    let drops = Map.new<u64, u64>()
+    for pos in start..end {
+        let ci = wave[w_order[pos]]
+        let fu = all[ci]
+        let dec = match (try emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)) {
+            Result.Ok(v) => v
+            Result.Err(error) => return Result.Err(error)
+        }
+        let no_buf = emit_ref_no_buf(dec.refs.view_of(), no_buf_noms)
+        let defs = compiler.buf_fresh_defs(dec.function)
+        let own = ns_arr[ci]
+        let ridx = ref_idxs[ci].view_of()
+        let roots = compiler.buf_never_static_roots_dense(dec.function, dec.types.view_of(), no_buf.view_of(), own, defs, ridx, clean_arr)
+        for bl in dec.function.blocks {
+            for inst in bl.insts {
+                if inst.op is compiler.BirOp.Call { callee, args, .. } {
+                    let ui = emit_buf_ref_target(ridx, callee)
+                    if ui != std.u32.MAX {
+                        let ti = ui.to_u64()
+                        let cur = ns_arr[ti]
+                        if cur != 0u64 {
+                            let next = cur & compiler.buf_never_static_args(args, roots)
+                            if next != cur { emit_buf_and_site_idx(mut drops, ti, next) }
+                        }
+                    }
+                }
+            }
+        }
+        updated.push((ci, own, move roots))
+    }
+    let ks = drops.keys_view(); let vs = drops.values_view()
+    let pairs: Vec<(u64, u64)> = [(ks[k], vs[k]) for k in 0..ks.len()]
+    Result.Ok((updated, pairs))
+}
+
+priv fn emit_buf_propagate_ns_streaming(
+    all: [DirectFnUnit],
+    ids: Vec<blood.link.UnitId>,
+    ref_idxs: Vec<Vec<u32>>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+    no_buf_noms: Set<blood.link.LayoutId>,
+    idx_of_id: Map<blood.link.UnitId, u64>,
+    seed_ns: Map<blood.link.UnitId, u64>,
+    mut ns: Map<blood.link.UnitId, u64>,
+    mut ns_arr: Vec<u64>,
+    mut state: BufNsState,
+    clean_arr: [u64],
+    workers: u64,
+) fails { EmitFault } {
+    let dirty: Vec<u64> = []
+    let in_dirty: Vec<bool> = Vec.filled(all.len, false)
+    for id in seed_ns.keys_view() {
+        let cur = ns.get_cloned(id) ?? 0u64
+        let next = cur & (state.sites.get_cloned(id) ?? 0u64)
+        if next != cur {
+            ns.insert(id, next)
+            if idx_of_id.get_cloned(id) is Option.Some(ci) {
+                ns_arr[ci] = next
+                if state.has_cand_call[ci] && !in_dirty[ci] {
+                    in_dirty[ci] = true; dirty.push(ci)
+                }
+            }
+        }
+    }
+    let w_n: u64 = if workers > CHUNK_JOBS_MAX { CHUNK_JOBS_MAX } else { workers }
+    while dirty.len() > 0u64 {
+        if dirty.len() >= BUF_NS_PAR_MIN && w_n > 1u64 && std.perf.steps() == 0u64 {
+            let wave = move dirty
+            dirty = []
+            wave.sort_u64()
+            for wi in wave { in_dirty[wi] = false }
+            let weights: Vec<u64> = [all[ci].unit.body.len() + 256u64 for ci in wave]
+            let (w_order, d_spans) = partition_weighted(weights, w_n)
+            let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_map(d_spans.view_of(), |span: ChunkSpan| -> Result<(Vec<(u64, u64, Vec<u32>)>, Vec<(u64, u64)>), EmitFault> {
+                    emit_buf_propagate_ns_range_streaming(
+                        all, ref_idxs, rt_by_name, no_buf_noms, clean_arr,
+                        ns_arr.view_of(), wave, w_order, span,
+                    )
+                })
+            }
+            for oc in move parts {
+                match oc {
+                    Result.Ok(part) => {
+                        let (updated, pairs) = move part
+                        for row in move updated {
+                            let (ci, own, roots) = move row
+                            state.init_own[ci] = own
+                            state.init_roots[ci] = move roots
+                        }
+                        for (ti, mask) in pairs {
+                            let cur = ns_arr[ti]
+                            let next = cur & mask
+                            if next != cur {
+                                ns_arr[ti] = next
+                                ns.insert(ids[ti], next)
+                                if state.has_cand_call[ti] && !in_dirty[ti] {
+                                    in_dirty[ti] = true; dirty.push(ti)
+                                }
+                            }
+                        }
+                    }
+                    Result.Err(error) => fail error
+                }
+            }
+        } else {
+            let ci = dirty.pop() ?? break
+            in_dirty[ci] = false
+            let fu = all[ci]
+            let dec = emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)?
+            let no_buf = emit_ref_no_buf(dec.refs.view_of(), no_buf_noms)
+            let defs = compiler.buf_fresh_defs(dec.function)
+            let own = ns_arr[ci]
+            let ridx = ref_idxs[ci].view_of()
+            let roots = compiler.buf_never_static_roots_dense(dec.function, dec.types.view_of(), no_buf.view_of(), own, defs, ridx, clean_arr)
+            state.init_own[ci] = own; state.init_roots[ci] = move roots
+            for bl in dec.function.blocks {
+                for inst in bl.insts {
+                    if inst.op is compiler.BirOp.Call { callee, args, .. } {
+                        let ui = emit_buf_ref_target(ridx, callee)
+                        if ui != std.u32.MAX {
+                            let ti = ui.to_u64()
+                            let cur = ns_arr[ti]
+                            if cur != 0u64 {
+                                let next = cur & compiler.buf_never_static_args(args, state.init_roots[ci])
+                                if next != cur {
+                                    ns_arr[ti] = next
+                                    ns.insert(ids[ti], next)
+                                    if state.has_cand_call[ti] && !in_dirty[ti] {
+                                        in_dirty[ti] = true; dirty.push(ti)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Mark every unit whose `ref_idxs` mention an uncalled `seed_ns` unit as sensitive without
+/// decoding any BIR body. Every `seed_ns` unit sits in `idx_of_id`, so `ref_idxs[i]` is exact.
+priv fn emit_buf_mark_uncalled_sensitive_ref_idxs(
+    ref_idxs: Vec<Vec<u32>>,
+    idx_of_id: Map<blood.link.UnitId, u64>,
+    seed_ns: Map<blood.link.UnitId, u64>,
+    sites: Map<blood.link.UnitId, u64>,
+    has_fn_val: Set<blood.link.UnitId>,
+    mut sensitive_flag: Vec<bool>,
+) {
+    let n = ref_idxs.len()
+    let uncalled_arr: Vec<bool> = Vec.filled(n, false)
+    let any_uncalled = false
+    for id in seed_ns.keys_view() {
+        if !sites.contains(id) && !has_fn_val.contains(id) {
+            if idx_of_id.get_cloned(id) is Option.Some(ti) && ti < n {
+                uncalled_arr[ti] = true
+                any_uncalled = true
+            }
+        }
+    }
+    if !any_uncalled { return }
+    for i in 0..n {
+        for ui in ref_idxs[i].view_of() {
+            if ui != std.u32.MAX {
+                let ti = ui.to_u64()
+                if ti < n && uncalled_arr[ti] {
+                    sensitive_flag[i] = true
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn emit_buf_ns_final_range_streaming(
+    all: [DirectFnUnit],
+    ids: Vec<blood.link.UnitId>,
+    callers: [u64],
+    ref_idxs: Vec<Vec<u32>>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+    no_buf_noms: Set<blood.link.LayoutId>,
+    w_order: Vec<u64>,
+    span: ChunkSpan,
+    state: BufNsState,
+    masks: BufNsMasks,
+) -> Result<Vec<(u64, bool, Option<blood.Hash>)>, EmitFault> {
+    let out: Vec<(u64, bool, Option<blood.Hash>)> = []
+    for pos in span.start.to_u64()..span.end.to_u64() {
+        let i = callers[w_order[pos]]
+        let fu = all[i]
+        let dec = match (try emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)) {
+            Result.Ok(v) => v
+            Result.Err(error) => return Result.Err(error)
+        }
+        let no_buf = emit_ref_no_buf(dec.refs.view_of(), no_buf_noms)
+        let defs = compiler.buf_fresh_defs(dec.function)
+        let (sens, guard) = emit_buf_ns_final_unit(
+            dec, ref_idxs[i].view_of(), no_buf.view_of(), defs, ids,
+            state.init_own[i], state.init_roots[i], masks.ns_arr[i], masks,
+        )
+        out.push((i, sens, guard))
+    }
+    Result.Ok(out)
+}
+
+priv fn emit_buf_collect_ns_finals_streaming(
+    all: [DirectFnUnit],
+    ids: Vec<blood.link.UnitId>,
+    cands: [u64],
+    ref_idxs: Vec<Vec<u32>>,
+    rt_by_name: Map<str, blood.link.UnitId>,
+    no_buf_noms: Set<blood.link.LayoutId>,
+    state: BufNsState,
+    masks: BufNsMasks,
+    w_n: u64,
+    mut sensitive_flag: Vec<bool>,
+) -> Vec<(blood.Hash, blood.Hash)> fails { EmitFault } {
+    let n = all.len
+    let callers: Vec<u64> = [i for i in cands if state.has_cand_call[i]]
+    let guards: Vec<(blood.Hash, blood.Hash)> = []
+    if callers.len() == 0u64 { return guards }
+    if w_n <= 1u64 || callers.len() < 64u64 || std.perf.steps() != 0u64 {
+        for i in callers {
+            let fu = all[i]
+            let dec = emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)?
+            let no_buf = emit_ref_no_buf(dec.refs.view_of(), no_buf_noms)
+            let defs = compiler.buf_fresh_defs(dec.function)
+            let (sens, guard) = emit_buf_ns_final_unit(
+                dec, ref_idxs[i].view_of(), no_buf.view_of(), defs, ids,
+                state.init_own[i], state.init_roots[i], masks.ns_arr[i], masks,
+            )
+            if sens { sensitive_flag[i] = true }
+            if guard is Option.Some(g) { guards.push((all[i].content, g)) }
+        }
+        return guards
+    }
+    let guard_at: Vec<Option<blood.Hash>> = Vec.filled<Option<blood.Hash>>(n, Option.None)
+    let weights: Vec<u64> = [all[i].unit.body.len() + 256u64 for i in callers]
+    let (w_order, spans) = partition_weighted(weights, w_n)
+    let finals = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(spans.view_of(), |span: ChunkSpan| -> Result<Vec<(u64, bool, Option<blood.Hash>)>, EmitFault> {
+            emit_buf_ns_final_range_streaming(
+                all, ids, callers.view_of(), ref_idxs, rt_by_name, no_buf_noms,
+                w_order, span, state, masks,
+            )
+        })
+    }
+    for oc in move finals {
+        match oc {
+            Result.Ok(part) => {
+                for (i, sens, guard) in part {
+                    if sens { sensitive_flag[i] = true }
+                    if guard is Option.Some(g) { guard_at[i] = Option.Some(g) }
+                }
+            }
+            Result.Err(error) => fail error
+        }
+    }
+    for i in 0..n {
+        if guard_at[i] is Option.Some(g) { guards.push((all[i].content, g)) }
+    }
+    guards
+}

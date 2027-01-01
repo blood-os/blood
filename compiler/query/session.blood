@@ -164,6 +164,7 @@ pub struct QuerySession {
     priv cache_dir: str = ""
     priv index_kind: IndexKind = .BranchGreen
     priv close_cache_writable: bool = false
+    priv trimmed_for_close: bool = false
     priv closed_full: Map<blood_core.Product, ClosedBundle> = Map.new()
     priv closed_batch: Map<(blood_core.Product, blood_core.ContentDigest), ClosedBundle> = Map.new()
 }
@@ -358,6 +359,17 @@ priv fn finalize_release(mut cs: QuerySession, fence: ReleaseFence, move evidenc
     cs.closed_batch = Map.new()
     cs.saved_evidence = move evidence
     cs.released = .Some(move rel)
+}
+
+/// Evicts non-close (and, when cleanly persisted in the incremental cache, bulk
+/// `.Unit`/`.CountedUnit`/`.Instance`/`.Link`) wave outputs, transient input caches,
+/// and committed store pages ahead of single-root `.Close`, then trims the allocator heap
+/// when RSS meets [[RELEASE_TRIM_MIN_RSS]]. No-op after `release_for_emit`.
+pub fn QuerySession.trim_for_close(mut cs: QuerySession) {
+    if cs.released is .Some(_) { return }
+    cs.reader.trim_for_close(cs.retain_evidence, cs.is_clean())
+    if !cs.retain_evidence { cs.trimmed_for_close = true }
+    if release_should_trim(std.perf.rss_bytes()) { let _ = std.rt.trim_heap() }
 }
 
 /// Drops the bulky query heap (owner store pages, cache tables/maps, wave state, and decoded

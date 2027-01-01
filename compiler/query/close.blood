@@ -137,6 +137,15 @@ struct CloseCone {
     // `(cone.units index, key, spec, call list, spliced)` entries moved from `ClosePredecoded` so a
     // retry or post-walk seed failure restores them without re-decoding.
     used_pre: Vec<(u64, DevKey, Option<blood.Hash>, Vec<UnitCall>, Vec<blood_core.DefId>)> = []
+    /// When true (wide `compact` closes where retries rebuild a fresh cone), deduplicate each
+    /// unit's `CanonInstKey` list immediately in `close_step` instead of keeping millions of
+    /// duplicate keys alive on `LinkUnit.nominals`.
+    dedup_nominals: bool = false
+    nom_key_seen: Set<blood.link.LayoutId> = Set.new()
+    nom_keys: Vec<blood.link.CanonInstKey> = []
+    nom_digests: Map<blood.Hash, blood_core.ContentDigest> = Map.new()
+    nom_digest_buf: Vec<u8> = []
+    nom_err: Option<blood.Unsupported> = .None
     // 1-hop target-dead callees emitted as ABI-preserving trap stubs (never in `LinkInputs.units`).
     stubs: Vec<UnitCall> = []
     // Walked unit keys and spliced/folded owner ids, populated only under `CloseProvenance.Record`.
@@ -162,8 +171,16 @@ pub struct PredecodedUnit {
 /// Bodies stay in the dense `slots` they were decoded into; `index` names the slot of each unit
 /// holding one, so no body moves through a hash table. A taken slot is left `.None`, and on a
 /// failed step, walk, or post-walk seed `close_restore_predecoded` puts it back for retry.
+/// A unit's checked body kept ZSTD-compressed until `close_step` visits it, paired with its
+/// already-decoded call list so wide closes never hold all unpacked `InstanceBody` structs at once.
+priv struct CompactPredecodedUnit {
+    priv checked: ColdBlob
+    priv calls: Vec<UnitCall>
+}
+
 pub struct ClosePredecoded {
     slots: Vec<Option<PredecodedUnit>> = []
+    compact: Vec<Option<CompactPredecodedUnit>> = []
     index: Map<DevKey, u32> = Map.new()
     reads: u64 = 0
     /// When true, `close_step` records each served key in `read_checked` / `read_calls` so the
@@ -171,15 +188,38 @@ pub struct ClosePredecoded {
     track_reads: bool = false
     read_checked: Vec<DevKey> = []
     read_calls: Vec<DevKey> = []
+    /// When true during a wide `drop_resident_checked` program close, `close_step` compresses each
+    /// unit's `blood.Unit` into `spilled` immediately after verifying it.
+    spill_units: bool = false
+    spilled: Map<blood.Hash, SpilledRawUnit> = Map.new()
+    spill_raw: Vec<u8> = []
+    spill_zbuf: Vec<u8> = []
+    spill_scratch: std.compress.zstd.CompressScratch = std.compress.zstd.CompressScratch.new()
+    decomp_raw: Vec<u8> = []
+    decomp_scratch: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new()
 }
 
 /// key's pre-decoded body, moved out of its slot: None when it has none or was already taken.
 fn ClosePredecoded.take(mut pre: ClosePredecoded, key: DevKey) -> Option<PredecodedUnit> {
     let at = pre.index.get_cloned(key) ?? return .None
+    if pre.compact.len() != 0 {
+        let slot = pre.compact[at.to_u64()]
+        if slot is .Some(cu) {
+            if !cold_blob_decompress_into(cu.checked, mut pre.decomp_scratch, mut pre.decomp_raw) {
+                return .None
+            }
+            let .Some(body) = (try decode_instance_body(pre.decomp_raw.view_of())).ok() else {
+                return .None
+            }
+            return .Some(PredecodedUnit { body: move body, calls: cu.calls.clone() })
+        }
+        return .None
+    }
     std.mem.replace<Option<PredecodedUnit>>(mut pre.slots[at.to_u64()], .None)
 }
 
 priv fn ClosePredecoded.put_back(mut pre: ClosePredecoded, key: DevKey, move unit: PredecodedUnit) {
+    if pre.compact.len() != 0 { return }
     let at = pre.index.get_cloned(key) ?? return
     let idx = at.to_u64()
     if idx < pre.slots.len() { pre.slots[idx] = .Some(move unit) }
@@ -531,17 +571,61 @@ fn close_step<R: blood_core.Reads + FrontReads>(
     let InstanceBody {
         id: aid, unit, refs, origin, nominals, spec, inst_digest, cond_rt_bits, spliced: unit_spliced,
     } = move answer
-    if from_pre {
+    if from_pre && pre.compact.len() == 0 {
         if f.provenance is .Record && unit_spliced.len() != 0 { cone.spliced.append_copy(unit_spliced) }
         cone.used_pre.push((cone.units.len(), key, spec, move saved_calls, move unit_spliced))
     } else if f.provenance is .Record && unit_spliced.len() != 0 {
         cone.spliced.append_move(move unit_spliced)
     }
+    if pre.spill_units && f.baking is .None && unit.body.len() != 0 {
+        if pre.spilled.contains(aid) {
+            let uh = unit.hash
+            unit = blood.Unit { hash: uh, strings: [], types: [], refs: [], body: [], type_args: [] }
+        } else {
+            let uh = unit.hash
+            if close_spill_raw_unit(mut unit, mut pre.spill_raw, mut pre.spill_zbuf, mut pre.spill_scratch) is .Some(sp) {
+                pre.spilled.insert(aid, move sp)
+                unit = blood.Unit { hash: uh, strings: [], types: [], refs: [], body: [], type_args: [] }
+            }
+        }
+    }
+    let out_nominals = if cone.dedup_nominals {
+        close_cone_absorb_nominals(mut cone, aid, move nominals, pre.track_reads)
+        []
+    } else {
+        move nominals
+    }
     cone.units.push(blood.link.LinkUnit {
-        id: aid, unit, refs, nominals
+        id: aid, unit, refs, nominals: out_nominals
         origin: close_origin_owned(move origin), symbol: .Some(symbol),
         inst_digest, cond_rt_bits,
     })
+}
+
+/// Digest and deduplicate one unit's `CanonInstKey`s into `cone` so `LinkUnit.nominals` can be
+/// released immediately after `close_nominals` checks them.
+priv fn close_cone_absorb_nominals(
+    mut cone: CloseCone,
+    unit_id: blood.Hash,
+    move nominals: Vec<blood.link.CanonInstKey>,
+    want_digest: bool,
+) {
+    if want_digest && !cone.nom_digests.contains(unit_id) {
+        let d = close_nominal_keys_digest(nominals.view_of(), mut cone.nom_digest_buf)
+        cone.nom_digests.insert(unit_id, d)
+    }
+    for nk in move nominals {
+        if cone.nom_err is .Some(_) { continue }
+        match (try blood.link.inst_hash(nk)) {
+            .Ok(h) => {
+                let kh = blood.link.layout_id_content(h)
+                if cone.nom_key_seen.insert(kh) {
+                    cone.nom_keys.push(move nk)
+                }
+            }
+            .Err(e) => { cone.nom_err = .Some(e) }
+        }
+    }
 }
 
 priv fn frontier_add_child<R: blood_core.Reads>(
@@ -588,6 +672,10 @@ priv fn close_dead_stub_step<R: blood_core.Reads + FrontReads>(
     let stub = (try blood.link.target_dead_stub_unit(move raw)).ok()
         ?? fail blood_core.ReadFault.Inconsistent
     close_nominals(mut ctx, mut f.rows, stub.nominals)?
+    if cone.dedup_nominals {
+        let stub_noms = std.mem.replace<Vec<blood.link.CanonInstKey>>(mut stub.nominals, [])
+        close_cone_absorb_nominals(mut cone, stub.id, move stub_noms, false)
+    }
     cone.stubs.push(call)
     cone.units.push(move stub)
 }
@@ -614,6 +702,10 @@ priv fn close_emit_dead_stubs<R: blood_core.Reads + FrontReads>(
 }
 
 priv fn close_restore_predecoded(mut pre: ClosePredecoded, mut cone: CloseCone) {
+    if pre.compact.len() != 0 {
+        cone.used_pre.clear()
+        return
+    }
     while cone.used_pre.len() != 0 {
         let (idx, key, spec, calls, spliced) = (try cone.used_pre.pop()).ok() ?? break
         while cone.units.len() > idx + 1 {
@@ -733,7 +825,7 @@ priv fn close_walk_with_predecoded_budget<R: blood_core.Reads + FrontReads>(
         baking,
         provenance,
     }
-    let cone = CloseCone {}
+    let cone = CloseCone { dedup_nominals: pre.compact.len() != 0 }
     // A predecoded close walks about one unit per `pre` entry: size its tables once rather than
     // doubling them from empty.
     let hint = if pre.index.len() < budget { pre.index.len() } else { budget }
@@ -4122,9 +4214,15 @@ pub fn conduct_close_full_predecoded<R: blood_core.Reads + FrontReads>(mut ctx: 
     program
 }
 
-/// `conduct_close_full_predecoded`, passing verified `known_digests` and `digest_mode` into
-/// `finish_closed_program_with_nominal_digests`, and returning emitted 1-hop target-dead stubs.
-priv fn conduct_close_full_predecoded_with_digests<R: blood_core.Reads + FrontReads>(mut ctx: R, ready: LinkInputs, mut pre: ClosePredecoded, known_digests: Map<blood.Hash, VerifiedUnitDigest>, digest_mode: NominalDigestMode) -> (ClosedBundle, Vec<blood_core.ContentDigest>, Vec<UnitCall>) fails { blood_core.ReadFault } {
+priv struct CloseWalkDone {
+    priv target_triple: str
+    priv entry: CloseEntrySeed
+    priv cone: CloseCone
+}
+
+priv fn close_walk_for_link<R: blood_core.Reads + FrontReads>(
+    mut ctx: R, ready: LinkInputs, mut pre: ClosePredecoded,
+) -> CloseWalkDone fails { blood_core.ReadFault } {
     let roots = ready.request.roots
     let raw_target = close_target(mut ctx)?
     let target = close_emit_target(move raw_target)
@@ -4167,14 +4265,39 @@ priv fn conduct_close_full_predecoded_with_digests<R: blood_core.Reads + FrontRe
             fail error
         }
     }
+    CloseWalkDone { target_triple: move target.triple, entry: move entry, cone: move cone }
+}
+
+priv fn close_finish_for_link(
+    ready: LinkInputs,
+    move walked: CloseWalkDone,
+    known_digests: Map<blood.Hash, VerifiedUnitDigest>,
+    digest_mode: NominalDigestMode,
+    spilled: Map<blood.Hash, SpilledRawUnit> = Map.new(),
+) -> (ClosedBundle, Vec<blood_core.ContentDigest>, Vec<UnitCall>) fails { blood_core.ReadFault } {
+    let CloseWalkDone { target_triple, entry, cone } = move walked
+    let pre_noms = PreCollectedNominals {
+        active: cone.dedup_nominals,
+        key_seen: move cone.nom_key_seen,
+        keys: move cone.nom_keys,
+        digests: move cone.nom_digests,
+        err: cone.nom_err,
+    }
     // `close_step` names every unit it pushes and no symbol is counted twice, so the finish
     // never reads a base table: an empty one skips a name copy per unit.
-    let (program, nominal_key_digests) = finish_closed_program_with_nominal_digests(target.triple, entry, move cone.units, move cone.sigs, PureSymbolTable.empty(), move cone.constants, cone.bindings, known_digests, digest_mode) ?? fail blood_core.ReadFault.Inconsistent
+    let (program, nominal_key_digests) = finish_closed_program_with_nominal_digests(target_triple, entry, move cone.units, move cone.sigs, PureSymbolTable.empty(), move cone.constants, cone.bindings, known_digests, digest_mode, spilled, move pre_noms) ?? fail blood_core.ReadFault.Inconsistent
     program.graph_nodes = ready.graph.clone()
     program.native_roots = ready.native_roots.clone()
-    if roots is .Tests {
+    if ready.request.roots is .Tests {
         program.test_cones = ready.cones.clone()
         program.test_case_plans = ready.cases.clone()
     }
     (program, move nominal_key_digests, move cone.stubs)
+}
+
+/// `conduct_close_full_predecoded`, passing verified `known_digests` and `digest_mode` into
+/// `finish_closed_program_with_nominal_digests`, and returning emitted 1-hop target-dead stubs.
+priv fn conduct_close_full_predecoded_with_digests<R: blood_core.Reads + FrontReads>(mut ctx: R, ready: LinkInputs, mut pre: ClosePredecoded, known_digests: Map<blood.Hash, VerifiedUnitDigest>, digest_mode: NominalDigestMode) -> (ClosedBundle, Vec<blood_core.ContentDigest>, Vec<UnitCall>) fails { blood_core.ReadFault } {
+    let walked = close_walk_for_link(mut ctx, ready, mut pre)?
+    close_finish_for_link(ready, move walked, known_digests, digest_mode)?
 }

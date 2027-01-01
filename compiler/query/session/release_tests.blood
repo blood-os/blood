@@ -151,6 +151,19 @@ test "repeated close, memoized bindings and stamp-only replay agree, and a tampe
             for row in link.units {
                 if tampered { break }
                 let p = row.key.projection(row.counted)
+                let ck = output_key(p, .DevInput)
+                if cs.reader.wave.cold_blobs.remove(ck) is .Some(blob) {
+                    if cold_blob_decompress(blob) is .Some(bytes) && bytes.len() != 0 {
+                        let flipped = bytes.clone()
+                        flipped[0] = flipped[0] ^ 1u8
+                        let rows = cs.reader.wave.computed.remove(p) ?? []
+                        rows.push(blood_core.Output { facet: .DevInput, answer: .Ready(flipped) })
+                        cs.reader.wave.computed.insert(p, rows)
+                        tampered = true
+                        continue
+                    }
+                    cs.reader.wave.cold_blobs.insert(ck, move blob)
+                }
                 let .Some(rows) = cs.reader.wave.computed.remove(p) else { continue }
                 let kept: Vec<blood_core.Output> = []
                 for out in rows {
@@ -248,11 +261,14 @@ priv fn wave_close(mut cs: QuerySession, link: blood_core.Product, inputs: LinkI
     for _ in 0..8 {
         let pre = if predecode { predecode_close_units(mut cs.reader.wave, keys.view_of())? } else { ClosePredecoded {} }
         recorder.settled = move cs.reader.wave.computed
+        recorder.cold_blobs = move cs.reader.wave.cold_blobs
         recorder.pinned = move cs.reader.wave.parameters
         recorder.memo = move cs.reader.wave.memo
         let result = if predecode { try conduct_close_full_predecoded(mut recorder, inputs, mut pre) } else { try conduct_close_full(mut recorder, inputs) }
         cs.reader.wave.computed = move recorder.settled
         recorder.settled = Map.new()
+        cs.reader.wave.cold_blobs = move recorder.cold_blobs
+        recorder.cold_blobs = Map.new()
         cs.reader.wave.parameters = move recorder.pinned
         recorder.pinned = Map.new()
         cs.reader.wave.memo = move recorder.memo
@@ -344,11 +360,20 @@ test "a close from pool-decoded bodies matches the serial close, and an undecoda
             // A body that no longer decodes is left to the walk, which refuses it exactly as before.
             let first = link.units[0].key
             let inst = first.instance()
+            let inst_cu = output_key(inst, .CheckedUnit)
             let saved = cs.reader.wave.computed.get_cloned(inst) ?? fail QueryFault.MissingMemo
+            let saved_cold = cs.reader.wave.cold_blobs.remove(inst_cu)
             let garbled: Vec<blood_core.Output> = []
+            let replaced_cu = false
             for out in saved {
-                if out.facet is .CheckedUnit { garbled.push(blood_core.Output { facet: .CheckedUnit, answer: .Ready([0xffu8, 0xffu8, 0xffu8, 0xffu8]) }) }
+                if out.facet is .CheckedUnit {
+                    garbled.push(blood_core.Output { facet: .CheckedUnit, answer: .Ready([0xffu8, 0xffu8, 0xffu8, 0xffu8]) })
+                    replaced_cu = true
+                }
                 else { garbled.push(out.clone()) }
+            }
+            if !replaced_cu {
+                garbled.push(blood_core.Output { facet: .CheckedUnit, answer: .Ready([0xffu8, 0xffu8, 0xffu8, 0xffu8]) })
             }
             cs.reader.wave.computed.insert(inst, garbled)
             let pre_bad = predecode_close_units(mut cs.reader.wave, keys.view_of())?
@@ -370,6 +395,9 @@ test "a close from pool-decoded bodies matches the serial close, and an undecoda
 
             // Restored rows close again, from the pool, to the same bundle.
             cs.reader.wave.computed.insert(inst, saved)
+            if move saved_cold is .Some(cb) {
+                cs.reader.wave.cold_blobs.insert(inst_cu, move cb)
+            }
             let (again, _, _) = wave_close(mut cs, root, link, true)?
             assert [u.content_digest for u in again.units] == [u.content_digest for u in serial.units]
         }
@@ -1572,6 +1600,137 @@ test "closed_with_link skips re-decoding LinkInputs, matches closed, and rejects
 
             cs.release_for_emit()
             assert (try cs.closed_with_link(root, link)) is .Err(.Unavailable)
+        }
+    }
+}
+
+test "trim_for_close evicts non-close and persisted bulk outputs while preserving close and evidence" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let main_id = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let root = member_product(main_id, .Link)
+            let req = image_request(main_id, .Link)
+            let src = "pub fn main() -> u64 { helper() }\nfn helper() -> u64 { 23 }\n"
+
+            let cs = real_check(src, req)?
+            defer cs.close()
+            assert cs.is_clean() && cs.complete_selection()
+            let (want_obs, want_count, want_bindings) = cs.replay_evidence()?
+            let link = cs.selected_link(root)?
+
+            let cs_ref = cold_at_tip(req)?
+            defer cs_ref.close()
+            let want_bundle = cs_ref.closed(root)?
+
+            cs.trim_for_close()
+            // Idempotent repeat.
+            cs.trim_for_close()
+
+            for p in cs.reader.wave.computed.keys_view() {
+                assert !(p.phase is .Expand | .Emit | .Behavior | .Members | .Check | .Access | .Test | .Unit | .CountedUnit | .Link)
+            }
+            assert cs.reader.cache.objects.len() == 0u64
+            assert cs.reader.cache.blocks.len() == 0u64
+            assert cs.reader.cache.rows.len() == 0u64
+            assert cs.reader.cache.index.len() == 0u64
+            assert cs.reader.cache.loaded.len() == 0u64
+            assert cs.reader.owner.store.pages.objects.len() == 0u64
+            assert cs.reader.wave.memo.inputs.len() == 0u64
+
+            let got_bundle = cs.closed_with_link(root, link)?
+            assert_closed_bundle_exact(got_bundle, want_bundle)
+            assert cs.complete_selection()
+            assert cs.binding(main_id) is .Some(_)
+            // Demand-reload from `memo.pack` still finds memos after `trim_for_close` evicted `cache.rows`.
+            let probe_main = blood_core.Probe { product: member_product(main_id, .Check), domain: cs.reader.wave.domains.at(.Check) }
+            assert read_memo_slot(mut cs.reader.cache, probe_main)? is .Some(_)
+            // Decoded `.Instance` payloads were dropped during `closed_with_link`.
+            for p in cs.reader.wave.computed.keys_view() {
+                assert !(p.phase is .Instance)
+            }
+
+            // Fresh build with retain_evidence_on_release() preserves .Link/.Unit/.Instance so
+            // replay_evidence matches the untrimmed session.
+            let cs_ev = real_check(src, req)?
+            defer cs_ev.close()
+            cs_ev.retain_evidence_on_release()
+            let ev_link = cs_ev.selected_link(root)?
+            cs_ev.trim_for_close()
+            let ev_bundle = cs_ev.closed_with_link(root, ev_link)?
+            assert_closed_bundle_exact(ev_bundle, want_bundle)
+            let (got_obs, got_count, got_bindings) = cs_ev.replay_evidence()?
+            assert got_obs == want_obs && got_count == want_count
+            assert got_bindings.bindings == want_bindings.bindings && got_bindings.packages == want_bindings.packages
+
+            // Warm clean session (0 edits, 0 producers) also evicts bulk .Unit/.Instance/.Link.
+            let warm_owner = blood.store_v2.recover_tip("/store")?
+            let warm = QuerySession.check(move warm_owner, req)?
+            defer warm.close()
+            assert warm.is_clean() && warm.complete_selection()
+            let warm_link = warm.selected_link(root)?
+            warm.trim_for_close()
+            for p in warm.reader.wave.computed.keys_view() {
+                assert p.phase is .Contract | .Bake
+            }
+            assert warm.reader.cache.objects.len() == 0u64
+            assert warm.reader.cache.blocks.len() == 0u64
+            assert warm.reader.cache.rows.len() == 0u64
+            assert warm.reader.cache.index.len() == 0u64
+            assert warm.reader.cache.loaded.len() == 0u64
+            assert warm.reader.owner.store.pages.objects.len() == 0u64
+            let warm_bundle = warm.closed_with_link(root, warm_link)?
+            assert_closed_bundle_exact(warm_bundle, want_bundle)
+
+            // No-op after release_for_emit.
+            cs.release_for_emit()
+            cs.trim_for_close()
+            assert (try cs.closed_with_link(root, link)) is .Err(.Unavailable)
+        }
+    }
+}
+
+test "predecode_close_units_draining drops decoded instances and restores unreadable ones" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let main_id = blood_core.DefId { hi: IMAGE_WRITER, lo: 1 }
+            let root = member_product(main_id, .Link)
+            let req = image_request(main_id, .Link)
+            let src = "pub fn main() -> u64 { helper() }\nfn helper() -> u64 { 29 }\n"
+
+            let cs = real_check(src, req)?
+            defer cs.close()
+            let link = cs.selected_link(root)?
+            assert link.units.len() >= 1u64
+            let valid_key = link.units[0].key
+            let bad_key = DevKey { id: blood_core.DefId { hi: IMAGE_WRITER, lo: 9999u64 }, specialization: .None }
+            let bad_inst = bad_key.instance()
+            let bad_rows: Vec<blood_core.Output> = [
+                blood_core.Output { facet: .CheckedUnit, answer: .Ready([0xFFu8]) },
+                blood_core.Output { facet: .Calls, answer: .Ready([0u8]) },
+            ]
+            cs.reader.wave.computed.insert(bad_inst, move bad_rows)
+            let keys: Vec<DevKey> = [valid_key, bad_key]
+            let pre = predecode_close_units_draining(mut cs.reader.wave, keys.view_of())?
+            assert pre.slots.len() == 2u64
+            assert pre.slots[0] is .Some(_)
+            assert pre.slots[1] is .None
+            assert !cs.reader.wave.computed.contains(valid_key.instance())
+            assert cs.reader.wave.computed.contains(bad_inst)
+
+            // Multi-batch regression: second parallel batch (`lo = CLOSE_DRAIN_BATCH`) slices `[lo, hi)`.
+            let multi_n = CLOSE_DRAIN_BATCH + CLOSE_PREDECODE_PAR_MIN + 8u64
+            let multi_keys: Vec<DevKey> = Vec.with_capacity(multi_n)
+            for i in 0..multi_n {
+                multi_keys.push(DevKey { id: blood_core.DefId { hi: IMAGE_WRITER, lo: 50_000u64 + i }, specialization: .None })
+            }
+            let multi_pre = predecode_close_units_draining(mut cs.reader.wave, multi_keys.view_of())?
+            assert multi_pre.slots.len() == multi_n
         }
     }
 }

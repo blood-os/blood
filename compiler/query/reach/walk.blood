@@ -874,7 +874,12 @@ priv fn reach_project_fresh(
     trace: Option<PlannerTrace>, mut queue: Set<blood_core.Product>
 ) -> CachedProductEvidence fails { ReachMiss } {
     let rows = wave.computed.get_view(p) ?? fail .Miss
-    let row = CachedProductEvidence { product: p, evidence: reach_output_evidence(rows.view_of())? }
+    let evidence = reach_output_evidence(rows.view_of())?
+    if p.phase is .Check && wave.cold_blobs.get_view(output_key(p, .TypedCore)) is .Some(blob) {
+        let plain = cold_blob_decompress(blob) ?? fail .Miss
+        reach_output_edges(blood_core.Output { facet: .TypedCore, answer: .Ready(move plain) }, mut evidence)?
+    }
+    let row = CachedProductEvidence { product: p, evidence }
     if trace is .Some(complete) {
         let entry = complete.dependencies(pin, seal.probe(p)) ?? fail .Miss
         reach_children(entry.peers, entry.key.reads, mut queue)

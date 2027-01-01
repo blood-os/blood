@@ -1885,25 +1885,18 @@ test "releasing sealed glue bundles empties them serially and across PoolTasks" 
     for i: u64 in 0..part.len() { assert part[i].is_empty() }
 }
 
-test "trims heap pages before compiling only when a clang child compiles, from EMIT_TRIM_MIN_SHARDS shards" {
-    let emitter = ort_emitter()?
-    let llvm = CcIdentity { version: "libLLVM", target: "x86_64-unknown-linux-gnu", flags: [], backend: CcBackend.LibLlvm }
-    let clang = CcIdentity { version: "clang", target: "x86_64-unknown-linux-gnu", flags: [], backend: CcBackend.Clang }
-    let in_proc = EmitConfig { purpose: blood.drive_core.EmitPurpose.Test, emitter, cc: llvm.clone(), cc_path: "" }
-    let child = EmitConfig { cc: clang.clone(), ..in_proc.clone() }
-    let remarks = EmitConfig { remarks: true, ..in_proc.clone() }
+test "trims heap pages before compiling from EMIT_TRIM_MIN_SHARDS shards when RSS meets threshold" {
     let big = EMIT_TRIM_MIN_SHARDS
     let small = EMIT_TRIM_MIN_SHARDS - 1u64
-    assert !emit_trim_before_compile(small, child, clang, false)
-    assert emit_trim_before_compile(big, child, clang, false)
-    assert emit_trim_before_compile(big, child, llvm, true)
-    // Wholly in-process: no child to spawn, so no trim (an unsanitized batch never uses `plain_cc`).
-    assert !emit_trim_before_compile(big, in_proc, llvm, false)
-    assert !emit_trim_before_compile(big, in_proc, clang, false)
-    assert !emit_trim_before_compile(big, in_proc, llvm, true)
-    // A sanitized batch's rt/entry shards under a `clang` `plain_cc`, or remarks, still fork.
-    assert emit_trim_before_compile(big, in_proc, clang, true)
-    assert emit_trim_before_compile(big, remarks, llvm, false)
+    let min_rss = blood.query.RELEASE_TRIM_MIN_RSS
+    let high = Option<u64>.Some(min_rss)
+    let low = Option<u64>.Some(min_rss - 1u64)
+    let none: Option<u64> = Option<u64>.None
+    assert !emit_trim_before_compile(small, high)
+    assert !emit_trim_before_compile(small, none)
+    assert !emit_trim_before_compile(big, low)
+    assert emit_trim_before_compile(big, high)
+    assert emit_trim_before_compile(big, none)
 }
 
 test "per-build verified glue-blob set skips re-read on reuse and stays fail-closed on tamper or mismatch" {

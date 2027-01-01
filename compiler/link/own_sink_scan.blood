@@ -227,6 +227,23 @@ priv fn sink_call_has_index_place(args: Vec<compiler.BirCallArg>, skip: u64) -> 
     false
 }
 
+/// Public wrapper exposing `sink_mask_of` for batched lazy specialization callers.
+pub fn sink_mask_of_unit(lu: LinkUnit, skip: Set<blood.Hash>, nominals: Map<LayoutId, NominalLayout>, deep_im: Set<LayoutId>) -> u64 {
+    let probe: Vec<compiler.BirRef> = []
+    sink_mask_of(lu, skip, nominals, deep_im, mut probe)
+}
+
+/// Public wrapper checking whether `units[at]` has a package symbol and any eager ref targeting
+/// a nonzero entry in `masks`, without decoding its body.
+pub fn sink_unit_site_eligible(units: Vec<LinkUnit>, at: u64, masks: Vec<u64>, by_id: Map<blood.Hash, u64>) -> bool {
+    let lu = units[at]
+    if !sink_has_pkg(lu.symbol) { return false }
+    for r in 0..lu.refs.len() {
+        if sink_ref_target(units, lu, r, masks, by_id) is Option.Some { return true }
+    }
+    false
+}
+
 /// Every call in unit `at` to a same-package candidate, with the arguments it can move. A call
 /// ending its block drops nothing after it (`sink_drop_after`), so it moves nothing.
 priv fn sink_sites(units: Vec<LinkUnit>, at: u64, masks: Vec<u64>, by_id: Map<blood.Hash, u64>, nominals: Map<LayoutId, NominalLayout>, deep_im: Set<LayoutId>, mut probe: Vec<compiler.BirRef>, mut lo: compiler.LocalOperands) -> Vec<SinkSite> {

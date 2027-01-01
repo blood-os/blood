@@ -17,6 +17,10 @@ priv fn decode_resident_instance_body(wave: Wave, key: blood_core.OutputKey) -> 
             return (try decode_answer<InstanceBody>(bytes.view_of())).ok()
         }
     }
+    if wave.cold_blobs.get_view(key) is .Some(blob) {
+        let plain = cold_blob_decompress(blob) ?? return .None
+        return (try decode_answer<InstanceBody>(plain.view_of())).ok()
+    }
     .None
 }
 
@@ -1065,6 +1069,9 @@ priv fn close_live_facet_digest(mut cache: Cache, mut wave: Wave, p: blood_core.
                 if out.answer is .Ready(_) { return .Some(blood_core.projection(out).digest) }
                 return .None
             }
+        }
+        if wave.cold_blobs.contains(key) {
+            return wave.memo.digests.get_cloned(key)
         }
         return .None
     }

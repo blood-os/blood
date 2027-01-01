@@ -114,14 +114,33 @@ priv fn emit_direct_run_fn_specs_borrowed(
     opt_mode: DirectOptimizationMode,
     workers: u64,
 ) -> Vec<DirectBuiltShard> fails { EmitFault } {
-    if fn_idxs.len() == 0 { return [] }
+    let (built, _) = emit_direct_run_fn_specs_borrowed_folded(
+        table, specs, fn_idxs, fn_units, release_leaves, locate, sanitizer, opt_mode, workers, .Keep,
+    )?
+    built
+}
+
+priv fn emit_direct_run_fn_specs_borrowed_folded(
+    table: EmitFrozenTable,
+    specs: Vec<ShardSpec>,
+    fn_idxs: Vec<u64>,
+    fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    release_leaves: Option<ReleaseLeafPlan>,
+    locate: compiler.LocateMode,
+    sanitizer: compiler.Sanitizer,
+    opt_mode: DirectOptimizationMode,
+    workers: u64,
+    glue_mode: WaveGlueMode,
+    ir_spill_dir: Option<str> = .None,
+) -> (Vec<DirectBuiltShard>, WaveGlueResult) fails { EmitFault } {
+    if fn_idxs.len() == 0 { return ([], WaveGlueResult {}) }
     let (wts, buckets) = emit_direct_fn_spec_weights(specs, fn_idxs, fn_units, release_leaves)?
     let ctx = emit_direct_specs_ctx(table, specs, fn_idxs, fn_units, release_leaves)?
     let leaves = emit_direct_wave_leaves(ctx, release_leaves, buckets, workers)?
     let common = DirectWaveSpecs {
         leaves, specs, fn_idxs, release_leaves, locate, sanitizer, opt_mode,
     }
-    emit_direct_run_wave(ctx, DirectWaveFeed.Specs { common, fn_units }, wts, workers)?
+    emit_direct_run_wave_folded(ctx, DirectWaveFeed.Specs { common, fn_units }, wts, workers, glue_mode, ir_spill_dir)?
 }
 
 /// Lower every `FnShard` in one shared-context wave. `table`'s rows move into that context
@@ -143,7 +162,27 @@ priv fn emit_direct_run_fn_specs_take(
     opt_mode: DirectOptimizationMode,
     workers: u64,
 ) -> Vec<DirectBuiltShard> fails { EmitFault } {
-    if fn_idxs.len() == 0 { return [] }
+    let (built, _) = emit_direct_run_fn_specs_take_folded(
+        mut table, specs, fn_idxs, mut fn_units, mut release_leaves,
+        locate, sanitizer, opt_mode, workers, .Keep,
+    )?
+    built
+}
+
+priv fn emit_direct_run_fn_specs_take_folded(
+    mut table: EmitFrozenTable,
+    specs: Vec<ShardSpec>,
+    fn_idxs: Vec<u64>,
+    mut fn_units: Map<blood.query.CloseNode, DirectFnUnit>,
+    mut release_leaves: Option<ReleaseLeafPlan>,
+    locate: compiler.LocateMode,
+    sanitizer: compiler.Sanitizer,
+    opt_mode: DirectOptimizationMode,
+    workers: u64,
+    glue_mode: WaveGlueMode,
+    ir_spill_dir: Option<str> = .None,
+) -> (Vec<DirectBuiltShard>, WaveGlueResult) fails { EmitFault } {
+    if fn_idxs.len() == 0 { return ([], WaveGlueResult {}) }
     let (wts, buckets) = emit_direct_fn_spec_weights(specs, fn_idxs, fn_units, release_leaves)?
     let empty = emit_empty_frozen_table(table)
     let owned = std.mem.replace<EmitFrozenTable>(mut table, move empty)
@@ -154,9 +193,9 @@ priv fn emit_direct_run_fn_specs_take(
     let common = DirectWaveSpecs {
         leaves, specs, fn_idxs, release_leaves, locate, sanitizer, opt_mode,
     }
-    let built = emit_direct_run_wave(ctx, DirectWaveFeed.Owned { common, takes: move takes, decs_pool: move decs_pool }, wts, workers)?
+    let (built, glue) = emit_direct_run_wave_folded(ctx, DirectWaveFeed.Owned { common, takes: move takes, decs_pool: move decs_pool }, wts, workers, glue_mode, ir_spill_dir)?
     release_leaves = Option.None
-    built
+    (built, glue)
 }
 
 /// Receipt header without `glue_blob`, keeping `obj_stat` and `obj_cas` so

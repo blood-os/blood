@@ -677,6 +677,7 @@ struct DagView {
     obs: u64 = 0
     obs_delta: ObsDelta = ObsDelta {}
     computed: EbrView = EbrView {}
+    cold_blobs: EbrView = EbrView {}
     digests: EbrView = EbrView {}
     admitted: EbrView = EbrView {}
     params: EbrView = EbrView {}
@@ -736,17 +737,29 @@ fn dag_read_on(d: DagView, at: blood_core.SnapshotId, selector: blood_core.Selec
                 rows_read(rows.view_of(), ebr_digest(digests, key), key)
             })
             match move hit {
-                .Some(row) => row
-                .None => if d.front_raw != 0u64 {
-                    std_front_summary(d.front_raw, [], at, key)
-                } else {
-                    std.rt.shared_with_at<blood.store_v2.Store, Option<SettledRead>>(
-                        d.store,
-                        |s: blood.store_v2.Store| -> Option<SettledRead> {
-                            std_summary(s.genesis_table(at), key)
-                        },
-                    )
+                .Some(.Some(row)) => return .Some(row)
+                .Some(.None) => {
+                    if ebr_digest(digests, key) is .Some(dig) {
+                        let plain_opt = ebr_with<blood_core.OutputKey, ColdBlob, Option<Vec<u8>>>(d.cold_blobs, key, |b: ColdBlob| -> Option<Vec<u8>> {
+                            cold_blob_decompress(b)
+                        })
+                        if move plain_opt is .Some(.Some(plain)) {
+                            return .Some(SettledRead { answer: .Some(.Ready(move plain)), seen: .Present(dig) })
+                        }
+                    }
+                    return .None
                 }
+                .None => ()
+            }
+            if d.front_raw != 0u64 {
+                std_front_summary(d.front_raw, [], at, key)
+            } else {
+                std.rt.shared_with_at<blood.store_v2.Store, Option<SettledRead>>(
+                    d.store,
+                    |s: blood.store_v2.Store| -> Option<SettledRead> {
+                        std_summary(s.genesis_table(at), key)
+                    },
+                )
             }
         }
     }
@@ -763,17 +776,24 @@ fn dag_digest_on(d: DagView, at: blood_core.SnapshotId, key: blood_core.OutputKe
         rows_digest(rows.view_of(), ebr_digest(digests, key), key)
     })
     match hit {
-        .Some(found) => found
-        .None => if d.front_raw != 0u64 {
-            genesis_digest(d.front_raw, [], at, key)
-        } else {
-            std.rt.shared_with_at<blood.store_v2.Store, Option<blood_core.ContentDigest>>(
-                d.store,
-                |s: blood.store_v2.Store| -> Option<blood_core.ContentDigest> {
-                    genesis_digest(0u64, s.genesis_table(at), at, key)
-                },
-            )
+        .Some(.Some(found)) => return .Some(found)
+        .Some(.None) => {
+            if ebr_with<blood_core.OutputKey, ColdBlob, bool>(d.cold_blobs, key, |_b: ColdBlob| -> bool { true }) is .Some(true) {
+                return ebr_digest(digests, key)
+            }
+            return .None
         }
+        .None => ()
+    }
+    if d.front_raw != 0u64 {
+        genesis_digest(d.front_raw, [], at, key)
+    } else {
+        std.rt.shared_with_at<blood.store_v2.Store, Option<blood_core.ContentDigest>>(
+            d.store,
+            |s: blood.store_v2.Store| -> Option<blood_core.ContentDigest> {
+                genesis_digest(0u64, s.genesis_table(at), at, key)
+            },
+        )
     }
 }
 
@@ -791,7 +811,19 @@ fn dag_output_on<T: std.Storable>(d: DagView, at: blood_core.SnapshotId, key: bl
     let hit = ebr_with<blood_core.Product, Vec<blood_core.Output>, ()>(d.computed, key.provider, |rows: Vec<blood_core.Output>| {
         result = rows_decode(rows.view_of(), ebr_digest(digests, key), key, decode)
     })
-    if hit is .Some(_) { return result }
+    if hit is .Some(_) {
+        if result.kind is .Missing {
+            if ebr_digest(digests, key) is .Some(dig) {
+                let plain_opt = ebr_with<blood_core.OutputKey, ColdBlob, Option<Vec<u8>>>(d.cold_blobs, key, |b: ColdBlob| -> Option<Vec<u8>> {
+                    cold_blob_decompress(b)
+                })
+                if move plain_opt is .Some(.Some(plain)) {
+                    return settled_decode_ready(.Present(dig), false, plain.view_of(), decode)
+                }
+            }
+        }
+        return result
+    }
     if d.front_raw != 0u64 { return genesis_decode(d.front_raw, [], at, key, decode) }
     std.rt.shared_with_at<blood.store_v2.Store, ()>(d.store, |s: blood.store_v2.Store| {
         result = genesis_decode(0u64, s.genesis_table(at), at, key, decode)

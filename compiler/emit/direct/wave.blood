@@ -8,11 +8,116 @@ namespace blood.emit;
 /// The most lanes one emit wave runs, however many `workers` the caller asks for.
 pub const DIRECT_WAVE_WIDTH_MAX: u64 = 32
 
+/// How a wave folds each completed shard's hoisted glue into a shared pool immediately after
+/// lowering, releasing raw per-shard `glue_defs` before the next shard starts.
+@derive(Copy)
+priv enum WaveGlueMode {
+    /// Leave raw glue attached on every returned `DirectBuiltShard`.
+    Keep
+    /// Cold emit: pool by key (first body wins on equal rendered text), tracking `refs_agree`.
+    Cold { seal: bool }
+    /// Partial emit: verify each `(ref, def)` digest and merge into a fresh pool.
+    Partial { seal: bool }
+}
+
+/// Shared deduplicated glue state filled incrementally by wave lanes.
+priv struct WaveGlueState {
+    priv pool: GluePool = GluePool {}
+    priv refs: Map<str, blood.Hash> = Map.new()
+    priv refs_agree: bool = true
+    priv merge_ok: bool = true
+}
+
+/// Deduplicated pool and optional pre-sealed `.k2g` frames returned by a folded wave.
+priv struct WaveGlueResult {
+    priv pool: GluePool = GluePool {}
+    priv refs: Map<str, blood.Hash> = Map.new()
+    priv presealed: Option<SealedBuiltGlue> = .None
+    priv refs_agree: bool = true
+    priv merge_ok: bool = true
+}
+
+/// One bucket's folded glue slot (aligned to input order `at`).
+priv struct WaveGlueSlot {
+    priv in_step: bool = false
+    priv sealed: Option<(blood.Hash, Vec<u8>)> = .None
+}
+
 /// One bucket's answer from a wave lane, tagged with its index in the wave's input order.
 priv enum DirectWaveOut {
-    Built { at: u64, shard: DirectBuiltShard }
+    Built { at: u64, shard: DirectBuiltShard, glue: Option<WaveGlueSlot> }
     /// The bucket's `EmitFault`, carried verbatim back to `emit_direct_run_wave`.
     Fault { at: u64, fault: EmitFault }
+}
+
+/// Minimum IR size (bytes) worth spilling to a scratch `.ll` file right after a shard finishes
+/// lowering inside `emit_direct_run_wave_folded`.
+priv const EMIT_IR_SPILL_MIN: u64 = 65536u64
+
+/// Spill `shard.ir` to a scratch `.ll` file under `ir_spill_dir` when present and large enough,
+/// freeing the in-memory IR string before the lane lowers its next shard.
+priv fn emit_direct_spill_shard_ir(mut shard: DirectBuiltShard, ir_spill_dir: Option<str>) fails { EmitFault } {
+    let .Some(dir) = ir_spill_dir else { return }
+    let len = shard.ir.len()
+    if len < EMIT_IR_SPILL_MIN { return }
+    let path = "$dir/s-${shard.bucket.label()}.ll"
+    provide { std.os.Libc } { emit_write_exclusive(path, shard.ir)? }
+    shard.ir_file = .Some(move path)
+    shard.ir_len = len
+    shard.ir = ""
+}
+
+/// Take hoisted glue off `shard`, optionally seal its `.k2g` frame, and fold it immediately into
+/// `glue_state` so raw `glue_defs` are freed before the lane lowers its next shard.
+priv fn emit_direct_fold_shard_glue(
+    mut shard: DirectBuiltShard,
+    mode: WaveGlueMode,
+    glue_state: std.sync.Mutex<WaveGlueState>,
+) -> Option<WaveGlueSlot> fails { EmitFault } {
+    if mode is .Keep { return .None }
+    let refs = std.mem.replace<Vec<ParGlueRef>>(mut shard.glue_refs, [])
+    let defs = std.mem.replace<Vec<compiler.IrGlueDef>>(mut shard.glue_defs, [])
+    let support = std.mem.replace<ParGlueSupport>(mut shard.glue_support, emit_glue_empty_support())
+    let in_step = obj_shard_glue_in_step(refs.view_of(), defs.view_of())
+    let g = ObjShardGlue { refs, defs, support }
+    let (seal, is_cold) = match mode {
+        .Cold { seal } => (seal, true)
+        .Partial { seal } => (seal, false)
+        .Keep => (false, false)
+    }
+    let sealed: Option<(blood.Hash, Vec<u8>)> = if seal { emit_receipt_seal_one(g) } else { .None }
+    let res: Result<(), EmitFault> = glue_state.with(|mut st: WaveGlueState| -> Result<(), EmitFault> {
+        try {
+            if is_cold {
+                let ObjShardGlue { refs: r, defs: d, support: s } = move g
+                emit_record_glue_pool_keyed_owned(mut st.pool, mut st.refs, move d, r.view_of(), s)?
+                if seal && st.refs_agree {
+                    if !in_step {
+                        st.refs_agree = false
+                    } else {
+                        for rr in r {
+                            match st.refs.get_view(rr.sym) {
+                                .Some(prev) => if !prev.eq(rr.def) { st.refs_agree = false; break }
+                                .None => { st.refs_agree = false; break }
+                            }
+                        }
+                    }
+                }
+            } else if st.merge_ok {
+                if !emit_receipt_merge_glue_owned(mut st.pool, mut st.refs, move g)? {
+                    st.merge_ok = false
+                }
+            }
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+    })
+    match res {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+    .Some(WaveGlueSlot { in_step, sealed })
 }
 
 /// One wave lane's answers, written only by the worker holding the lane.
@@ -495,6 +600,9 @@ priv fn emit_direct_wave_lane(
     feed: DirectWaveLaneFeed,
     owned: std.sync.Mutex<Vec<DirectWaveTake>>,
     owned_decs: std.sync.Mutex<Vec<Option<blood.link.DecodedClosed>>>,
+    glue_mode: WaveGlueMode,
+    glue_state: std.sync.Mutex<WaveGlueState>,
+    ir_spill_dir: Option<str>,
     order: Vec<u64>,
     next: std.sync.Atomic<u64>,
     mut lane: DirectWaveLane,
@@ -524,7 +632,9 @@ priv fn emit_direct_wave_lane(
                     )?
                 }
             }
-            DirectWaveOut.Built { at, shard }
+            let glue = emit_direct_fold_shard_glue(mut shard, glue_mode, glue_state)?
+            emit_direct_spill_shard_ir(mut shard, ir_spill_dir)?
+            DirectWaveOut.Built { at, shard, glue }
         } catch {
             fault => DirectWaveOut.Fault { at, fault }
         }
@@ -543,8 +653,20 @@ priv fn emit_direct_run_wave(
     wts: Vec<u64>,
     workers: u64,
 ) -> Vec<DirectBuiltShard> fails { EmitFault } {
+    let (out, _) = emit_direct_run_wave_folded(ctx, move feed, wts, workers, .Keep)?
+    out
+}
+
+priv fn emit_direct_run_wave_folded(
+    ctx: DirectWorkerCtx,
+    move feed: DirectWaveFeed,
+    wts: Vec<u64>,
+    workers: u64,
+    glue_mode: WaveGlueMode,
+    ir_spill_dir: Option<str> = .None,
+) -> (Vec<DirectBuiltShard>, WaveGlueResult) fails { EmitFault } {
     let total = wts.len()
-    if total == 0u64 { return [] }
+    if total == 0u64 { return ([], WaveGlueResult {}) }
     let order = emit_sort_indices_desc(wts)
     let w_n: u64 = if workers < 1u64 { 1u64 } else if workers > DIRECT_WAVE_WIDTH_MAX { DIRECT_WAVE_WIDTH_MAX } else { workers }
     let width: u64 = if total < w_n { total } else { w_n }
@@ -556,32 +678,45 @@ priv fn emit_direct_run_wave(
     }
     let owned: std.sync.Mutex<Vec<DirectWaveTake>> = std.sync.Mutex.new(move takes)
     let owned_decs: std.sync.Mutex<Vec<Option<blood.link.DecodedClosed>>> = std.sync.Mutex.new(move decs_pool)
+    let init_refs_agree = match glue_mode { .Cold { seal } => seal, _ => true }
+    let glue_state: std.sync.Mutex<WaveGlueState> = std.sync.Mutex.new(WaveGlueState { refs_agree: init_refs_agree })
     let lanes: Vec<DirectWaveLane> = Vec.with_capacity(width)
     for _l in 0..width { lanes.push(DirectWaveLane {}) }
     if width <= 1u64 {
-        emit_direct_wave_lane(ctx, lane_feed, owned, owned_decs, order, next, mut lanes[0])
+        emit_direct_wave_lane(ctx, lane_feed, owned, owned_decs, glue_mode, glue_state, ir_spill_dir, order, next, mut lanes[0])
     } else {
         let batch = std.buf.slice_mut<DirectWaveLane>(mut lanes.items, 0u64, width)
         provide { std.tasks.Tasks = std.tasks.PoolTasks } {
             std.tasks.par_for_chunks_mut<DirectWaveLane>(mut batch, 1u64, |_lane: u64, mut chunk: [DirectWaveLane]| {
-                emit_direct_wave_lane(ctx, lane_feed, owned, owned_decs, order, next, mut chunk[0])
+                emit_direct_wave_lane(ctx, lane_feed, owned, owned_decs, glue_mode, glue_state, ir_spill_dir, order, next, mut chunk[0])
             })
         }
     }
     let _ = std.sync.Atomic.into_inner(move next)
     let _ = std.sync.Mutex.into_inner<Vec<DirectWaveTake>>(move owned)
     let rem_decs = std.sync.Mutex.into_inner<Vec<Option<blood.link.DecodedClosed>>>(move owned_decs)
+    let gs = std.sync.Mutex.into_inner<WaveGlueState>(move glue_state)
     let rem_n = rem_decs.len()
     emit_buf_drop_opt_decs(move rem_decs, emit_buf_worker_count(rem_n, workers))
     let slots: Vec<Option<DirectBuiltShard>> = Vec.with_capacity(total)
-    for _s in 0..total { slots.push(Option<DirectBuiltShard>.None) }
+    let want_seal = match glue_mode { .Cold { seal } | .Partial { seal } => seal, .Keep => false }
+    let g_slots: Vec<Option<WaveGlueSlot>> = if want_seal { Vec.with_capacity(total) } else { [] }
+    for _s in 0..total {
+        slots.push(Option<DirectBuiltShard>.None)
+        if want_seal { g_slots.push(Option<WaveGlueSlot>.None) }
+    }
     let fault_at: u64 = total
     let fault: Option<EmitFault> = Option.None
     for lane in move lanes {
         let outs = lane.outs
         for o in move outs {
             match o {
-                DirectWaveOut.Built { at, shard } => { if at < total { slots[at] = Option.Some(shard) } }
+                DirectWaveOut.Built { at, shard, glue } => {
+                    if at < total {
+                        slots[at] = Option.Some(shard)
+                        if want_seal { g_slots[at] = glue }
+                    }
+                }
                 DirectWaveOut.Fault { at, fault: f } => {
                     if at < fault_at {
                         fault_at = at
@@ -599,7 +734,26 @@ priv fn emit_direct_run_wave(
         }
         out.push(sh)
     }
-    out
+    let presealed: Option<SealedBuiltGlue> = if want_seal {
+        let sealed_vec: Vec<Option<(blood.Hash, Vec<u8>)>> = Vec.with_capacity(total)
+        let in_step_vec: Vec<bool> = Vec.with_capacity(total)
+        for gs_opt in move g_slots {
+            match move gs_opt {
+                .Some(s) => {
+                    sealed_vec.push(move s.sealed)
+                    in_step_vec.push(s.in_step)
+                }
+                .None => {
+                    sealed_vec.push(.None)
+                    in_step_vec.push(false)
+                }
+            }
+        }
+        .Some(SealedBuiltGlue { sealed: sealed_vec, in_step: in_step_vec })
+    } else {
+        .None
+    }
+    (out, WaveGlueResult { pool: gs.pool, refs: gs.refs, presealed, refs_agree: gs.refs_agree, merge_ok: gs.merge_ok })
 }
 
 /// `table`'s callee, const and label rows matching `need_u` by unit id (last row wins), for

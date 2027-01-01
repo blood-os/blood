@@ -210,6 +210,51 @@ priv fn emit_receipt_merge_glue(mut pool: GluePool, mut glue_refs: Map<str, bloo
     emit_receipt_commit_glue_fresh(mut pool, move fresh, support)?
 }
 
+priv fn emit_merge_named_map(mut held: Map<str, str>, move incoming: Map<str, str>, what: str) fails { EmitFault } {
+    let entries = Map.into_entries(move incoming)
+    for entry in move entries {
+        let (k, v) = move entry
+        match held.get_view(k) {
+            .Some(have) => if have != v { fail EmitFault.BodyGap { item: k, reason: "two shards hoist one ${what} with different rows" } }
+            .None => held.insert(move k, move v)
+        }
+    }
+}
+
+/// Merge a wave-deduplicated [[GluePool]] (whose entries were already hash-verified by
+/// [[emit_receipt_merge_glue_owned]] against `src_refs`) into `pool` and `glue_refs`, returning
+/// `false` on any hash or support-row disagreement.
+priv fn emit_receipt_merge_glue_pool(
+    mut pool: GluePool,
+    mut glue_refs: Map<str, blood.Hash>,
+    move src: GluePool,
+    move src_refs: Map<str, blood.Hash>,
+) -> bool fails { EmitFault } {
+    let GluePool { defs, types, decls, attrs } = move src
+    let def_entries = Map.into_entries(move defs)
+    let fresh: Vec<compiler.IrGlueDef> = []
+    for entry in move def_entries {
+        let (sym, def) = move entry
+        let .Some(h) = src_refs.lookup(sym) else { return false }
+        if glue_refs.lookup(sym) is .Some(prev) {
+            if !prev.eq(h) { return false }
+            continue
+        }
+        glue_refs.insert(sym, h)
+        fresh.push(move def)
+    }
+    try {
+        for def in move fresh { emit_pool_glue_def_owned(mut pool, move def)? }
+        emit_merge_named_map(mut pool.types, move types, "type")?
+        emit_merge_named_map(mut pool.decls, move decls, "decl")?
+        emit_merge_named_map(mut pool.attrs, move attrs, "attr")?
+        true
+    } catch {
+        EmitFault.BodyGap { .. } => false
+        err => fail err
+    }
+}
+
 /// Like [[emit_receipt_merge_glue]], taking ownership of a freshly unpacked [[ObjShardGlue]] so
 /// unseen glue bodies move straight into `pool.defs` instead of cloning.
 priv fn emit_receipt_merge_glue_owned(mut pool: GluePool, mut glue_refs: Map<str, blood.Hash>, move g: ObjShardGlue) -> bool fails { EmitFault } {
@@ -407,6 +452,81 @@ priv fn emit_receipt_take_built_glue(mut built: Vec<DirectBuiltShard>) -> (Vec<O
 priv struct SealedBuiltGlue {
     priv sealed: Vec<Option<(blood.Hash, Vec<u8>)>>
     priv in_step: Vec<bool>
+}
+
+/// Key every `GlueShard` in `specs` directly from the already-partitioned, sorted `glue` buckets
+/// without rebuilding a `Map<str, IrGlueDef>`.
+priv fn emit_receipt_glue_specs_from_buckets(
+    specs: Vec<ShardSpec>,
+    glue_refs: Map<str, blood.Hash>,
+    glue: Vec<Vec<compiler.IrGlueDef>>,
+    sup_types: Map<str, str>,
+    sup_decls: Map<str, str>,
+    sup_attrs: Map<str, str>,
+    target: str,
+    emitter: compiler.UnitEmitterId,
+    locate: compiler.LocateMode,
+) -> Map<u8, (blood.Hash, Vec<ParGlueRef>)> {
+    let glue_buckets: Vec<u8> = []
+    for spec in specs {
+        if spec.kind is ShardKind.GlueShard { bucket } { glue_buckets.push(bucket) }
+    }
+    if glue_buckets.len() == 0u64 { return Map.new<u8, (blood.Hash, Vec<ParGlueRef>)>() }
+    let prefix = obj_receipt_glue_prefix(target, emitter, locate)
+    if glue_buckets.len() == 1u64 {
+        let out = Map.with_capacity<u8, (blood.Hash, Vec<ParGlueRef>)>(1u64)
+        let bucket = glue_buckets[0]
+        out.insert(bucket, emit_receipt_glue_bucket_key_sorted(bucket, glue, glue_refs, prefix, sup_types, sup_decls, sup_attrs))
+        return out
+    }
+    let keyed = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(glue_buckets.view_of(), |bucket: u8| -> (blood.Hash, Vec<ParGlueRef>) {
+            emit_receipt_glue_bucket_key_sorted(bucket, glue, glue_refs, prefix, sup_types, sup_decls, sup_attrs)
+        })
+    }
+    let out = Map.with_capacity<u8, (blood.Hash, Vec<ParGlueRef>)>(glue_buckets.len())
+    let bi: u64 = 0u64
+    for one in move keyed {
+        if bi >= glue_buckets.len() { break }; out.insert(glue_buckets[bi], one); bi += 1u64
+    }
+    out
+}
+
+priv fn emit_receipt_glue_bucket_key_sorted(
+    bucket: u8,
+    glue: Vec<Vec<compiler.IrGlueDef>>,
+    glue_refs: Map<str, blood.Hash>,
+    prefix: Vec<u8>,
+    sup_types: Map<str, str>,
+    sup_decls: Map<str, str>,
+    sup_attrs: Map<str, str>,
+) -> (blood.Hash, Vec<ParGlueRef>) {
+    let want_syms = Set.new<str>()
+    let want_types = Set.new<str>()
+    let grefs: Vec<ParGlueRef> = if bucket.to_u32() < EMIT_GLUE_SHARD_COUNT && bucket.to_u64() < glue.len() {
+        let defs = glue[bucket.to_u64()].view_of()
+        let out: Vec<ParGlueRef> = Vec.with_capacity(defs.len())
+        for d in defs {
+            if glue_refs.lookup(d.sym) is Option.Some { value: h } {
+                out.push(ParGlueRef { sym: d.sym.clone(), def: h })
+            }
+            for s in d.used_syms { want_syms.insert_str_view(s); () }
+            for t in d.used_types { want_types.insert_str_view(t); () }
+        }
+        out
+    } else { [] }
+    let support_digest = emit_receipt_glue_support_digest_names(want_syms, want_types, sup_types, sup_decls, sup_attrs)
+    let key = obj_receipt_glue_spec(prefix.view_of(), support_digest, bucket, grefs)
+    (key, grefs)
+}
+
+/// Seal each built function shard's hoisted glue and immediately free the raw glue bodies and
+/// support rows across `workers` (used on the cold receipt path where `.k2g` frames replace `built`).
+priv fn emit_receipt_seal_built_glue_release(mut built: Vec<DirectBuiltShard>, workers: u64) -> SealedBuiltGlue {
+    let (items, in_step) = emit_receipt_take_built_glue(mut built)
+    let sealed = emit_receipt_seal_glue(items.view_of())
+    emit_receipt_release_glue(mut items, workers)
+    SealedBuiltGlue { sealed, in_step }
 }
 
 /// Seal each built function shard's hoisted glue without cloning or discarding it, restoring

@@ -277,6 +277,7 @@ priv struct PendingCloseWrite {
     priv bakes: Option<(Vec<u8>, blood_core.ContentDigest)> = .None
     priv manifest: CloseManifest
     priv prior: Option<CloseManifest.Head> = .None
+    priv spilled: Map<blood.Hash, SpilledRawUnit> = Map.new()
 }
 
 /// Commit-time header of a verified `CloseManifest` frame, keyed by its BLAKE3 frame trailer digest
@@ -1598,13 +1599,31 @@ priv struct CloseUnitDigests {
 /// Computes the two ref-based per-unit snapshot digests for `unit_indices[slice]` in order on one
 /// reusable scratch buffer, reading only the borrowed `units` and `unit_hashes` (each unit's
 /// nominal-key digest is captured earlier by `finish_collect_nominals` before clearing).
-priv fn close_unit_digests_slice(units: [FinalUnit], unit_indices: [u64], unit_hashes: Set<blood.Hash>, slice: WorkSlice) -> Vec<CloseUnitDigests> {
+priv fn close_const_refs_digest_quote(refs: [Option<blood.Hash>], quote_refs: [u32], mut buf: Vec<u8>) -> blood_core.ContentDigest {
+    buf.clear()
+    let qi: u64 = 0u64
+    for i in 0..refs.len() {
+        let .Some(h) = refs[i] else { continue }
+        if quote_ref_at_cursor(quote_refs, i, mut qi) { continue }
+        if blood.ingest.slot_handle_lineage(h) is .Some(lin) {
+            bind.Pack.pack(as_id(lin), mut buf.items)
+        }
+    }
+    blood_core.digest(CLOSE_CONST_REFS_TAG, buf.view_of())
+}
+
+priv fn close_unit_digests_slice(units: [FinalUnit], unit_indices: [u64], unit_hashes: Set<blood.Hash>, slice: WorkSlice, spilled: Map<blood.Hash, SpilledRawUnit> = Map.new()) -> Vec<CloseUnitDigests> {
     let buf: Vec<u8> = Vec.with_capacity<u8>(1024u64)
     let out: Vec<CloseUnitDigests> = Vec.with_capacity(slice.hi - slice.lo)
     for i in slice.lo..slice.hi {
         let fu = units[unit_indices[i]]
+        let cr = if fu.unit.unit.body.len() == 0 && !spilled.is_empty() && spilled.get_view(fu.content) is .Some(sp) {
+            close_const_refs_digest_quote(fu.unit.refs.view_of(), sp.quote_refs.view_of(), mut buf)
+        } else {
+            close_const_refs_digest(fu.unit.refs.view_of(), fu.unit.unit.refs.view_of(), mut buf)
+        }
         out.push(CloseUnitDigests {
-            const_refs: close_const_refs_digest(fu.unit.refs.view_of(), fu.unit.unit.refs.view_of(), mut buf)
+            const_refs: cr
             non_unit_sig_refs: close_non_unit_refs_digest(fu.unit.refs.view_of(), unit_hashes, mut buf)
         })
     }
@@ -1614,13 +1633,13 @@ priv fn close_unit_digests_slice(units: [FinalUnit], unit_indices: [u64], unit_h
 /// Every unit's two ref-based snapshot digests in `unit_indices` order: one slice and scratch
 /// buffer per worker across `PoolTasks` from `CLOSE_PAR_UNITS_MIN` units (up to `max_workers`
 /// threads), or on this thread when smaller or `max_workers <= 1`.
-priv fn close_unit_digests_all(units: [FinalUnit], unit_indices: [u64], unit_hashes: Set<blood.Hash>, max_workers: u64) -> Vec<CloseUnitDigests> {
+priv fn close_unit_digests_all(units: [FinalUnit], unit_indices: [u64], unit_hashes: Set<blood.Hash>, max_workers: u64, spilled: Map<blood.Hash, SpilledRawUnit> = Map.new()) -> Vec<CloseUnitDigests> {
     if max_workers <= 1u64 || unit_indices.len() < CLOSE_PAR_UNITS_MIN {
-        return close_unit_digests_slice(units, unit_indices, unit_hashes, WorkSlice { lo: 0, hi: unit_indices.len() })
+        return close_unit_digests_slice(units, unit_indices, unit_hashes, WorkSlice { lo: 0, hi: unit_indices.len() }, spilled)
     }
     let parts: Vec<Vec<CloseUnitDigests>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         let slices = work_slices(unit_indices.len(), std.num.min<u64>(std.tasks.Tasks.width(), max_workers))
-        std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> Vec<CloseUnitDigests> { close_unit_digests_slice(units, unit_indices, unit_hashes, s) })
+        std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> Vec<CloseUnitDigests> { close_unit_digests_slice(units, unit_indices, unit_hashes, s, spilled) })
     }
     join_slices(move parts, unit_indices.len())
 }
