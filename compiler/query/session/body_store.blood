@@ -34,6 +34,86 @@ pub enum BodyFault {
     Storage
 }
 
+/// ZSTD-compressed packed `blood.Unit` held in memory during a wide `drop_resident_checked` close
+/// so `cone.units`, `final_units`, and `close_save_snapshot` never retain all unpacked IR bodies
+/// simultaneously. Carries the exact header metadata needed without decompressing until encode.
+priv struct SpilledRawUnit {
+    priv blob: ColdBlob
+    priv content_digest: blood.Hash
+    priv body_len: u32
+    priv strings_len: u32
+    priv urefs_len: u32
+    priv quote_refs: Vec<u32>
+}
+
+/// Computes `content_digest` before clearing unresolved ref payloads, packs `u` with
+/// `close_pack_raw_unit`, and compresses it into a `SpilledRawUnit` when it shrinks below raw size
+/// and has no `CallbackResult` refs. Returns `.None` to leave tiny/incompressible units inline.
+priv fn close_spill_raw_unit(
+    mut u: blood.Unit,
+    mut raw: Vec<u8>,
+    mut zbuf: Vec<u8>,
+    mut scratch: std.compress.zstd.CompressScratch,
+) -> Option<SpilledRawUnit> {
+    if u.body.len() == 0 || blood.link.unit_has_callback_result(u) { return .None }
+    if u.body.len() > std.u32.MAX.to_u64() || u.strings.len() > std.u32.MAX.to_u64() || u.refs.len() > std.u32.MAX.to_u64() {
+        return .None
+    }
+    let quote_refs: Vec<u32> = []
+    if !close_collect_quote_refs_into(u.refs.view_of(), mut quote_refs) { return .None }
+    let content_digest = raw_unit_content_digest_into(u, mut raw)
+    let body_len = u.body.len().to_u32()
+    let strings_len = u.strings.len().to_u32()
+    let urefs_len = u.refs.len().to_u32()
+    clear_closed_unit_refs(mut u)
+    raw.clear()
+    close_pack_raw_unit(u, mut raw.items)
+    if raw.len() == 0 || raw.len() > QUERY_UNPACK_LIMIT { return .None }
+    let blob = cold_blob_compress_into(raw.view_of(), mut scratch, mut zbuf) ?? return .None
+    .Some(SpilledRawUnit {
+        blob: move blob,
+        content_digest,
+        body_len,
+        strings_len,
+        urefs_len,
+        quote_refs: move quote_refs,
+    })
+}
+
+/// Decompresses and unpacks `sp.blob` back into a `blood.Unit`.
+priv fn close_unspill_raw_unit(
+    sp: SpilledRawUnit,
+    mut raw: Vec<u8>,
+    mut scratch: std.compress.zstd.DecompressScratch,
+) -> Option<blood.Unit> {
+    if !cold_blob_decompress_into(sp.blob, mut scratch, mut raw) { return .None }
+    let slice = raw.view_of()
+    let res = try {
+        let r = query_reader_within(slice, QUERY_UNPACK_LIMIT)?
+        let u = close_unpack_raw_unit(slice, mut r)?
+        bind.finished(slice, r)?
+        u
+    }
+    res.ok()
+}
+
+/// Restores every spilled unit body in `spilled` back into `program.units` (used only when
+/// `close-cache` is ineligible or fails to commit so callers always get a complete eager bundle).
+priv fn close_restore_spilled_units(mut program: ClosedBundle, move spilled: Map<blood.Hash, SpilledRawUnit>) {
+    if spilled.is_empty() { return }
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let raw: Vec<u8> = []
+    for i in 0..program.units.len() {
+        let fu = program.units[i]
+        if fu.is_lazy() || fu.unit.unit.body.len() != 0 { continue }
+        if spilled.get_view(fu.content) is .Some(sp) {
+            if close_unspill_raw_unit(sp, mut raw, mut scratch) is .Some(u) {
+                program.units[i].unit.unit = move u
+            }
+        }
+    }
+}
+
 /// Handle to one packed `blood.Unit` slice inside a `CloseBodyStore` chunk frame, paired with the
 /// eager scalar metadata needed before body materialization.
 @derive(Copy, Eq, bind.Pack)
@@ -377,6 +457,7 @@ priv fn close_encode_bucket_with(
     mut raw: Vec<u8>,
     mut bodies: Vec<u8>,
     mut scratch: std.compress.zstd.CompressScratch,
+    spilled: Map<blood.Hash, SpilledRawUnit> = Map.new(),
 ) -> Option<(Vec<u8>, blood_core.ContentDigest, u32)> {
     if idxs.len() > std.u32.MAX.to_u64() { return .None }
     bodies.clear()
@@ -384,6 +465,7 @@ priv fn close_encode_bucket_with(
     let chunk_plain: Vec<u8> = Vec.with_capacity(CLOSE_BODY_CHUNK_TARGET)
     let chunks: Vec<CloseBodyChunk> = []
     let quote_refs: Vec<u32> = []
+    let decomp_scratch = std.compress.zstd.DecompressScratch.new()
     bind.Pack.pack(idxs.len(), mut heads_raw.items)
     let g_lo: u64 = 0u64
     let g_idx: u64 = 0u64
@@ -429,14 +511,30 @@ priv fn close_encode_bucket_with(
                 if uidx >= units.len() { return .None }
                 let fu = units[uidx]
                 if fu.is_lazy() || close_hash_is_zero(fu.content_digest) { return .None }
-                let u = fu.unit.unit
-                if u.body.len() > std.u32.MAX.to_u64() || u.strings.len() > std.u32.MAX.to_u64() {
-                    return .None
+                let ulen: u64 = 0u64
+                let sp_body_len: u32 = 0u32
+                let sp_str_len: u32 = 0u32
+                let sp_urefs_len: u32 = 0u32
+                let used_spill = false
+                if fu.unit.unit.body.len() == 0 && !spilled.is_empty() && spilled.get_view(fu.content) is .Some(sp) {
+                    if !cold_blob_decompress_into(sp.blob, mut decomp_scratch, mut raw) { return .None }
+                    ulen = raw.len()
+                    sp_body_len = sp.body_len
+                    sp_str_len = sp.strings_len
+                    sp_urefs_len = sp.urefs_len
+                    quote_refs.clear()
+                    for qr in sp.quote_refs { quote_refs.push(qr) }
+                    used_spill = true
+                } else {
+                    let u = fu.unit.unit
+                    if u.body.len() > std.u32.MAX.to_u64() || u.strings.len() > std.u32.MAX.to_u64() {
+                        return .None
+                    }
+                    if !close_collect_quote_refs_into(u.refs.view_of(), mut quote_refs) { return .None }
+                    raw.clear()
+                    close_pack_raw_unit(u, mut raw.items)
+                    ulen = raw.len()
                 }
-                if !close_collect_quote_refs_into(u.refs.view_of(), mut quote_refs) { return .None }
-                raw.clear()
-                close_pack_raw_unit(u, mut raw.items)
-                let ulen = raw.len()
                 if ulen == 0u64 || ulen > QUERY_UNPACK_LIMIT { return .None }
                 if !chunk_plain.is_empty() &&
                     (chunk_plain.len() >= CLOSE_BODY_CHUNK_TARGET ||
@@ -464,9 +562,20 @@ priv fn close_encode_bucket_with(
                         }
                     }
                 }
-                close_pack_bucket_head(
-                    uidx, fu, quote_refs.view_of(), ci, in_off, ulen.to_u32(), mut heads_raw,
-                )
+                if used_spill {
+                    close_pack_bucket_head_prefix(
+                        uidx, fu.id, fu.content, fu.content_digest, fu.unit.unit.hash,
+                        sp_body_len, sp_str_len, sp_urefs_len,
+                        quote_refs.view_of(), fu.unit.refs.view_of(), fu.unit.symbol, mut heads_raw.items,
+                    )
+                    close_pack_origin(fu.unit.origin, mut heads_raw)
+                    close_pack_unit_tail(fu.unit.inst_digest, fu.unit.stub_marks, mut heads_raw.items)
+                    close_pack_bucket_head_body_ref(ci, in_off, ulen.to_u32(), mut heads_raw.items)
+                } else {
+                    close_pack_bucket_head(
+                        uidx, fu, quote_refs.view_of(), ci, in_off, ulen.to_u32(), mut heads_raw,
+                    )
+                }
             }
             if !close_flush_body_chunk(mut chunk_plain, mut scratch, mut bodies, mut chunks) {
                 return .None

@@ -804,6 +804,152 @@ priv fn close_set_miss(mut cache: Cache, reason: blood.drive_core.CloseProfile.R
     cache.stats.close = .Some(cur)
 }
 
+/// Stream `.Instance` rows out of `wave.computed` / `wave.cold_blobs` into compact ZSTD-compressed
+/// `CompactPredecodedUnit` slots, collecting `seeds`, `extra_consts`, and `dead_preopen` in the
+/// same pass so wide closes never hold all unpacked `InstanceBody` structs in memory at once.
+priv fn predecode_close_units_compact(
+    mut cache: Cache,
+    mut wave: Wave,
+    units: [DevRow],
+    graph_nodes: Set<CloseNode>,
+    close_mask: u8,
+    track_reads: bool,
+    mut seeds: Vec<blood_core.DefId>,
+    mut opened_consts: Set<blood_core.DefId>,
+    mut dead_preopen: Vec<DevKey>,
+    mut dead_seen: Set<blood.Hash>,
+) -> (ClosePredecoded, ClosePredecodedReads) needs { std.sys.Fs } fails { QueryFault } {
+    let n = units.len()
+    let reads = if track_reads {
+        ClosePredecodedReads {
+            checked: Vec.filled<blood_core.ContentDigest>(n, blood_core.ContentDigest.zero())
+            calls: Vec.filled<blood_core.ContentDigest>(n, blood_core.ContentDigest.zero())
+        }
+    } else { ClosePredecodedReads {} }
+    let compact: Vec<Option<CompactPredecodedUnit>> = [.None for _ in 0..n]
+    let index = Map.with_capacity<DevKey, u32>(n)
+    let cscratch = std.compress.zstd.CompressScratch.new()
+    let dscratch = std.compress.zstd.DecompressScratch.new()
+    let zbuf: Vec<u8> = []
+    let decomp_buf: Vec<u8> = []
+    let batch_num: u64 = 0
+    for i in 0..n {
+        let row = units[i]
+        seeds.push(row.key.id)
+        let inst = row.key.instance()
+        let rows_opt = wave.computed.remove(inst)
+        let cold_opt: Option<ColdBlob> = if wave.cold_blobs.len() != 0 {
+            wave.cold_blobs.remove(output_key(inst, .CheckedUnit))
+        } else { Option<ColdBlob>.None }
+        let .Some(rows) = move rows_opt else {
+            if move cold_opt is .Some(b) { wave.cold_blobs.insert(output_key(inst, .CheckedUnit), move b) }
+            continue
+        }
+        let checked_key = output_key(inst, .CheckedUnit)
+        let calls_key = output_key(inst, .Calls)
+        if outputs_refused(rows.view_of()) {
+            wave.computed.insert(inst, move rows)
+            if move cold_opt is .Some(b) { wave.cold_blobs.insert(checked_key, move b) }
+            continue
+        }
+        let calls_opt = predecode_close_calls(rows.view_of())
+        let .Some(calls) = move calls_opt else {
+            wave.computed.insert(inst, move rows)
+            if move cold_opt is .Some(b) { wave.cold_blobs.insert(checked_key, move b) }
+            continue
+        }
+        let kept_blob: Option<ColdBlob> = .None
+        let checked_digest = blood_core.ContentDigest.zero()
+        let raw_bytes: Option<Vec<u8>> = .None
+        for out in rows.view_of() {
+            if !(out.facet is .CheckedUnit) { continue }
+            if out.answer is .Ready(bytes) {
+                if track_reads { checked_digest = close_output_digest(wave, checked_key, out) }
+                raw_bytes = .Some(bytes.view_of().to_vec())
+            }
+            break
+        }
+        let body_opt: Option<InstanceBody> = if move raw_bytes is .Some(rb) {
+            kept_blob = cold_blob_compress_into(rb.view_of(), mut cscratch, mut zbuf)
+            (try decode_instance_body(rb.view_of())).ok()
+        } else if move cold_opt is .Some(blob) {
+            if track_reads {
+                checked_digest = wave.memo.digests.get_cloned(checked_key) ?? blood_core.ContentDigest.zero()
+            }
+            let ok = cold_blob_decompress_into(blob, mut dscratch, mut decomp_buf)
+            kept_blob = .Some(move blob)
+            if ok { (try decode_instance_body(decomp_buf.view_of())).ok() } else { .None }
+        } else { .None }
+        let calls_digest = blood_core.ContentDigest.zero()
+        if track_reads {
+            for out in rows.view_of() {
+                if out.facet is .Calls && out.answer is .Ready(_) {
+                    calls_digest = close_output_digest(wave, calls_key, out)
+                    break
+                }
+            }
+        }
+        let ok_compact = body_opt is .Some(_) && kept_blob is .Some(_) && (!track_reads || checked_digest != blood_core.ContentDigest.zero())
+        if ok_compact {
+            let .Some(body) = move body_opt else { continue }
+            let .Some(kblob) = move kept_blob else { continue }
+            let is_rt = !graph_nodes.contains(close_node(row.key))
+            if is_rt {
+                for ri in 0..body.refs.len() {
+                    let .Some(h) = body.refs[ri] else { continue }
+                    if ri < body.unit.refs.len() && body.unit.refs[ri] is .QuoteDef { .. } { continue }
+                    if blood.ingest.slot_handle_lineage(h) is .Some(lin) {
+                        let id = as_id(lin)
+                        seeds.push(id)
+                        if opened_consts.insert(id) {
+                            open_for_close(mut cache, mut wave, output_key(member_product(id, .Bake), .BakedValue))?
+                        }
+                    }
+                }
+                for key in body.nominals {
+                    if inst_lineage(key.def) is .Some(lin) { seeds.push(as_id(lin)) }
+                }
+            }
+            for key in body.nominals {
+                for dep in key.defs { if inst_lineage(dep) is .Some(lin) { seeds.push(as_id(lin)) } }
+            }
+            if close_mask != 255u8 {
+                for call in calls {
+                    if !call_live_on(call.target_mask, close_mask) && dead_seen.insert(call.id) {
+                        dead_preopen.push(call.key)
+                    }
+                }
+            }
+            if track_reads {
+                reads.checked[i] = checked_digest
+                reads.calls[i] = calls_digest
+            }
+            index.insert(row.key, i.to_u32())
+            compact[i] = .Some(CompactPredecodedUnit { checked: move kblob, calls: move calls })
+        } else {
+            wave.computed.insert(inst, move rows)
+            if move kept_blob is .Some(b) { wave.cold_blobs.insert(checked_key, move b) }
+        }
+        batch_num += 1
+        if batch_num % CLOSE_DRAIN_BATCH == 0 && release_should_trim(std.perf.rss_bytes()) {
+            let _ = std.rt.trim_heap()
+        }
+    }
+    if wave.lazy_facets.len() != 0 {
+        let old_lazy = std.mem.replace<Set<blood_core.OutputKey>>(mut wave.lazy_facets, Set.new<blood_core.OutputKey>())
+        for key in old_lazy.items_view() {
+            if wave.computed.contains(key.provider) {
+                let _ = wave.lazy_facets.insert(key)
+            }
+        }
+    }
+    note_computed_removed(mut wave)
+    if release_should_trim(std.perf.rss_bytes()) {
+        let _ = std.rt.trim_heap()
+    }
+    (ClosePredecoded { compact: move compact, index: move index, track_reads, spill_units: true }, move reads)
+}
+
 priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, pin: blood_core.PublishFence, mut wave: Wave, link: blood_core.Product, inputs: LinkInputs, disk_dir: str, writable: bool, index_kind: IndexKind, replayed_from: Option<CacheStamp>, body_mode: CloseBodyMode = .Eager, drop_resident_checked: bool = false) -> (ClosedBundle, Option<PendingCloseWrite>) needs { std.sys.Fs } fails { QueryFault } {
     wave_sync_admitted_fence(mut wave, pin)
     let prior_close = cache.stats.close
@@ -839,7 +985,31 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
     let seeds: Vec<blood_core.DefId> = []
     let track_reads = writable && close_snapshot_eligible(disk_dir, cache, wave, link)
     let record_reads = track_reads || prior_units.len() != 0
-    let (pre, pre_reads) = prepare_close_predecoded(mut cache, mut wave, inputs.units.view_of(), mut seeds, record_reads, drop_resident_checked)?
+    let opened_consts = Set.new<blood_core.DefId>()
+    let close_mask = wave_close_target_mask(wave)
+    let dead_preopen: Vec<DevKey> = []
+    let dead_seen = Set.new<blood.Hash>()
+    let use_compact = drop_resident_checked && inputs.units.len() > CLOSE_UNLOAD_MIN_UNITS && prior_units.len() == 0 && !(inputs.request.roots is .Tests)
+    let (pre, pre_reads) = if use_compact {
+        let gnodes = Set.with_capacity<CloseNode>(inputs.graph.len())
+        for node in inputs.graph {
+            let _ = gnodes.insert(node.node)
+            for lin in node.summary.layouts { seeds.push(as_id(lin)) }
+            for lin in node.summary.consts {
+                let id = as_id(lin)
+                seeds.push(id)
+                if opened_consts.insert(id) {
+                    open_for_close(mut cache, mut wave, output_key(member_product(id, .Bake), .BakedValue))?
+                }
+            }
+        }
+        predecode_close_units_compact(
+            mut cache, mut wave, inputs.units.view_of(), gnodes, close_mask, record_reads,
+            mut seeds, mut opened_consts, mut dead_preopen, mut dead_seen,
+        )?
+    } else {
+        prepare_close_predecoded(mut cache, mut wave, inputs.units.view_of(), mut seeds, record_reads, drop_resident_checked)?
+    }
     let known_digests = collect_verified_unit_digests(prior_units.view_of(), inputs.units.view_of(), pre, pre_reads, mut saw_corrupt)
     prior_units = []
     if !track_reads {
@@ -849,76 +1019,74 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
     // On a sealed hit the unit projections didn't run. Their summaries
     // name each direct layout and baked value without reopening the bodies.
     // Many units name the same constant: open each one's baked value once.
-    let opened_consts = Set.new<blood_core.DefId>()
-    for node in inputs.graph {
-        for lin in node.summary.layouts { seeds.push(as_id(lin)) }
-        for lin in node.summary.consts {
-            let id = as_id(lin)
-            seeds.push(id)
-            if opened_consts.insert(id) {
-                open_for_close(mut cache, mut wave, output_key(member_product(id, .Bake), .BakedValue))?
-            }
-        }
-    }
-    // A runtime helper is a unit but not a graph node, so no summary names its constants or
-    // layouts. Read them off its already-decoded checked body without decoding twice.
-    let nodes = Set.with_capacity<CloseNode>(inputs.graph.len())
-    for node in inputs.graph { let _ = nodes.insert(node.node) }
-    for row in inputs.units {
-        if nodes.contains(close_node(row.key)) { continue }
-        let extra_consts: Vec<blood_core.DefId> = []
-        let extra_seeds: Vec<blood_core.DefId> = []
-        if pre.index.get_cloned(row.key) is .Some(at) && pre.slots[at.to_u64()] is .Some(hit) {
-            for i in 0..hit.body.refs.len() {
-                let .Some(h) = hit.body.refs[i] else { continue }
-                if i < hit.body.unit.refs.len() && hit.body.unit.refs[i] is .QuoteDef { .. } { continue }
-                if blood.ingest.slot_handle_lineage(h) is .Some(lin) {
-                    let id = as_id(lin)
-                    extra_seeds.push(id)
-                    extra_consts.push(id)
+    if !use_compact {
+        for node in inputs.graph {
+            for lin in node.summary.layouts { seeds.push(as_id(lin)) }
+            for lin in node.summary.consts {
+                let id = as_id(lin)
+                seeds.push(id)
+                if opened_consts.insert(id) {
+                    open_for_close(mut cache, mut wave, output_key(member_product(id, .Bake), .BakedValue))?
                 }
             }
-            for key in hit.body.nominals {
-                if inst_lineage(key.def) is .Some(lin) { extra_seeds.push(as_id(lin)) }
+        }
+        // A runtime helper is a unit but not a graph node, so no summary names its constants or
+        // layouts. Read them off its already-decoded checked body without decoding twice.
+        let nodes = Set.with_capacity<CloseNode>(inputs.graph.len())
+        for node in inputs.graph { let _ = nodes.insert(node.node) }
+        for row in inputs.units {
+            if nodes.contains(close_node(row.key)) { continue }
+            let extra_consts: Vec<blood_core.DefId> = []
+            let extra_seeds: Vec<blood_core.DefId> = []
+            if pre.index.get_cloned(row.key) is .Some(at) && pre.slots[at.to_u64()] is .Some(hit) {
+                for i in 0..hit.body.refs.len() {
+                    let .Some(h) = hit.body.refs[i] else { continue }
+                    if i < hit.body.unit.refs.len() && hit.body.unit.refs[i] is .QuoteDef { .. } { continue }
+                    if blood.ingest.slot_handle_lineage(h) is .Some(lin) {
+                        let id = as_id(lin)
+                        extra_seeds.push(id)
+                        extra_consts.push(id)
+                    }
+                }
+                for key in hit.body.nominals {
+                    if inst_lineage(key.def) is .Some(lin) { extra_seeds.push(as_id(lin)) }
+                }
+            }
+            for id in extra_seeds { seeds.push(id) }
+            for id in extra_consts {
+                if opened_consts.insert(id) {
+                    open_for_close(mut cache, mut wave, output_key(member_product(id, .Bake), .BakedValue))?
+                }
             }
         }
-        for id in extra_seeds { seeds.push(id) }
-        for id in extra_consts {
-            if opened_consts.insert(id) {
-                open_for_close(mut cache, mut wave, output_key(member_product(id, .Bake), .BakedValue))?
-            }
-        }
-    }
-    // `UnitSummary.layouts` carries only `key.def`; `close_nominals` also reads each type argument
-    // in `key.defs`. Seed them from the predecoded slots so `.Tests` and library closes admit those
-    // bindings on pass 1 without scanning every settled `.Bake`/`.Contract` in `wave.computed`.
-    let close_mask = wave_close_target_mask(wave)
-    let dead_preopen: Vec<DevKey> = []
-    let dead_seen = Set.new<blood.Hash>()
-    for i in 0..pre.slots.len() {
-        if pre.slots[i] is .Some(hit) {
-            for key in hit.body.nominals {
-                for dep in key.defs { if inst_lineage(dep) is .Some(lin) { seeds.push(as_id(lin)) } }
-            }
-            if close_mask != 255u8 {
-                for call in hit.calls {
-                    if !call_live_on(call.target_mask, close_mask) && !pre.index.contains(call.key) && dead_seen.insert(call.id) {
-                        dead_preopen.push(call.key)
+        // `UnitSummary.layouts` carries only `key.def`; `close_nominals` also reads each type argument
+        // in `key.defs`. Seed them from the predecoded slots so `.Tests` and library closes admit those
+        // bindings on pass 1 without scanning every settled `.Bake`/`.Contract` in `wave.computed`.
+        for i in 0..pre.slots.len() {
+            if pre.slots[i] is .Some(hit) {
+                for key in hit.body.nominals {
+                    for dep in key.defs { if inst_lineage(dep) is .Some(lin) { seeds.push(as_id(lin)) } }
+                }
+                if close_mask != 255u8 {
+                    for call in hit.calls {
+                        if !call_live_on(call.target_mask, close_mask) && !pre.index.contains(call.key) && dead_seen.insert(call.id) {
+                            dead_preopen.push(call.key)
+                        }
                     }
                 }
             }
         }
+        nodes = Set.new()
     }
     if dead_preopen.len() != 0 {
         let live_keys = Set.with_capacity<DevKey>(inputs.units.len())
         for row in inputs.units { let _ = live_keys.insert(row.key) }
         for dk in dead_preopen {
-            if live_keys.contains(dk) { continue }
+            if pre.index.contains(dk) || live_keys.contains(dk) { continue }
             seeds.push(dk.id)
             open_for_close(mut cache, mut wave, output_key(dk.instance(), .CheckedUnit))?
         }
     }
-    nodes = Set.new()
     opened_consts = Set.new()
     if inputs.request.state is .Some(id) { seeds.push(id) }
     // A summary names only direct layouts. Their signature edges reach the rest of the nominal
@@ -936,7 +1104,7 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
         recorder.pinned = move wave.parameters
         recorder.memo = move wave.memo
         let digest_mode: NominalDigestMode = if track_reads { .Compute } else { .Skip }
-        let result = try conduct_close_full_predecoded_with_digests(mut recorder, inputs, mut pre, known_digests, digest_mode)
+        let result = try close_walk_for_link(mut recorder, inputs, mut pre)
         wave.computed = move recorder.settled
         recorder.settled = Map.new()
         wave.cold_blobs = move recorder.cold_blobs
@@ -977,9 +1145,13 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
             continue
         }
         match result {
-            .Ok((value, nominal_key_digests, stubs)) => {
-                known_digests = Map.new()
+            .Ok(walked) => {
+                let spilled = std.mem.replace<Map<blood.Hash, SpilledRawUnit>>(mut pre.spilled, Map.new())
                 pre.slots = []
+                pre.compact = []
+                pre.spill_raw = []
+                pre.spill_zbuf = []
+                pre.decomp_raw = []
                 if drop_resident_checked {
                     wave.shared_front = SharedFrontCache {}
                     // Keep `.Link` and `.Bake` rows plus `memo.bindings`/`memo.digests`:
@@ -1025,12 +1197,27 @@ priv fn close_link_cached(mut owner: blood.store_v2.Session, mut cache: Cache, p
                     wave.lazy_facets = Set.new()
                     if release_should_trim(std.perf.rss_bytes()) { let _ = std.rt.trim_heap() }
                 }
+                let (value, nominal_key_digests, stubs) = try {
+                    close_finish_for_link(inputs, move walked, known_digests, digest_mode, spilled)?
+                } catch {
+                    error => fail QueryFault.Producer { product: link, fault: error }
+                }
+                known_digests = Map.new()
                 let pending: Option<PendingCloseWrite> = if track_reads {
                     close_replay_predecoded_reads(mut recorder, pre, pre_reads)
                     pre = ClosePredecoded {}
                     pre_reads = ClosePredecodedReads {}
-                    close_save_snapshot(disk_dir, index_kind, cache, wave, link, inputs, recorder, value, nominal_key_digests.view_of(), stubs.view_of(), saw_corrupt)
-                } else { .None }
+                    let pw = close_save_snapshot_spilled(disk_dir, index_kind, cache, wave, link, inputs, recorder, value, nominal_key_digests.view_of(), stubs.view_of(), saw_corrupt, mut spilled)
+                    if pw is .None && !spilled.is_empty() {
+                        close_restore_spilled_units(mut value, move spilled)
+                    }
+                    pw
+                } else {
+                    if !spilled.is_empty() {
+                        close_restore_spilled_units(mut value, move spilled)
+                    }
+                    .None
+                }
                 cache.stats.close = close_merge_opt(prior_close, blood.drive_core.CloseProfile {
                     route: .Full,
                     reason: .Some(miss_reason),
@@ -1199,10 +1386,24 @@ priv fn closed_finish(
     unload_after_commit: bool = false,
 ) -> ClosedBundle needs { std.sys.Fs } fails { QueryFault } {
     live_fence(cs)?
+    let taken = std.mem.take(mut pending)
+    let saved_spilled: Map<blood.Hash, SpilledRawUnit> = match move taken {
+        .Some(write) => {
+            let sp = std.mem.replace<Map<blood.Hash, SpilledRawUnit>>(mut write.spilled, Map.new())
+            pending = .Some(move write)
+            move sp
+        }
+        .None => Map.new()
+    }
     let committed = close_commit_if_pending_ref(cs, move pending)
     if unload_after_commit && program.body_store is .None && move committed is .Some(cref) {
         let writable = cs.close_cache_writable && cs.reader.cache.parent is .Some(seal) && !seal.unverified_roots
         close_unload_committed_bundle(mut program, move cref, writable)
+        if program.body_store is .None && !saved_spilled.is_empty() {
+            close_restore_spilled_units(mut program, move saved_spilled)
+        }
+    } else if !saved_spilled.is_empty() {
+        close_restore_spilled_units(mut program, move saved_spilled)
     }
     if plan is .Store && !program.has_body_store() && program.units.len() <= CLOSE_MEMO_MAX_UNITS &&
         cs.closed_full.len() < CLOSE_MEMO_MAX_ENTRIES {
