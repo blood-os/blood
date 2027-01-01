@@ -640,6 +640,16 @@ priv fn finish_unit_ids(units: [blood.link.LinkUnit], parallel_min: u64) -> Vec<
     join_slices(move parts, units.len())
 }
 
+/// Nominal keys and per-unit key digests already collected and deduplicated during `close_step`
+/// so `LinkUnit.nominals` never lingers through a wide close walk.
+priv struct PreCollectedNominals {
+    priv active: bool = false
+    priv key_seen: Set<blood.link.LayoutId> = Set.new()
+    priv keys: Vec<blood.link.CanonInstKey> = []
+    priv digests: Map<blood.Hash, blood_core.ContentDigest> = Map.new()
+    priv err: Option<blood.Unsupported> = .None
+}
+
 /// Whether `finish_collect_nominals` also computes each unit's `close_nominal_keys_digest` before
 /// `finish_clear_unit_payloads` drops the per-unit `LinkUnit.nominals` vectors.
 @derive(Copy, Eq)
@@ -1104,7 +1114,7 @@ priv fn finish_closed_program_with_digests(target: str, entry_seed: CloseEntrySe
 /// [[finish_closed_program_with_digests]], also returning per-unit `close_nominal_keys_digest`
 /// values indexed by `program.units` when `digest_mode` is `.Compute` (computed before clearing
 /// each unit's `LinkUnit.nominals`).
-priv fn finish_closed_program_with_nominal_digests(target: str, entry_seed: CloseEntrySeed, move units: Vec<blood.link.LinkUnit>, move all: blood.Sigs, syms: PureSymbolTable, move consts: Vec<blood.Baked>, rt_seeds: Vec<blood.link.RtBinding>, known_digests: Map<blood.Hash, VerifiedUnitDigest>, digest_mode: NominalDigestMode, spilled: Map<blood.Hash, SpilledRawUnit> = Map.new()) -> (ClosedBundle, Vec<blood_core.ContentDigest>) fails { CloseFinishFault } {
+priv fn finish_closed_program_with_nominal_digests(target: str, entry_seed: CloseEntrySeed, move units: Vec<blood.link.LinkUnit>, move all: blood.Sigs, syms: PureSymbolTable, move consts: Vec<blood.Baked>, rt_seeds: Vec<blood.link.RtBinding>, known_digests: Map<blood.Hash, VerifiedUnitDigest>, digest_mode: NominalDigestMode, spilled: Map<blood.Hash, SpilledRawUnit> = Map.new(), move pre_noms: PreCollectedNominals = PreCollectedNominals {}) -> (ClosedBundle, Vec<blood_core.ContentDigest>) fails { CloseFinishFault } {
     if compiler.target_from_triple(target) is Option.None { fail CloseFinishFault.InvalidTarget { target: target.clone() } }
     let seed = match entry_seed {
         CloseEntrySeed.Main { lineage, hash, name } => CloseEntrySeed.Main { lineage, hash, name: name.clone() }
@@ -1203,8 +1213,23 @@ priv fn finish_closed_program_with_nominal_digests(target: str, entry_seed: Clos
             }
         }
     }
-    let nom_keys: Vec<blood.link.CanonInstKey> = []; let nom_roots: Vec<blood.link.LayoutId> = []; let root_seen = Set.new<blood.link.LayoutId>(); let key_seen = Set.new<blood.link.LayoutId>()
-    let nominal_key_digests = finish_collect_nominals(final_units.view_of(), nom_defs, UNIT_DIGEST_PARALLEL_MIN, digest_mode, mut key_seen, mut root_seen, mut nom_keys, mut nom_roots)?
+    if pre_noms.active && pre_noms.err is .Some(gap) {
+        fail CloseFinishFault.Unsupported { item: "nominals", gap }
+    }
+    let nom_keys: Vec<blood.link.CanonInstKey> = if pre_noms.active { move pre_noms.keys } else { [] }
+    let key_seen: Set<blood.link.LayoutId> = if pre_noms.active { move pre_noms.key_seen } else { Set.new<blood.link.LayoutId>() }
+    let nom_roots: Vec<blood.link.LayoutId> = []; let root_seen = Set.new<blood.link.LayoutId>()
+    let eff_digest_mode: NominalDigestMode = if pre_noms.active { .Skip } else { digest_mode }
+    let nominal_key_digests = finish_collect_nominals(final_units.view_of(), nom_defs, UNIT_DIGEST_PARALLEL_MIN, eff_digest_mode, mut key_seen, mut root_seen, mut nom_keys, mut nom_roots)?
+    if pre_noms.active && digest_mode is .Compute {
+        let empty_buf: Vec<u8> = []
+        let empty_d = close_nominal_keys_digest([], mut empty_buf)
+        let built: Vec<blood_core.ContentDigest> = Vec.with_capacity(final_units.len())
+        for fu in final_units {
+            built.push(pre_noms.digests.get_cloned(fu.content) ?? empty_d)
+        }
+        nominal_key_digests = move built
+    }
     finish_clear_unit_payloads(mut final_units, UNIT_DIGEST_PARALLEL_MIN)
     let unit_nom_count = nom_keys.len()
     let final_consts: Vec<FinalConst> = Vec.with_capacity<FinalConst>(consts.len()); let const_by_id = Map.with_capacity<blood.link.UnitId, u64>(consts.len())

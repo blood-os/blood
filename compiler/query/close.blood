@@ -137,6 +137,15 @@ struct CloseCone {
     // `(cone.units index, key, spec, call list, spliced)` entries moved from `ClosePredecoded` so a
     // retry or post-walk seed failure restores them without re-decoding.
     used_pre: Vec<(u64, DevKey, Option<blood.Hash>, Vec<UnitCall>, Vec<blood_core.DefId>)> = []
+    /// When true (wide `compact` closes where retries rebuild a fresh cone), deduplicate each
+    /// unit's `CanonInstKey` list immediately in `close_step` instead of keeping millions of
+    /// duplicate keys alive on `LinkUnit.nominals`.
+    dedup_nominals: bool = false
+    nom_key_seen: Set<blood.link.LayoutId> = Set.new()
+    nom_keys: Vec<blood.link.CanonInstKey> = []
+    nom_digests: Map<blood.Hash, blood_core.ContentDigest> = Map.new()
+    nom_digest_buf: Vec<u8> = []
+    nom_err: Option<blood.Unsupported> = .None
     // 1-hop target-dead callees emitted as ABI-preserving trap stubs (never in `LinkInputs.units`).
     stubs: Vec<UnitCall> = []
     // Walked unit keys and spliced/folded owner ids, populated only under `CloseProvenance.Record`.
@@ -580,11 +589,43 @@ fn close_step<R: blood_core.Reads + FrontReads>(
             }
         }
     }
+    let out_nominals = if cone.dedup_nominals {
+        close_cone_absorb_nominals(mut cone, aid, move nominals, pre.track_reads)
+        []
+    } else {
+        move nominals
+    }
     cone.units.push(blood.link.LinkUnit {
-        id: aid, unit, refs, nominals
+        id: aid, unit, refs, nominals: out_nominals
         origin: close_origin_owned(move origin), symbol: .Some(symbol),
         inst_digest, cond_rt_bits,
     })
+}
+
+/// Digest and deduplicate one unit's `CanonInstKey`s into `cone` so `LinkUnit.nominals` can be
+/// released immediately after `close_nominals` checks them.
+priv fn close_cone_absorb_nominals(
+    mut cone: CloseCone,
+    unit_id: blood.Hash,
+    move nominals: Vec<blood.link.CanonInstKey>,
+    want_digest: bool,
+) {
+    if want_digest && !cone.nom_digests.contains(unit_id) {
+        let d = close_nominal_keys_digest(nominals.view_of(), mut cone.nom_digest_buf)
+        cone.nom_digests.insert(unit_id, d)
+    }
+    for nk in move nominals {
+        if cone.nom_err is .Some(_) { continue }
+        match (try blood.link.inst_hash(nk)) {
+            .Ok(h) => {
+                let kh = blood.link.layout_id_content(h)
+                if cone.nom_key_seen.insert(kh) {
+                    cone.nom_keys.push(move nk)
+                }
+            }
+            .Err(e) => { cone.nom_err = .Some(e) }
+        }
+    }
 }
 
 priv fn frontier_add_child<R: blood_core.Reads>(
@@ -631,6 +672,10 @@ priv fn close_dead_stub_step<R: blood_core.Reads + FrontReads>(
     let stub = (try blood.link.target_dead_stub_unit(move raw)).ok()
         ?? fail blood_core.ReadFault.Inconsistent
     close_nominals(mut ctx, mut f.rows, stub.nominals)?
+    if cone.dedup_nominals {
+        let stub_noms = std.mem.replace<Vec<blood.link.CanonInstKey>>(mut stub.nominals, [])
+        close_cone_absorb_nominals(mut cone, stub.id, move stub_noms, false)
+    }
     cone.stubs.push(call)
     cone.units.push(move stub)
 }
@@ -780,7 +825,7 @@ priv fn close_walk_with_predecoded_budget<R: blood_core.Reads + FrontReads>(
         baking,
         provenance,
     }
-    let cone = CloseCone {}
+    let cone = CloseCone { dedup_nominals: pre.compact.len() != 0 }
     // A predecoded close walks about one unit per `pre` entry: size its tables once rather than
     // doubling them from empty.
     let hint = if pre.index.len() < budget { pre.index.len() } else { budget }
@@ -4231,9 +4276,16 @@ priv fn close_finish_for_link(
     spilled: Map<blood.Hash, SpilledRawUnit> = Map.new(),
 ) -> (ClosedBundle, Vec<blood_core.ContentDigest>, Vec<UnitCall>) fails { blood_core.ReadFault } {
     let CloseWalkDone { target_triple, entry, cone } = move walked
+    let pre_noms = PreCollectedNominals {
+        active: cone.dedup_nominals,
+        key_seen: move cone.nom_key_seen,
+        keys: move cone.nom_keys,
+        digests: move cone.nom_digests,
+        err: cone.nom_err,
+    }
     // `close_step` names every unit it pushes and no symbol is counted twice, so the finish
     // never reads a base table: an empty one skips a name copy per unit.
-    let (program, nominal_key_digests) = finish_closed_program_with_nominal_digests(target_triple, entry, move cone.units, move cone.sigs, PureSymbolTable.empty(), move cone.constants, cone.bindings, known_digests, digest_mode, spilled) ?? fail blood_core.ReadFault.Inconsistent
+    let (program, nominal_key_digests) = finish_closed_program_with_nominal_digests(target_triple, entry, move cone.units, move cone.sigs, PureSymbolTable.empty(), move cone.constants, cone.bindings, known_digests, digest_mode, spilled, move pre_noms) ?? fail blood_core.ReadFault.Inconsistent
     program.graph_nodes = ready.graph.clone()
     program.native_roots = ready.native_roots.clone()
     if ready.request.roots is .Tests {
