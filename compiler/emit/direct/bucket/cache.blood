@@ -378,15 +378,15 @@ priv fn emit_buf_facts_prepare_load(
             lazy_pos.push(mi)
         }
     }
-    let loaded_lazy: Vec<Option<blood.Unit>> = Vec.filled(moved_k.len(), .None)
+    let loaded_lazy: Vec<Option<(blood.Unit, Vec<Option<blood.Hash>>)>> = Vec.filled(moved_k.len(), .None)
     if !lazy_items.is_empty() {
         let .Some(s) = store else { return BufFactsLoad.Miss }
         let res = provide { std.sys.SystemFs } { try s.load_verified(lazy_items.view_of()) }
         let .Ok(units) = move res else { return BufFactsLoad.Miss }
         if units.len() != lazy_pos.len() { return BufFactsLoad.Miss }
         let li: u64 = 0u64
-        for u in move units {
-            loaded_lazy[lazy_pos[li]] = .Some(move u)
+        for pair in move units {
+            loaded_lazy[lazy_pos[li]] = .Some(move pair)
             li += 1u64
         }
     }
@@ -395,11 +395,14 @@ priv fn emit_buf_facts_prepare_load(
         let k = moved_k[mi]
         let fu = all[id_order[k]]
         let cu = cached.units[k]
-        let body_opt = std.mem.take(mut loaded_lazy[mi])
+        let body_opt: Option<(blood.Unit, Vec<Option<blood.Hash>>)> = std.mem.take(mut loaded_lazy[mi])
         let dec = match move body_opt {
-            .Some(lu) => match (try emit_decode_fn_unit(fu.content, lu, fu.unit_refs, fu.refs.clone(), rt_by_name)) {
-                Result.Ok(value) => value
-                Result.Err { .. } => return BufFactsLoad.Miss
+            .Some(pair) => {
+                let (lu, raw_refs) = move pair
+                match (try emit_decode_fn_unit(fu.content, lu, raw_refs, fu.refs.clone(), rt_by_name)) {
+                    Result.Ok(value) => value
+                    Result.Err { .. } => return BufFactsLoad.Miss
+                }
             }
             .None => match (try emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)) {
                 Result.Ok(value) => value
