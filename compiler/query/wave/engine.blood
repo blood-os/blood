@@ -93,6 +93,7 @@ pub fn PinnedQuery.trim_for_close(mut r: PinnedQuery, retain_evidence: bool, cle
         && r.wave.target_affected.is_empty()
     let evict_unit_link = !retain_evidence || evict_bulk
     let evict_instance = evict_bulk
+    let strip_inst_body = evict_non_close && clean && !retain_evidence && !evict_instance
     let evicted_any = false
     if evict_non_close || evict_unit_link || evict_instance {
         let old = std.mem.replace<Map<blood_core.Product, Vec<blood_core.Output>>>(mut r.wave.computed, Map.new<blood_core.Product, Vec<blood_core.Output>>())
@@ -110,6 +111,32 @@ pub fn PinnedQuery.trim_for_close(mut r: PinnedQuery, retain_evidence: bool, cle
                             dropped_cold.push(move blob)
                         }
                     }
+                }
+            } else if strip_inst_body && prod.phase is .Instance {
+                if r.wave.cold_blobs.len() != 0 {
+                    if r.wave.cold_blobs.remove(output_key(prod, .Body)) is .Some(blob) {
+                        dropped_cold.push(move blob)
+                        evicted_any = true
+                    }
+                }
+                let has_body = false
+                for row in outs.view_of() {
+                    if row.facet is .Body { has_body = true; break }
+                }
+                if has_body {
+                    let keep_outs: Vec<blood_core.Output> = Vec.with_capacity(outs.len())
+                    let drop_outs: Vec<blood_core.Output> = []
+                    for row in move outs {
+                        if row.facet is .Body {
+                            drop_outs.push(move row)
+                        } else {
+                            keep_outs.push(move row)
+                        }
+                    }
+                    dropped.push(move drop_outs)
+                    kept.insert(prod, move keep_outs)
+                } else {
+                    kept.insert(prod, move outs)
                 }
             } else {
                 kept.insert(prod, move outs)
@@ -131,6 +158,9 @@ pub fn PinnedQuery.trim_for_close(mut r: PinnedQuery, retain_evidence: bool, cle
         if r.wave.lazy_facets.len() != 0 {
             let old_lazy = std.mem.replace<Set<blood_core.OutputKey>>(mut r.wave.lazy_facets, Set.new<blood_core.OutputKey>())
             for key in old_lazy.items_view() {
+                if strip_inst_body && key.provider.phase is .Instance && key.facet is .Body {
+                    continue
+                }
                 if r.wave.computed.contains(key.provider) {
                     let _ = r.wave.lazy_facets.insert(key)
                 }
