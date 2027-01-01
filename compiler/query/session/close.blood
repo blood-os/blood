@@ -1119,21 +1119,91 @@ priv fn closed_lookup(
     .Miss(.Store { disk_dir: cs.cache_dir.clone(), writable: cs.close_cache_writable })
 }
 
+/// Minimum `ClosedBundle.units.len()` for unloading a freshly committed cold bundle into a
+/// `CloseBodyStore` right after `close_commit_pending_write_ref`.
+priv const CLOSE_UNLOAD_MIN_UNITS: u64 = 1024u64
+
 priv fn close_commit_if_pending(
     cs: QuerySession, move pending: Option<PendingCloseWrite>,
 ) needs { std.sys.Fs } {
+    let _ = close_commit_if_pending_ref(cs, move pending)
+}
+
+priv fn close_commit_if_pending_ref(
+    cs: QuerySession, move pending: Option<PendingCloseWrite>,
+) -> Option<CommittedCloseRef> needs { std.sys.Fs } {
     if move pending is .Some(write) {
         let guard = CloseLiveGuard { expected_owner: cs.result.owner, pin: cs.result.evaluated }
-        close_commit_pending_write(move write, cs.reader.owner, cs.reader.cache.pin, guard)
+        return close_commit_pending_write_ref(move write, cs.reader.owner, cs.reader.cache.pin, guard)
     }
+    .None
+}
+
+/// Reads only the leading `.Bucket` header frame of every non-empty bucket in `cref`, validates
+/// every head against `program.units`, replaces those units' packed payloads with `LazyUnitBody`
+/// handles backed by `CloseBodyStore`, and trims the allocator heap. Returns without modifying
+/// `program` if any bucket header fails to read or validate.
+priv fn close_unload_committed_bundle(
+    mut program: ClosedBundle, move cref: CommittedCloseRef, writable: bool,
+) needs { std.sys.Fs } {
+    if program.body_store is .Some(_) || program.units.len() <= CLOSE_UNLOAD_MIN_UNITS { return }
+    let CommittedCloseRef { disk_dir, key, buckets } = move cref
+    let wk: Option<(str, str)> = if writable {
+        .Some((disk_dir.clone(), key.clone()))
+    } else {
+        .None
+    }
+    let store = close_body_store_new(move wk)
+    let scratch = std.compress.zstd.DecompressScratch.new()
+    let plain: Vec<u8> = []
+    let staged: Vec<(u64, LazyUnitBody)> = Vec.with_capacity(program.units.len())
+    let n = program.units.len()
+    let seen = Vec.filled<bool>(n, false)
+    for b in 0..CLOSE_BUCKETS {
+        if b >= buckets.len() { return }
+        let bref = buckets[b]
+        if bref.count == 0u32 { continue }
+        let bpath = close_bucket_path(disk_dir, key, b, bref.digest)
+        let hdr_bytes = (try close_read_bucket_header_bytes(bpath, bref)).ok() ?? return
+        let (_, hdr) = close_decode_bucket_header_with(
+            hdr_bytes.view_of(), bref.digest, bref.hdr_len, bref.file_len, bref.count,
+            mut scratch, mut plain,
+        ) ?? return
+        let CloseBucketHeader { heads, chunks } = move hdr
+        let b8 = b.to_u8()
+        for h in move heads {
+            let uidx = h.unit_index
+            if uidx >= n || seen[uidx] { return }
+            let fu = program.units[uidx]
+            if fu.is_lazy() || fu.id != h.id || !fu.content.eq(h.content) || !fu.content_digest.eq(h.content_digest) {
+                return
+            }
+            seen[uidx] = true
+            let handle = close_lazy_ref_of(b8, h)
+            staged.push((uidx, LazyUnitBody { handle, quote_refs: move h.quote_refs }))
+        }
+        close_body_store_insert(mut store, disk_dir, key, b, bref, chunks.view_of())
+    }
+    if staged.is_empty() { return }
+    for pair in move staged {
+        let (uidx, lb) = move pair
+        program.units[uidx].restore_lazy(move lb)
+    }
+    program.body_store = .Some(move store)
+    if release_should_trim(std.perf.rss_bytes()) { let _ = std.rt.trim_heap() }
 }
 
 priv fn closed_finish(
     mut cs: QuerySession, link: blood_core.Product, plan: CloseCachePlan,
     move program: ClosedBundle, move pending: Option<PendingCloseWrite>,
+    unload_after_commit: bool = false,
 ) -> ClosedBundle needs { std.sys.Fs } fails { QueryFault } {
     live_fence(cs)?
-    close_commit_if_pending(cs, move pending)
+    let committed = close_commit_if_pending_ref(cs, move pending)
+    if unload_after_commit && program.body_store is .None && move committed is .Some(cref) {
+        let writable = cs.close_cache_writable && cs.reader.cache.parent is .Some(seal) && !seal.unverified_roots
+        close_unload_committed_bundle(mut program, move cref, writable)
+    }
     if plan is .Store && !program.has_body_store() && program.units.len() <= CLOSE_MEMO_MAX_UNITS &&
         cs.closed_full.len() < CLOSE_MEMO_MAX_ENTRIES {
         cs.closed_full.insert(link, program.clone())
@@ -1213,12 +1283,13 @@ priv fn closed_with_link_mode(
         .Hit(cached) => return cached
         .Miss(plan) => plan
     }
+    let drop_checked = cs.trimmed_for_close && !cs.retain_evidence
     let got = try close_link_inputs_cached(
         mut cs.reader, link, inputs, plan, cs.index_kind, cs.result.replayed_from, body_mode,
-        cs.trimmed_for_close && !cs.retain_evidence,
+        drop_checked,
     )
     let (program, pending) = unwrap_session_read(mut cs, move got)?
-    closed_finish(mut cs, link, plan, move program, move pending)?
+    closed_finish(mut cs, link, plan, move program, move pending, body_mode is .Lazy || drop_checked)?
 }
 
 /// Close a `.Member` `root` using the `LinkInputs` already returned by `cs.selected_link(root)` on

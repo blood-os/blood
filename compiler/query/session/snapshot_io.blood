@@ -932,54 +932,68 @@ priv fn close_lock_cache_dir(cdir: str) -> Option<std.os.Fd> needs { std.sys.Fs 
     .Some(move lock)
 }
 
+/// Durable bucket coordinates returned when `close_commit_pending_write_ref` publishes a
+/// `close-cache` manifest, allowing the caller to unload `ClosedBundle` unit bodies into a
+/// `CloseBodyStore` backed by the newly written `u-` files.
+priv struct CommittedCloseRef {
+    priv disk_dir: str
+    priv key: str
+    priv buckets: Vec<CloseBucketRef>
+}
+
+priv fn close_commit_pending_write(move pending: PendingCloseWrite, owner: blood.store_v2.Session, cache_pin: CacheStamp, guard: CloseLiveGuard) needs { std.sys.Fs } {
+    let _ = close_commit_pending_write_ref(move pending, owner, cache_pin, guard)
+}
+
 /// Serializes `close-cache` writes under `$cdir/close-cache.lock`, verifies `cdir` is a real
 /// directory (not a symlink), rechecks `live_fence` and `cur_seal` both after locking and after
 /// writing content-addressed bucket, metadata, tail, and dep frames (narrowing the stale-publish
 /// race across independent locks), swaps `m-$key.bin` last atomically, and only then removes
-/// obsolete frames from the prior manifest.
-priv fn close_commit_pending_write(move pending: PendingCloseWrite, owner: blood.store_v2.Session, cache_pin: CacheStamp, guard: CloseLiveGuard) needs { std.sys.Fs } {
+/// obsolete frames from the prior manifest. Returns `.Some(CommittedCloseRef)` only after the
+/// manifest swap succeeds.
+priv fn close_commit_pending_write_ref(move pending: PendingCloseWrite, owner: blood.store_v2.Session, cache_pin: CacheStamp, guard: CloseLiveGuard) -> Option<CommittedCloseRef> needs { std.sys.Fs } {
     let PendingCloseWrite {
         disk_dir, index_kind, key, cur_seal, force_rewrite, is_delta, buckets, metas, tail,
         bindings, contracts, bakes, manifest, prior,
     } = move pending
-    if !(cur_seal.opened.state is .Clean) || !close_live_fence_holds(owner, cache_pin, guard) { return }
+    if !(cur_seal.opened.state is .Clean) || !close_live_fence_holds(owner, cache_pin, guard) { return .None }
     let cdir = "$disk_dir/close-cache"
     match (try std.sys.Fs.lstat(cdir)).ok() {
-        .Some(st) => if !(st.kind is .Dir) { return }
+        .Some(st) => if !(st.kind is .Dir) { return .None }
         .None => {
-            if (try std.sys.Fs.make_dir_all(cdir)).ok() is .None { return }
-            if !close_dir_is_dir(cdir) { return }
+            if (try std.sys.Fs.make_dir_all(cdir)).ok() is .None { return .None }
+            if !close_dir_is_dir(cdir) { return .None }
         }
     }
-    let lock = close_lock_cache_dir(cdir) ?? return
+    let lock = close_lock_cache_dir(cdir) ?? return .None
     defer std.sys.close_quiet(move lock)
-    if !close_dir_is_dir(cdir) || !close_live_fence_holds(owner, cache_pin, guard) { return }
-    if (try read_index(disk_dir, index_kind)).ok() != .Some(cur_seal) { return }
+    if !close_dir_is_dir(cdir) || !close_live_fence_holds(owner, cache_pin, guard) { return .None }
+    if (try read_index(disk_dir, index_kind)).ok() != .Some(cur_seal) { return .None }
     let mpath = close_manifest_path(disk_dir, key)
     let old_manifest = close_read_manifest_head(mpath, move prior)
     if is_delta {
-        let .Some(prev) = old_manifest else { return }
+        let .Some(prev) = old_manifest else { return .None }
         if prev.seal == manifest.seal && prev.tail_digest == manifest.tail_digest &&
             prev.bindings_digest == manifest.bindings_digest &&
             prev.contracts_digest == manifest.contracts_digest &&
             prev.bakes_digest == manifest.bakes_digest &&
             prev.buckets == manifest.buckets {
-            return
+            return .None
         }
         if !close_delta_ref_ok(close_tail_path(disk_dir, key, manifest.tail_digest), .Tail, close_pending_digest(tail), prev.tail_digest, manifest.tail_digest) ||
             !close_delta_ref_ok(close_bindings_path(disk_dir, key, manifest.bindings_digest), .Bindings, close_pending_digest(bindings), prev.bindings_digest, manifest.bindings_digest) ||
             !close_delta_ref_ok(close_contracts_path(disk_dir, key, manifest.contracts_digest), .Contracts, close_pending_digest(contracts), prev.contracts_digest, manifest.contracts_digest) ||
             !close_delta_ref_ok(close_bakes_path(disk_dir, key, manifest.bakes_digest), .Bakes, close_pending_digest(bakes), prev.bakes_digest, manifest.bakes_digest) {
-            return
+            return .None
         }
         let rewritten_u = Vec.filled<bool>(CLOSE_BUCKETS, false)
         for (b, _, d) in buckets {
-            if b >= CLOSE_BUCKETS || d != manifest.buckets[b].digest { return }
+            if b >= CLOSE_BUCKETS || d != manifest.buckets[b].digest { return .None }
             rewritten_u[b] = true
         }
         let rewritten_n = Vec.filled<bool>(CLOSE_BUCKETS, false)
         for (b, _, d) in metas {
-            if b >= CLOSE_BUCKETS || d != manifest.buckets[b].meta_digest { return }
+            if b >= CLOSE_BUCKETS || d != manifest.buckets[b].meta_digest { return .None }
             rewritten_n[b] = true
         }
         for b in 0..CLOSE_BUCKETS {
@@ -989,10 +1003,10 @@ priv fn close_commit_pending_write(move pending: PendingCloseWrite, owner: blood
             let same_u = had.count == want.count && had.digest == want.digest &&
                 had.hdr_len == want.hdr_len && had.file_len == want.file_len
             if !rewritten_u[b] && !same_u {
-                if !close_file_matches_bucket(close_bucket_path(disk_dir, key, b, want.digest), want) { return }
+                if !close_file_matches_bucket(close_bucket_path(disk_dir, key, b, want.digest), want) { return .None }
             }
             if !rewritten_n[b] && (had.count == 0u32 || had.meta_digest != want.meta_digest) {
-                if !close_file_matches_frame(close_meta_path(disk_dir, key, b, want.meta_digest), .UnitMeta, want.meta_digest) { return }
+                if !close_file_matches_frame(close_meta_path(disk_dir, key, b, want.meta_digest), .UnitMeta, want.meta_digest) { return .None }
             }
         }
     }
@@ -1008,43 +1022,43 @@ priv fn close_commit_pending_write(move pending: PendingCloseWrite, owner: blood
         }
         let write_owner: CloseWriteOwner = if prev_same { .Prior } else { .Fresh }
         if !close_write_ca_bytes(move bpath, framed.view_of(), write_owner, mut newly_written) {
-            return
+            return .None
         }
     }
     for item in move metas {
         let (b, framed, digest) = move item
         let prev_same = old_manifest is .Some(prev) && prev.buckets[b].count != 0u32 && prev.buckets[b].meta_digest == digest
         if !close_write_ca_frame(close_meta_path(disk_dir, key, b, digest), .UnitMeta, framed.view_of(), digest, prev_same, force_rewrite, mut newly_written) {
-            return
+            return .None
         }
     }
     if move tail is .Some((framed, digest)) {
         let prev_same = old_manifest is .Some(prev) && prev.tail_digest == digest
         if !close_write_ca_frame(close_tail_path(disk_dir, key, digest), .Tail, framed.view_of(), digest, prev_same, force_rewrite, mut newly_written) {
-            return
+            return .None
         }
     }
     if move bindings is .Some((framed, digest)) {
         let prev_same = old_manifest is .Some(prev) && prev.bindings_digest == digest
         if !close_write_ca_frame(close_bindings_path(disk_dir, key, digest), .Bindings, framed.view_of(), digest, prev_same, force_rewrite, mut newly_written) {
-            return
+            return .None
         }
     }
     if move contracts is .Some((framed, digest)) {
         let prev_same = old_manifest is .Some(prev) && prev.contracts_digest == digest
         if !close_write_ca_frame(close_contracts_path(disk_dir, key, digest), .Contracts, framed.view_of(), digest, prev_same, force_rewrite, mut newly_written) {
-            return
+            return .None
         }
     }
     if move bakes is .Some((framed, digest)) {
         let prev_same = old_manifest is .Some(prev) && prev.bakes_digest == digest
         if !close_write_ca_frame(close_bakes_path(disk_dir, key, digest), .Bakes, framed.view_of(), digest, prev_same, force_rewrite, mut newly_written) {
-            return
+            return .None
         }
     }
-    if !close_dir_is_dir(cdir) || !close_live_fence_holds(owner, cache_pin, guard) { return }
-    if (try read_index(disk_dir, index_kind)).ok() != .Some(cur_seal) { return }
-    if !close_write_manifest_atomic(mpath, manifest) { return }
+    if !close_dir_is_dir(cdir) || !close_live_fence_holds(owner, cache_pin, guard) { return .None }
+    if (try read_index(disk_dir, index_kind)).ok() != .Some(cur_seal) { return .None }
+    if !close_write_manifest_atomic(mpath, manifest) { return .None }
     published = true
     if old_manifest is .Some(prev) && close_dir_is_dir(cdir) {
         let obsolete: Vec<str> = []
@@ -1073,4 +1087,5 @@ priv fn close_commit_pending_write(move pending: PendingCloseWrite, owner: blood
         }
         close_cleanup_paths(obsolete)
     }
+    .Some(CommittedCloseRef { disk_dir, key, buckets: manifest.buckets })
 }
