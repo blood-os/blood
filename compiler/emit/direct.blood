@@ -307,56 +307,35 @@ priv fn emit_direct_cold_plan_receipt(
     for i: u64 in 0..plan.shards.len() {
         if plan.shards[i].kind is ShardKind.FnShard { .. } { fn_idxs.push(i) }
     }
-    let built: Vec<DirectBuiltShard> = if fn_idxs.len() == 0u64 {
+    let (built, wave_glue): (Vec<DirectBuiltShard>, WaveGlueResult) = if fn_idxs.len() == 0u64 {
         inp.fn_units = Map.new()
         leaves = Option.None
         inp.table = emit_empty_frozen_table(inp.table)
-        Vec.new<DirectBuiltShard>()
+        (Vec.new<DirectBuiltShard>(), WaveGlueResult {})
     } else {
-        emit_direct_run_fn_specs_take(
+        emit_direct_run_fn_specs_take_folded(
             mut inp.table, plan.shards, fn_idxs, mut inp.fn_units, mut leaves,
             inp.locate, inp.sanitizer, direct_emit_opt_mode(inp.cc), inp.workers,
+            .Cold { seal: keep_evidence },
         )?
     }
-    let pool = GluePool {}
-    let glue_keys = Map.new<str, blood.Hash>()
+    let WaveGlueResult { pool, refs: glue_keys, presealed, refs_agree, .. } = move wave_glue
     let n_built = built.len()
     let fns = Map.with_capacity<ShardBucket, EmittedUnit>(n_built)
     let renders: u64 = 0
     let built_at = Map.with_capacity<ShardBucket, u64>(n_built)
-    let built_shards: Vec<DirectBuiltShard> = if keep_evidence { Vec.with_capacity(n_built) } else { [] }
-    let refs_agree = keep_evidence
+    let bi: u64 = n_built
     while built.len() > 0 {
         let b = built.pop() ?? break
+        bi -= 1u64
         renders += b.renders
-        emit_record_glue_pool_keyed(mut pool, mut glue_keys, b.glue_defs, b.glue_refs, b.glue_support)?
-        if refs_agree {
-            if !obj_shard_glue_in_step(b.glue_refs.view_of(), b.glue_defs.view_of()) {
-                refs_agree = false
-            } else {
-                for r in b.glue_refs {
-                    match glue_keys.get_view(r.sym) {
-                        .Some(prev) => if !prev.eq(r.def) { refs_agree = false; break }
-                        .None => { refs_agree = false; break }
-                    }
-                }
-            }
-        }
         let ir = std.mem.replace<str>(mut b.ir, "")
         let bucket = b.bucket
         fns.insert(bucket, EmittedUnit { name: b.name.clone(), ir: move ir, key: b.key, bytes_hex: b.bytes_hex.clone(), shared: [] })
         if keep_evidence {
-            built_at.insert(bucket, built_shards.len())
-            built_shards.push(move b)
+            built_at.insert(bucket, bi)
         }
     }
-    // Pre-seal and release all per-shard glue immediately before sorting buckets or rendering side shards.
-    let presealed: Option<SealedBuiltGlue> = if keep_evidence {
-        .Some(emit_receipt_seal_built_glue_release(mut built_shards, inp.workers))
-    } else {
-        .None
-    }
-    built_shards = []
     let total_defs = pool.defs.len()
     let glue_cap = total_defs / EMIT_GLUE_SHARD_COUNT.to_u64()
     let glue: Vec<Vec<compiler.IrGlueDef>> = [Vec.with_capacity<compiler.IrGlueDef>(glue_cap) for _i in 0..EMIT_GLUE_SHARD_COUNT.to_u64()]

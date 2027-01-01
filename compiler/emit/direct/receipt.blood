@@ -598,25 +598,24 @@ priv fn emit_receipt_should_short_circuit_cold(
     } else { true }
 }
 
-/// Borrowed receipt-lookup context and freshly lowered function shards for
+/// Borrowed receipt-lookup context and wave-deduplicated glue state for
 /// `emit_receipt_resolve_glue_specs`.
-@derive(Copy)
 priv struct ReceiptGlueResolveCtx {
     priv scope: view blood.Hash
     priv eff_backing: view Option<str>
     priv receipts: view ObjectReceipts
-    priv miss_fn_idxs: view Vec<u64>
-    priv built: view Vec<DirectBuiltShard>
-    priv built_at: view Map<ShardBucket, u64>
+    priv wave_pool: GluePool
+    priv wave_refs: Map<str, blood.Hash>
+    priv wave_merge_ok: bool
 }
 
-/// Merge freshly lowered function-shard glue into `pool`, compute per-bucket glue specs, and ask
-/// receipts for every unanswered glue shard. Returns `None` if a built bucket is missing, a glue
-/// merge disagrees with existing entries, or a glue shard lacks a computed spec.
+/// Merge the wave-deduplicated function-shard glue into `pool`, compute per-bucket glue specs, and
+/// ask receipts for every unanswered glue shard. Returns `None` if a glue merge disagreed with
+/// existing entries or a glue shard lacks a computed spec.
 priv fn emit_receipt_resolve_glue_specs(
     folded: ShardPlan,
     inp: DirectEmitInput,
-    ctx: ReceiptGlueResolveCtx,
+    move ctx: ReceiptGlueResolveCtx,
     host: Option<(str, ObjectReceipts)>,
     pgo_use: bool,
     mut pgo_notes: Map<str, PgoNote>,
@@ -628,14 +627,9 @@ priv fn emit_receipt_resolve_glue_specs(
     touch_host: HostTouch,
     seed: Option<(str, ObjectReceipts)>,
 ) -> Option<Map<u8, (blood.Hash, Vec<ParGlueRef>)>> needs { std.os.Libc } fails { EmitFault } {
-    for mi: u64 in 0..ctx.miss_fn_idxs.len() {
-        let si = ctx.miss_fn_idxs[mi]
-        if folded.shards[si].kind is ShardKind.FnShard { bucket } {
-            let at = ctx.built_at.lookup(bucket) ?? return Option.None
-            if !emit_receipt_merge_glue(mut pool, mut glue_refs, ctx.built[at].glue_defs, ctx.built[at].glue_refs, ctx.built[at].glue_support)? {
-                return Option.None
-            }
-        }
+    if !ctx.wave_merge_ok { return Option.None }
+    if !emit_receipt_merge_glue_pool(mut pool, mut glue_refs, move ctx.wave_pool, move ctx.wave_refs)? {
+        return Option.None
     }
     let glue_specs = emit_receipt_glue_specs(
         folded.shards, glue_refs, pool.defs, pool.types, pool.decls, pool.attrs,
@@ -1303,15 +1297,16 @@ priv fn emit_receipt_prepare_partial_with(
     // The borrowed wave (and `emit_receipt_verify_hits`) reads `inp.fn_units`, never `predecoded`,
     // so drop `predecoded` before lowering; a late `Option.None` fallback re-decodes from `inp`.
     emit_release_leaves_free_predecoded(mut release_leaves, inp.workers)
-    let built: Vec<DirectBuiltShard> = if miss_fn_idxs.len() == 0u64 {
-        Vec.new<DirectBuiltShard>()
+    let (built, wave_glue): (Vec<DirectBuiltShard>, WaveGlueResult) = if miss_fn_idxs.len() == 0u64 {
+        (Vec.new<DirectBuiltShard>(), WaveGlueResult {})
     } else {
         emit_materialize_missed_fn_units(folded.shards, miss_fn_idxs, mut inp)?
         emit_materialize_missed_leaf_pool(folded.shards, miss_fn_idxs, mut release_leaves, mut inp)?
         emit_attach_missed_sources(folded.shards, miss_fn_idxs, mut inp.fn_units, mut release_leaves, sources)?
-        emit_direct_run_fn_specs_borrowed(
+        emit_direct_run_fn_specs_borrowed_folded(
             inp.table, folded.shards, miss_fn_idxs, inp.fn_units, release_leaves,
             inp.locate, inp.sanitizer, direct_emit_opt_mode(inp.cc), inp.workers,
+            .Partial { seal: true },
         )?
     }
     let built_at = Map.new<ShardBucket, u64>()
@@ -1319,9 +1314,7 @@ priv fn emit_receipt_prepare_partial_with(
     let t_glue = std.rt.monotonic_ns()
     bd.ir_ns += blood.drive_core.profile_since_ns(t_ir, t_glue)
 
-    let presealed_glue: Option<SealedBuiltGlue> = if memo_ok && built.len() > 0 {
-        .Some(emit_receipt_seal_built_glue_keep(mut built))
-    } else { .None }
+    let WaveGlueResult { pool: wave_pool, refs: wave_refs, presealed: presealed_glue, merge_ok: wave_merge_ok, .. } = move wave_glue
     let glue_set_key: Option<blood.Hash> = if memo_ok {
         match emit_receipt_glue_set_blobs(
             folded.shards.view_of(), answered.view_of(), hit_glues.view_of(),
@@ -1372,9 +1365,9 @@ priv fn emit_receipt_prepare_partial_with(
                 return .None
             }
         }
-        let glue_ctx = ReceiptGlueResolveCtx { scope, eff_backing, receipts, miss_fn_idxs, built, built_at }
+        let glue_ctx = ReceiptGlueResolveCtx { scope, eff_backing, receipts, wave_pool: move wave_pool, wave_refs: move wave_refs, wave_merge_ok }
         let Option.Some { value: resolved } = emit_receipt_resolve_glue_specs(
-            folded, inp, glue_ctx, host, pgo_use, mut pgo_notes, mut host_corrupt,
+            folded, inp, move glue_ctx, host, pgo_use, mut pgo_notes, mut host_corrupt,
             mut pool, mut glue_refs, mut answered, host_blob_dir, touch_host, seed,
         )? else {
             if !host_corrupt && host is Option.Some { .. } {
@@ -1399,11 +1392,6 @@ priv fn emit_receipt_prepare_partial_with(
                 }
             }
         }
-    }
-    if presealed_glue is .Some {
-        // Neither `emit_receipt_render_missed` nor `emit_receipt_verify_hits` reads `built`'s
-        // hoisted glue; release it once here so `compile.blood` only publishes `presealed_glue`.
-        emit_receipt_release_built_glue(mut built, inp.workers)
     }
     let t_render = std.rt.monotonic_ns()
     bd.glue_ns += blood.drive_core.profile_since_ns(t_glue, t_render)

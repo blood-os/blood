@@ -658,3 +658,22 @@ priv fn emit_record_glue_pool_keyed(mut pool: GluePool, mut keys: Map<str, blood
     }
     emit_record_glue_support(mut pool, sup)?
 }
+
+/// Owned form of [[emit_record_glue_pool_keyed]]: moves unseen `IrGlueDef`s straight into
+/// `pool.defs` without cloning, and drops duplicate entries immediately.
+priv fn emit_record_glue_pool_keyed_owned(mut pool: GluePool, mut keys: Map<str, blood.Hash>, move defs: Vec<compiler.IrGlueDef>, refs: [ParGlueRef], sup: ParGlueSupport) fails { EmitFault } {
+    if refs.len != defs.len() { fail EmitFault.BodyGap { item: "glue", reason: "a shard's glue refs do not match its bodies" } }
+    let i: u64 = 0u64
+    for gd in move defs {
+        let r = refs[i]
+        i += 1u64
+        if r.sym != gd.sym { fail EmitFault.BodyGap { item: gd.sym.clone(), reason: "a shard's glue refs do not match its bodies" } }
+        if keys.get_cloned(gd.sym) is Option.Some(prev) {
+            if prev.eq(r.def) { continue }
+        } else {
+            keys.insert(gd.sym.clone(), r.def)
+        }
+        emit_pool_glue_def_owned(mut pool, move gd)?
+    }
+    emit_record_glue_support(mut pool, sup)?
+}
