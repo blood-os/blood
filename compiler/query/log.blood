@@ -1977,7 +1977,7 @@ priv fn write_run_lent(
     if w.dedup.len() == 0 && !(w.kind is .Base) {
         // Size `w.dedup` for the answers a wave can add without growing; a new base sizes it
         // after verbatim copies and the exact dedup filter are known.
-        let want = wave.computed.len() * 2
+        let want = wave.computed.len()
         w.dedup = Map.with_capacity<blood_core.ContentDigest, BlobRef>(want)
     }
     let sh = std.sync.Shared.new<LentRows>(LentRows { computed: move wave.computed, cold_blobs: move wave.cold_blobs })

@@ -1,7 +1,7 @@
 namespace blood.query;
 
 /// Minimum raw payload size (bytes) eligible for in-memory cold-facet ZSTD compression.
-priv const COLD_BLOB_MIN: u64 = 512
+priv const COLD_BLOB_MIN: u64 = 256
 
 /// ZSTD-compressed cold reconcile facet payload (`Check.TypedCore`, `Access.CheckedUnit`,
 /// `Instance.CheckedUnit`). `zstd` is empty only in a temporary `Wave.cold_blobs` stub while
