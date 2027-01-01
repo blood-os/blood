@@ -53,10 +53,7 @@ priv fn emit_buf_decode_loaded(
 ) -> blood.link.DecodedClosed fails { EmitFault } {
     match move loaded {
         .Some(u) => emit_decode_fn_unit(fu.content, u, fu.unit_refs, fu.refs.clone(), rt_by_name)?
-        .None => {
-            if fu.unit.body.len() == 0 { dbg("empty non-lazy body at global_buf_lazy:55 id=${fu.content.a} has_lazy=${fu.lazy is .Some(_)}") }
-            emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)?
-        }
+        .None => emit_decode_fn_unit(fu.content, fu.unit, fu.unit_refs, fu.refs.clone(), rt_by_name)?
     }
 }
 
