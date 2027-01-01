@@ -7565,6 +7565,7 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
     defer blood.store_v2.Session.ReadScope.close(move read_scope)
     let tile = frontier_tile(width)
     let check_band = member_rank(.Check)
+    let inst_band = member_rank(.Instance)
     let target_bakes_pending = wave.bake.mode is .Workspace && wave.target_affected.len() != 0
     let woken_bakes_dirty = target_bakes_pending ||
         (wave.bake.mode is .Workspace && wave.deferred.len() != 0)
@@ -7575,6 +7576,10 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
         cache.stats.prof.lap(PROF_WAKE, t0)
         let next = frontier_advance_rank_cap(mut f, mut cache, mut wave)?
         if next is .Some(band) {
+            if band >= inst_band && wave.reconcile && wave.decoded_programs.items.len() != 0 && wave.pending_programs.len() == 0 {
+                wave.decoded_programs = DecodedProgramStore {}
+                if release_should_trim(std.perf.rss_bytes()) { let _ = std.rt.trim_heap() }
+            }
             let tasks: Vec<Claim> = []
             let warm_group: u64 = 0
             // A short band is not a barrier. Fill a cold round with any other ready work.
