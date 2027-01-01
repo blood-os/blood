@@ -131,6 +131,7 @@ priv fn emit_direct_run_fn_specs_borrowed_folded(
     opt_mode: DirectOptimizationMode,
     workers: u64,
     glue_mode: WaveGlueMode,
+    ir_spill_dir: Option<str> = .None,
 ) -> (Vec<DirectBuiltShard>, WaveGlueResult) fails { EmitFault } {
     if fn_idxs.len() == 0 { return ([], WaveGlueResult {}) }
     let (wts, buckets) = emit_direct_fn_spec_weights(specs, fn_idxs, fn_units, release_leaves)?
@@ -139,7 +140,7 @@ priv fn emit_direct_run_fn_specs_borrowed_folded(
     let common = DirectWaveSpecs {
         leaves, specs, fn_idxs, release_leaves, locate, sanitizer, opt_mode,
     }
-    emit_direct_run_wave_folded(ctx, DirectWaveFeed.Specs { common, fn_units }, wts, workers, glue_mode)?
+    emit_direct_run_wave_folded(ctx, DirectWaveFeed.Specs { common, fn_units }, wts, workers, glue_mode, ir_spill_dir)?
 }
 
 /// Lower every `FnShard` in one shared-context wave. `table`'s rows move into that context
@@ -179,6 +180,7 @@ priv fn emit_direct_run_fn_specs_take_folded(
     opt_mode: DirectOptimizationMode,
     workers: u64,
     glue_mode: WaveGlueMode,
+    ir_spill_dir: Option<str> = .None,
 ) -> (Vec<DirectBuiltShard>, WaveGlueResult) fails { EmitFault } {
     if fn_idxs.len() == 0 { return ([], WaveGlueResult {}) }
     let (wts, buckets) = emit_direct_fn_spec_weights(specs, fn_idxs, fn_units, release_leaves)?
@@ -191,7 +193,7 @@ priv fn emit_direct_run_fn_specs_take_folded(
     let common = DirectWaveSpecs {
         leaves, specs, fn_idxs, release_leaves, locate, sanitizer, opt_mode,
     }
-    let (built, glue) = emit_direct_run_wave_folded(ctx, DirectWaveFeed.Owned { common, takes: move takes, decs_pool: move decs_pool }, wts, workers, glue_mode)?
+    let (built, glue) = emit_direct_run_wave_folded(ctx, DirectWaveFeed.Owned { common, takes: move takes, decs_pool: move decs_pool }, wts, workers, glue_mode, ir_spill_dir)?
     release_leaves = Option.None
     (built, glue)
 }

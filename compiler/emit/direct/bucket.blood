@@ -43,6 +43,7 @@ pub struct DirectBucketJob {
 pub struct DirectBuiltShard {
     bucket: ShardBucket, name: str, ir: str, bytes_hex: str, key: compiler.DefHash,
     glue_digest: Option<blood.Hash>, glue_defs: Vec<compiler.IrGlueDef>, glue_refs: Vec<ParGlueRef>, glue_support: ParGlueSupport, renders: u64,
+    ir_file: Option<str> = .None, ir_len: u64 = 0u64,
 }
 
 /// Shared emission context built by `emit_direct_worker_ctx_from_table` and borrowed by

@@ -59,6 +59,10 @@ pub struct EmitPlan {
     units: Vec<EmittedUnit>
     hits: u64
     renders: u64
+    /// Optional per-unit scratch `.ll` spill paths aligned with `units` (empty when unspilled).
+    ir_files: Vec<Option<str>> = []
+    /// Original IR byte lengths for spilled units aligned with `units` (empty when unspilled).
+    ir_lens: Vec<u64> = []
 }
 
 /// The file operation that failed during emission or native compilation.

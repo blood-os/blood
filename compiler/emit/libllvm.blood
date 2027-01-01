@@ -202,6 +202,7 @@ priv struct LlvmStreamSpec {
     priv level: i32
     priv ir_len: u64
     priv label: str
+    priv ir_file: Option<str> = .None
 }
 
 /// Result of compiling and immediately writing one tile in [[libllvm_compile_and_write_tiered]].
@@ -723,9 +724,19 @@ priv fn Llvm.compile_stream_tiles(l: Llvm, ir_pool: std.sync.Mutex<Vec<str>>, sp
             let sp = specs[pos]
             let level = sp.level
             let li = libllvm_level_slot(level)
-            let ir = ir_pool.with(|mut slots: Vec<str>| -> str {
-                if pos < slots.len() { std.mem.replace<str>(mut slots[pos], "") } else { "" }
-            })
+            let ir_res: Result<str, EmitFault> = match sp.ir_file {
+                .Some(path) => provide { std.os.Libc } { try emit_read_spilled_ir(path) }
+                .None => .Ok(ir_pool.with(|mut slots: Vec<str>| -> str {
+                    if pos < slots.len() { std.mem.replace<str>(mut slots[pos], "") } else { "" }
+                }))
+            }
+            let ir = match move ir_res {
+                .Ok(text) => move text
+                .Err(fault) => {
+                    out.push((pos, LlvmStreamTile.WriteErr { fault }))
+                    continue
+                }
+            }
             if dead[li] {
                 out.push((pos, LlvmStreamTile.CompileErr { msg: "libLLVM could not make a ${libllvm_level_label(level)} target machine for unit ${pos}" }))
             } else {

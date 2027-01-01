@@ -50,6 +50,23 @@ priv enum DirectWaveOut {
     Fault { at: u64, fault: EmitFault }
 }
 
+/// Minimum IR size (bytes) worth spilling to a scratch `.ll` file right after a shard finishes
+/// lowering inside `emit_direct_run_wave_folded`.
+priv const EMIT_IR_SPILL_MIN: u64 = 65536u64
+
+/// Spill `shard.ir` to a scratch `.ll` file under `ir_spill_dir` when present and large enough,
+/// freeing the in-memory IR string before the lane lowers its next shard.
+priv fn emit_direct_spill_shard_ir(mut shard: DirectBuiltShard, ir_spill_dir: Option<str>) fails { EmitFault } {
+    let .Some(dir) = ir_spill_dir else { return }
+    let len = shard.ir.len()
+    if len < EMIT_IR_SPILL_MIN { return }
+    let path = "$dir/s-${shard.bucket.label()}.ll"
+    provide { std.os.Libc } { emit_write_exclusive(path, shard.ir)? }
+    shard.ir_file = .Some(move path)
+    shard.ir_len = len
+    shard.ir = ""
+}
+
 /// Take hoisted glue off `shard`, optionally seal its `.k2g` frame, and fold it immediately into
 /// `glue_state` so raw `glue_defs` are freed before the lane lowers its next shard.
 priv fn emit_direct_fold_shard_glue(
@@ -585,6 +602,7 @@ priv fn emit_direct_wave_lane(
     owned_decs: std.sync.Mutex<Vec<Option<blood.link.DecodedClosed>>>,
     glue_mode: WaveGlueMode,
     glue_state: std.sync.Mutex<WaveGlueState>,
+    ir_spill_dir: Option<str>,
     order: Vec<u64>,
     next: std.sync.Atomic<u64>,
     mut lane: DirectWaveLane,
@@ -615,6 +633,7 @@ priv fn emit_direct_wave_lane(
                 }
             }
             let glue = emit_direct_fold_shard_glue(mut shard, glue_mode, glue_state)?
+            emit_direct_spill_shard_ir(mut shard, ir_spill_dir)?
             DirectWaveOut.Built { at, shard, glue }
         } catch {
             fault => DirectWaveOut.Fault { at, fault }
@@ -644,6 +663,7 @@ priv fn emit_direct_run_wave_folded(
     wts: Vec<u64>,
     workers: u64,
     glue_mode: WaveGlueMode,
+    ir_spill_dir: Option<str> = .None,
 ) -> (Vec<DirectBuiltShard>, WaveGlueResult) fails { EmitFault } {
     let total = wts.len()
     if total == 0u64 { return ([], WaveGlueResult {}) }
@@ -663,12 +683,12 @@ priv fn emit_direct_run_wave_folded(
     let lanes: Vec<DirectWaveLane> = Vec.with_capacity(width)
     for _l in 0..width { lanes.push(DirectWaveLane {}) }
     if width <= 1u64 {
-        emit_direct_wave_lane(ctx, lane_feed, owned, owned_decs, glue_mode, glue_state, order, next, mut lanes[0])
+        emit_direct_wave_lane(ctx, lane_feed, owned, owned_decs, glue_mode, glue_state, ir_spill_dir, order, next, mut lanes[0])
     } else {
         let batch = std.buf.slice_mut<DirectWaveLane>(mut lanes.items, 0u64, width)
         provide { std.tasks.Tasks = std.tasks.PoolTasks } {
             std.tasks.par_for_chunks_mut<DirectWaveLane>(mut batch, 1u64, |_lane: u64, mut chunk: [DirectWaveLane]| {
-                emit_direct_wave_lane(ctx, lane_feed, owned, owned_decs, glue_mode, glue_state, order, next, mut chunk[0])
+                emit_direct_wave_lane(ctx, lane_feed, owned, owned_decs, glue_mode, glue_state, ir_spill_dir, order, next, mut chunk[0])
             })
         }
     }

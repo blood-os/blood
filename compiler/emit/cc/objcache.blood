@@ -674,6 +674,21 @@ priv fn emit_write_exclusive(path: str, text: str) needs { std.os.Libc } fails {
     }
 }
 
+/// Read a spilled shard `.ll` file back as UTF-8 text without following symlinks.
+priv fn emit_read_spilled_ir(path: str) -> str needs { std.os.Libc } fails { EmitFault } {
+    let .Some((fd, _, len)) = emit_open_regular_file(path) else {
+        fail EmitFault.Io { op: .Open, code: std.os.ENOENT, path: path.clone() }
+    }
+    let raw_fd: i32 = fd.raw
+    defer { std.os.close_quiet(move fd) }
+    let .Some(bytes) = emit_read_fd_exact(raw_fd, len) else {
+        fail EmitFault.Io { op: .Read, code: std.os.EIO, path: path.clone() }
+    }
+    try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { at } => fail EmitFault.Malformed { item: path.clone(), at }
+    }
+}
+
 priv fn emit_unlink_all(paths: Vec<str>) needs { std.os.Libc } {
     for p in paths { std.os.unlink_quiet(p) }
 }

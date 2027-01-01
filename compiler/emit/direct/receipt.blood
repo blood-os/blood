@@ -18,6 +18,8 @@ priv struct ReceiptPartialWork {
     priv missed_idx: Vec<u64>
     priv missed_kinds: Vec<ShardKind>
     priv missed_digests: Vec<blood.Hash>
+    priv missed_ir_files: Vec<Option<str>> = []
+    priv missed_ir_lens: Vec<u64> = []
     priv answered: Vec<Option<(ObjReceipt, str)>>
     priv built: Vec<DirectBuiltShard>
     priv built_at: Map<ShardBucket, u64>
@@ -79,6 +81,8 @@ priv struct ReceiptMissedShards {
     priv idx: Vec<u64>
     priv kinds: Vec<ShardKind>
     priv digests: Vec<blood.Hash>
+    priv ir_files: Vec<Option<str>> = []
+    priv ir_lens: Vec<u64> = []
     priv renders: u64
 }
 
@@ -719,6 +723,7 @@ priv fn emit_receipt_render_missed(
     mut pool: GluePool,
 ) -> Option<ReceiptMissedShards> fails { EmitFault } {
     let missed = ReceiptMissedShards { units: [], idx: [], kinds: [], digests: [], renders: 0u64 }
+    let has_spills = for b in built { if b.ir_file is .Some(_) { break true } } else { false }
     let state = ReceiptMissState { seen_fn_buckets: Set.new<ShardBucket>() }
     for i: u64 in 0..folded.shards.len() {
         if answered[i] is Option.Some { .. } { continue }
@@ -727,6 +732,15 @@ priv fn emit_receipt_render_missed(
             kind, folded.shards[i].spec_digest, folded.target, inp,
             built_at, mut built, glue_specs, mut pool, mut state,
         )? else { return Option.None }
+        if has_spills {
+            if kind is ShardKind.FnShard { bucket } && built_at.lookup(bucket) is .Some(at) && built[at].ir_file is .Some(_) {
+                missed.ir_files.push(std.mem.replace<Option<str>>(mut built[at].ir_file, .None))
+                missed.ir_lens.push(built[at].ir_len)
+            } else {
+                missed.ir_files.push(.None)
+                missed.ir_lens.push(0u64)
+            }
+        }
         missed.units.push(move unit)
         missed.idx.push(i)
         missed.kinds.push(kind)
@@ -782,7 +796,7 @@ priv fn emit_receipt_assemble_partial_plan(
 ) -> Option<ReceiptPartialPlan> needs { std.os.Libc } {
     let ReceiptAssembleState { missed, answered, built, built_at, verified_glue, pgo_use, pgo_notes, presealed_glue, pending_glue_set, touch_host } = move state
     let n = answered.len()
-    let ReceiptMissedShards { units, idx, kinds, digests, renders } = move missed
+    let ReceiptMissedShards { units, idx, kinds, digests, ir_files, ir_lens, renders } = move missed
     let n_missed = units.len()
     let hits_count = n - n_missed
     if n_missed == 0u64 {
@@ -846,6 +860,7 @@ priv fn emit_receipt_assemble_partial_plan(
     Option.Some { value: ReceiptPartialPlan.Compile { work: ReceiptPartialWork {
         target: target.clone(), objs_dir, cc, cfg, keep_ir: inp.keep_ir, workers: inp.workers,
         n, hits_count, renders, missed_units: units, missed_idx: idx, missed_kinds: kinds, missed_digests: digests,
+        missed_ir_files: ir_files, missed_ir_lens: ir_lens,
         answered, built: built_shards, built_at, verified_glue,
         host_pub_cache, host_fence_dir: eff_host, seed_fence_dir: seed_dir.clone(),
         host_corrupt, backing_objs: eff_backing, hit_pgo_notes,
@@ -1175,6 +1190,9 @@ priv fn emit_materialize_all_fn_units(
     inp.body_store = .None
 }
 
+/// Minimum missed `FnShard` count that activates scratch `.ll` IR spilling during emission.
+priv const EMIT_IR_SPILL_MIN_SHARDS: u64 = 4u64
+
 priv fn emit_receipt_prepare_partial_with(
     folded: ShardPlan,
     mut inp: DirectEmitInput,
@@ -1186,6 +1204,27 @@ priv fn emit_receipt_prepare_partial_with(
     mut bd: blood.drive_core.EmitProfile,
     mut host_corrupt: bool,
     sources: EmitSources,
+) -> Option<ReceiptPartialPlan> needs { std.os.Libc, UnitSourceLoader } fails { EmitFault } {
+    let no_spill: Option<str> = .None
+    defer { if no_spill is .Some(d) { std.os.remove_all(d) ?? () } }
+    emit_receipt_prepare_partial_spilling(
+        folded, mut inp, receipts, scope, mut release_leaves, history, mut hist_save, mut bd,
+        mut host_corrupt, sources, mut no_spill,
+    )?
+}
+
+priv fn emit_receipt_prepare_partial_spilling(
+    folded: ShardPlan,
+    mut inp: DirectEmitInput,
+    receipts: ObjectReceipts,
+    scope: blood.Hash,
+    mut release_leaves: Option<ReleaseLeafPlan>,
+    history: str,
+    mut hist_save: ShardHistorySave,
+    mut bd: blood.drive_core.EmitProfile,
+    mut host_corrupt: bool,
+    sources: EmitSources,
+    mut ir_spill_dir: Option<str>,
 ) -> Option<ReceiptPartialPlan> needs { std.os.Libc, UnitSourceLoader } fails { EmitFault } {
     let t_ask = std.rt.monotonic_ns()
     let n = folded.shards.len()
@@ -1297,6 +1336,19 @@ priv fn emit_receipt_prepare_partial_with(
     // The borrowed wave (and `emit_receipt_verify_hits`) reads `inp.fn_units`, never `predecoded`,
     // so drop `predecoded` before lowering; a late `Option.None` fallback re-decodes from `inp`.
     emit_release_leaves_free_predecoded(mut release_leaves, inp.workers)
+    let wave_ir_spill: Option<str> = if miss_fn_idxs.len() >= EMIT_IR_SPILL_MIN_SHARDS
+        && !inp.keep_ir && !verify_hits && !inp.remarks && !inp.sanitizer.is_enabled() && !emit_cc_has_lto(inp.cc)
+    {
+        if ir_spill_dir is .None {
+            let pid: i32 = std.os.current_pid().to_i32()
+            let dir = "${inp.objs_dir}/scratch-ir-${pid.to_i64()}-${std.rt.temp_nonce(pid, "irspill")}"
+            emit_make_dir(dir)?
+            ir_spill_dir = .Some(move dir)
+        }
+        ir_spill_dir.clone()
+    } else {
+        .None
+    }
     let (built, wave_glue): (Vec<DirectBuiltShard>, WaveGlueResult) = if miss_fn_idxs.len() == 0u64 {
         (Vec.new<DirectBuiltShard>(), WaveGlueResult {})
     } else {
@@ -1306,7 +1358,7 @@ priv fn emit_receipt_prepare_partial_with(
         emit_direct_run_fn_specs_borrowed_folded(
             inp.table, folded.shards, miss_fn_idxs, inp.fn_units, release_leaves,
             inp.locate, inp.sanitizer, direct_emit_opt_mode(inp.cc), inp.workers,
-            .Partial { seal: true },
+            .Partial { seal: true }, wave_ir_spill,
         )?
     }
     let built_at = Map.new<ShardBucket, u64>()
