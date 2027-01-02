@@ -25,12 +25,12 @@ priv fn apple_app_call_dst(op: BirOp, apple_app_def: Option<u32>) -> Option<u32>
 /// Whether `f` tests the OS, calls `std.rt.is_apple_app`, or calls a `@target` symbol: what
 /// `prune_target_blocks` has to cut.
 pub fn needs_target_prune(f: BirFunction, apple_app_def: Option<u32> = .None) -> bool {
-    if f.target_mask != 255u8 { return true }
+    if f.target_mask != blood.TARGET_OS_ALL { return true }
     for b in f.blocks { for inst in b.insts {
         if apple_app_call_dst(inst.op, apple_app_def) is .Some { return true }
         match inst.op {
             BirOp.TargetOs | BirOp.TargetLinux => return true
-            BirOp.CCall { sig, .. } if sig.target_mask != 255u8 => return true
+            BirOp.CCall { sig, .. } if sig.target_mask != blood.TARGET_OS_ALL => return true
             _ => ()
         }
     } }
@@ -121,7 +121,9 @@ priv fn prune_fold_core(
                 }
             }
             BirOp.TargetLinux { dst } => { any = true; f.blocks[bi].insts[ii].op = BirOp.Const { dst, value: BirLiteral.Bool { value: linux } } }
-            BirOp.CCall { sig, .. } if ccall is .Check && sig.target_mask != 255u8 => any = true
+            BirOp.CCall { sig, .. } if ccall is .Check => {
+                if sig.target_mask != blood.TARGET_OS_ALL { any = true }
+            }
             _ => ()
         }
     } }
@@ -243,7 +245,7 @@ pub fn prune_target_blocks(
         if live[bi] {
             for inst in f.blocks[bi].insts {
                 if inst.op is BirOp.CCall { sig, .. } && ((sig.target_mask.to_u64() >> tag.to_u64()) & 1) == 0 {
-                    fail BodyGap { reason: "foreign symbol '${sig.symbol}' is @target(os: ${target_os_mask_text(sig.target_mask)}) and reachable on $triple" }
+                    fail BodyGap { reason: "foreign symbol '${sig.symbol}' is @target(os = ${target_os_mask_text(sig.target_mask)}) and reachable on $triple" }
                 }
                 if deferred_os_enum && inst.op is BirOp.TargetOs { dst } {
                     let ty_idx = if dst.to_u64() < n_regs { f.reg_types[dst.to_u64()].to_u64() } else { types.len() }
@@ -344,10 +346,10 @@ priv fn prune_fold(op: BirOp, f: BirFunction, has: Vec<bool>, val: Vec<u64>, sig
     }
 }
 
-priv fn target_os_mask_text(mask: u8) -> str {
+priv fn target_os_mask_text(mask: u16) -> str {
     let out: Vec<str> = []
     for row in blood.TARGET_OS_WORDS {
-        if (mask & row.bit) != 0u8 { out.push("\"${row.word}\"") }
+        if (mask & row.bit) != 0u16 { out.push("\"${row.word}\"") }
     }
-    std.text.join(out, ", os: ")
+    std.text.join(out, ", os = ")
 }

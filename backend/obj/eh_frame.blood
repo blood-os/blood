@@ -133,7 +133,8 @@ priv fn eh_build_cie(arch: Arch, code_align: u32, start_off: u64, align: u64) ->
 priv fn eh_pad_to(mut body: Vec<u8>, start_off: u64, align: u64) {
     let rem = (start_off + 4 + body.len()) % align
     if rem != 0 {
-        for _ in 0..(align - rem) { body.push_byte(0) }
+        let new_len = body.len() + (align - rem)
+        body.resize_u8(new_len, 0)
     }
 }
 
@@ -162,6 +163,9 @@ priv fn eh_find_or_add_section(mut img: Image, name: str, kind: SectionKind, min
 }
 
 pub fn emit_eh_frame(mut img: Image, fdes: [FdeSpec]) -> SecId fails { Error } {
+    if img.format == .Coff64 {
+        fail .Unsupported { item: "eh_frame", what: "COFF64 does not support .eh_frame; Win64 SEH unwind tables (.pdata/.xdata) are not yet supported" }
+    }
     let code_align: u32 = if img.arch == .X86_64 { 1 } else { 4 }
     // CIE uses DW_EH_PE_pcrel | DW_EH_PE_sdata4 (0x1b), so intermediate ELF64
     // records only need 4-byte padding. Because .eh_frame keeps sh_addralign = 8,
@@ -197,7 +201,6 @@ pub fn emit_eh_frame(mut img: Image, fdes: [FdeSpec]) -> SecId fails { Error } {
     }
 
     let eh_id = eh_find_or_add_section(mut img, ".eh_frame", .EhFrame, 8)
-    let idx = eh_id.idx()
     let reloc_kind: RelocKind = if img.arch == .X86_64 { .X64Pc32 } else { .A64Prel32 }
     let is_elf = img.format == .Elf64
     let need_anchor = img.format == .MachO64 && img.arch == .AArch64
@@ -231,16 +234,7 @@ pub fn emit_eh_frame(mut img: Image, fdes: [FdeSpec]) -> SecId fails { Error } {
                 let fn_val = img.symbols[sidx].value
                 let cached = sec_syms[fn_sec.idx()]
                 if cached.is_none() {
-                    cached = img.add_symbol(Symbol {
-                        name: "",
-                        bind: .Local,
-                        vis: .Default,
-                        kind: .Section,
-                        section: fn_sec,
-                        value: 0,
-                        size: 0,
-                        addr_sig: false,
-                    })
+                    cached = obj_add_section_sym(mut img, fn_sec)
                     sec_syms[fn_sec.idx()] = cached
                 }
                 rsym = cached
@@ -249,9 +243,7 @@ pub fn emit_eh_frame(mut img: Image, fdes: [FdeSpec]) -> SecId fails { Error } {
         }
         img.add_reloc(eh_id, fde_abs + 8, rsym, reloc_kind, radd)
     }
-    for bi in 0..chunk.len() {
-        img.sections[idx].data.push(chunk[bi])
-    }
+    let _ = img.append_bytes(eh_id, chunk.view_of())
     if need_anchor {
         let cu_specs = eh_collect_compact_unwind(img, fdes)
         if !cu_specs.is_empty() {

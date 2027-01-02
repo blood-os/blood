@@ -15,6 +15,12 @@ pub struct CcDigestInfo {
     /// Optional stderr warning evaluated from the raw probed banner before `digest` hashes it.
     /// Excluded from `CcIdentity` and `digest` so cache keys stay unchanged.
     priv warning: Option<str> = Option.None
+    /// Whether a `CcBackend.Clang` banner parses LLVM 19+ `range(ty lo, hi)` parameter
+    /// attributes, evaluated from the raw probed banner before [[cc_identity_from_digest]]
+    /// replaces `version` with a hex digest. Always `.Off` for `CcBackend.LibLlvm` (resolved
+    /// lazily via [[cc_range_attr]] on an actual `FnShard` miss). Excluded from `CcIdentity`
+    /// and `digest` so cache keys stay unchanged (the raw banner is already in `digest`).
+    priv range_attr: compiler.RangeAttr = compiler.RangeAttr.Off
 }
 
 /// Evaluate [[blood.drive_core.clang_version_warning]] on a raw probed `CcIdentity` (before
@@ -30,22 +36,26 @@ priv fn emit_cc_identity_warning(cc: CcIdentity) -> Option<str> {
 
 priv fn emit_cc_digest_from_identity(cc_path: str, cc: CcIdentity) -> CcDigestInfo {
     let warning = emit_cc_identity_warning(cc)
-    CcDigestInfo { cc_path: cc_path.clone(), target: cc.target.clone(), flags: cc.flags.clone(), digest: cc_identity_digest(cc), backend: cc.backend, trust: cc.trust, warning }
+    let range_attr = if cc.backend is .Clang { cc_range_attr_for_clang_version(cc.version) } else { compiler.RangeAttr.Off }
+    CcDigestInfo { cc_path: cc_path.clone(), target: cc.target.clone(), flags: cc.flags.clone(), digest: cc_identity_digest(cc), backend: cc.backend, trust: cc.trust, warning, range_attr }
 }
 
-/// Flush any driver banner warning captured on `info` to stderr and return its `CcIdentity`.
-/// Compile entry points call this instead of probe-only [[cc_identity_from_digest]] so warnings
-/// (such as non-Apple Clang 23.1.0-23.1.6 at `-O2`/`-O3`) are not silently dropped.
-priv fn cc_identity_for_compile(info: CcDigestInfo) -> CcIdentity needs { std.os.Libc } {
+/// Flush any driver banner warning captured on `info` to stderr and return its `CcIdentity`
+/// alongside the pre-hash `CcBackend.Clang` `RangeAttr` captured before `version` became a hex
+/// digest. Compile entry points call this instead of probe-only [[cc_identity_from_digest]] so
+/// warnings (such as non-Apple Clang 23.1.0-23.1.6 at `-O2`/`-O3`) and Clang 19+ range-attribute
+/// support are not silently dropped.
+priv fn cc_identity_for_compile(info: CcDigestInfo) -> (CcIdentity, compiler.RangeAttr) needs { std.os.Libc } {
     if info.warning is .Some(warning) { std.os.write_stderr(warning) }
-    cc_identity_from_digest(info)
+    let range_attr = info.range_attr
+    (cc_identity_from_digest(info), range_attr)
 }
 
 /// The backend follows `purpose`, `BLOOD_DEV_CC`, `BLOOD_TEST_CC` and `BLOOD_RELEASE_CC` alone, so
 /// an object key always names the compiler that wrote it, whatever the batch size. Native Release compiles in
-/// this process with the parallel `PoolTasks` libLLVM backend whenever `libLLVM >= 18` is installed
-/// and no compiler is pinned; `BLOOD_RELEASE_CC=clang` or `BLOOD_CC` keep the parallel `clang`
-/// children (an explicit `BLOOD_RELEASE_CC=libllvm` wins over a pinned `BLOOD_CC`), any
+/// this process with the parallel `Tasks.Live` libLLVM backend whenever `libLLVM >= 18` is
+/// installed and no compiler is pinned; `BLOOD_RELEASE_CC=clang` or `BLOOD_CC` keep the parallel
+/// `clang` children (an explicit `BLOOD_RELEASE_CC=libllvm` wins over a pinned `BLOOD_CC`), any
 /// `BLOOD_LTO` (thin or full) or PGO knob (`BLOOD_PGO_GENERATE`, `BLOOD_PGO_USE`) keeps them
 /// whatever else is set, and a missing library falls back to them. WebAssembly Release stays
 /// on clang children: its `-flto=thin` bitcode feeds `wasm-ld --lto-O3`, and libLLVM emits
@@ -102,6 +112,11 @@ priv fn cc_wasm_libllvm_vectorizes(
 
 /// Whether a build of `purpose` and `kind` for `target` compiles in this process with libLLVM.
 priv fn emit_cc_in_process_with_knobs(purpose: blood.drive_core.EmitPurpose, target: str, kind: blood.drive_core.LinkKind, knobs: blood.drive_core.BuildKnobs) -> bool needs { std.os.Libc } {
+    if knobs.tune_cpu is .Some || knobs.target_features is .Some
+        || (knobs.frame_pointer is .Some(fp) && !(fp is .NonLeaf))
+    {
+        return false
+    }
     if cc_wasm_libllvm_vectorizes(target, purpose, knobs.opt) { return false }
     match purpose {
         blood.drive_core.EmitPurpose.Test => test_build_in_process_for(target)
@@ -360,7 +375,7 @@ priv fn emit_cc_clang_identity_for_host(cc_path: str, target: str, purpose: bloo
     let target_flags = cc_target_flags_for_kind_resolved(
         purpose, norm, resolved, lto, pgo, kind, gnu2,
     )
-    let base_flags = emit_cc_flags_with_opt(target_flags, knobs.opt)
+    let base_flags = emit_cc_flags_with_target_knobs(emit_cc_flags_with_opt(target_flags, knobs.opt), knobs)
     let sysroot: Option<str> = if target_info is .Some(pt) && pt.is_android() {
         blood.drive_core.android_ndk_sysroot_for(path)
     } else {
@@ -845,7 +860,7 @@ priv fn emit_obj_cas_digest_vec(raw: Vec<u8>) -> blood.Hash {
 }
 
 priv fn emit_obj_cas_digests_par(raws: [Vec<u8>]) -> Vec<blood.Hash> {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(raws, emit_obj_cas_digest_vec) }
+    provide { std.tasks.Tasks = std.tasks.Tasks.Live } { std.tasks.par_map(raws, emit_obj_cas_digest_vec) }
 }
 
 priv fn emit_open_regular_file(path: str) -> Option<(std.os.Fd, std.sys.CStat, u64)> needs { std.os.Libc } {

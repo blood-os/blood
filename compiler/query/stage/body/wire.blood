@@ -218,6 +218,20 @@ pub fn body_or_site(g: blood.cfg.Cfg, site: blood.Site) -> blood.Site {
     if site is blood.Site.Whole { body_root_site(g) } else { site }
 }
 
+/// Reject any substituted trait-op call with a view-`Self` on an unsafe op or a `Self`/operand
+/// `view` chain past `MAX_THIN_VIEW_DEPTH` on a read-`Self` op, reporting `trait_impl`.
+priv fn body_bad_view_op_fault(
+    g: blood.cfg.Cfg, env: blood.Sigs, stage: FaultStage,
+) -> Option<ConductFault> {
+    let .Some(bad) = blood.cfg.first_bad_view_op_self(g, env) else { return .None }
+    let slot = blood.SlotPath { slots: [bad.trait_slot] }
+    let args: Vec<blood.DiagArg> = [.Def { slot }, .Ty { ty: bad.self_ty }]
+    .Some(.Rejected {
+        stage,
+        diags: [blood.Diag { code: .TraitImpl, site: bad.site, args }],
+    })
+}
+
 priv fn body_invalid_bir_fault(root: blood.Site, rule: compiler.VerifyRule) -> ConductFault {
     ConductFault.Unsupported {
         stage: FaultStage.Lower
@@ -305,7 +319,13 @@ priv fn body_op_row(env: blood.Sigs, own_row: Option<u32>, path: blood.SlotPath)
 /// and their absence is the strictest row of all.
 /// `unshared` turns true when an op's summary reaches an `extern service` not marked
 /// `shareable`, or one of its impl evidence rows names a layer that does.
-pub fn body_verify_impl_ops(own_sig: blood.Sig, mut ops: Vec<blood.cfg.Cfg>, move env: blood.Sigs, move callees: Vec<Option<blood.FactsSig>>, own_row: Option<u32>, mut unshared: Option<blood.NominalOrigin>, mut bounds: Vec<blood.SlotBound>, mut deterministic: bool, mut host_reach: u32, mut op_host_reach: Vec<u32>, mut may_interrupt: bool, mut op_may_interrupt: Vec<bool>, target_os_mask: u8) -> Option<ConductFault> {
+pub fn body_verify_impl_ops(
+    own_sig: blood.Sig, mut ops: Vec<blood.cfg.Cfg>, move env: blood.Sigs,
+    move callees: Vec<Option<blood.FactsSig>>, own_row: Option<u32>,
+    mut unshared: Option<blood.NominalOrigin>, mut bounds: Vec<blood.SlotBound>,
+    mut deterministic: bool, mut host_reach: u32, mut op_host_reach: Vec<u32>,
+    mut may_interrupt: bool, mut op_may_interrupt: Vec<bool>, target_os_mask: u16,
+) -> Option<ConductFault> {
     let trait_row: Option<u64> = Option.None
     let trait_ops_map: Vec<u64> = []
     let inherited_ops: Vec<bool> = []
